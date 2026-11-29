@@ -623,7 +623,6 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
     let scan = &summary.scan;
     let open = summary.counts(Status::Open).total();
     let code = summary.code_findings();
-    let total = summary.total_findings().unwrap_or(code);
     let mut title = format!("Scan complete: {}", scan.project);
     if let Some(branch) = &scan.branch {
         title.push_str(&format!(", branch {branch}"));
@@ -639,12 +638,21 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
     } else {
         String::new()
     };
-    let dependency_note = match &summary.dependencies {
-        Ok(counts) => format!(", {} in dependencies", counts.all().total()),
-        Err(_) => ", dependencies not fetched".to_string(),
+    // Without the dependency findings the total is unknown: name the count
+    // as code findings so it never reads as the scan's total.
+    let (total, kind, dependency_note) = match &summary.dependencies {
+        Ok(counts) => {
+            let dependencies = counts.all().total();
+            (
+                code + dependencies,
+                "",
+                format!(", {dependencies} in dependencies"),
+            )
+        }
+        Err(_) => (code, "code ", ", dependencies not fetched".to_string()),
     };
     out.push_str(&format!(
-        "{total} {} in this scan: {}, {} in other states{unrecognized_note}{dependency_note}.\n",
+        "{total} {kind}{} in this scan: {}, {} in other states{unrecognized_note}{dependency_note}.\n",
         if total == 1 { "finding" } else { "findings" },
         ledger.paint(&format!("{open} open"), BOLD),
         code - open - unrecognized
@@ -1307,7 +1315,7 @@ Go to https://corgea.test/scan to see results.
         let human = render_human(&summary, false);
         assert!(
             human.contains(
-                "1 finding in this scan: 1 open, 0 in other states, dependencies not fetched.\n"
+                "1 code finding in this scan: 1 open, 0 in other states, dependencies not fetched.\n"
             ),
             "{human}"
         );
