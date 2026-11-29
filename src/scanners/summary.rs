@@ -468,8 +468,11 @@ impl ScanSummary {
         self.by_status[status.index()]
     }
 
-    pub fn total_findings(&self) -> usize {
-        self.code_findings() + self.dependencies.as_ref().map_or(0, |d| d.all().total())
+    /// `None` when the dependency read failed: the total is unknown, and a
+    /// count without dependencies would read as clean for a malware-only scan.
+    pub fn total_findings(&self) -> Option<usize> {
+        let dependencies = self.dependencies.as_ref().ok()?.all().total();
+        Some(self.code_findings() + dependencies)
     }
 
     fn code_findings(&self) -> usize {
@@ -619,8 +622,8 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
 
     let scan = &summary.scan;
     let open = summary.counts(Status::Open).total();
-    let total = summary.total_findings();
     let code = summary.code_findings();
+    let total = summary.total_findings().unwrap_or(code);
     let mut title = format!("Scan complete: {}", scan.project);
     if let Some(branch) = &scan.branch {
         title.push_str(&format!(", branch {branch}"));
@@ -676,11 +679,14 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
                 &dependency_rows,
                 (DEPENDENCY_TOTAL, all),
             ));
-            if all.unrated > 0 {
-                out.push_str(&format!(
-                    "{} dependency finding(s) have no severity this CLI recognizes. They count in Total only.\n",
-                    all.unrated
-                ));
+            match all.unrated {
+                0 => {}
+                1 => out.push_str(
+                    "1 dependency finding has no severity this CLI recognizes. It counts in Total only.\n",
+                ),
+                unrated => out.push_str(&format!(
+                    "{unrated} dependency findings have no severity this CLI recognizes. They count in Total only.\n"
+                )),
             }
         }
         Err(error) => out.push_str(&format!(
@@ -873,7 +879,7 @@ pub fn render_json(summary: &ScanSummary) -> String {
         })
         .collect();
     let document = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "scan": scan_json,
         "gate": {
             "result": gate.result(),
@@ -1058,7 +1064,7 @@ mod tests {
         assert_eq!(open.total(), 2);
         assert_eq!(summary.counts(Status::FalsePositive).total(), 2);
         assert_eq!(summary.counts(Status::AcceptedRisk).total(), 1);
-        assert_eq!(summary.total_findings(), 8);
+        assert_eq!(summary.total_findings(), Some(8));
     }
 
     #[test]
@@ -1080,7 +1086,7 @@ mod tests {
         let summary = summary_of(issues, Gate::NotRequested);
         assert_eq!(summary.counts(Status::Open).total(), 1);
         assert_eq!(summary.unrecognized.count, 2);
-        assert_eq!(summary.total_findings(), 3);
+        assert_eq!(summary.total_findings(), Some(3));
         let human = render_human(&summary, false);
         assert!(human.contains("status=snoozed, urgency=IN"));
         assert!(
@@ -1215,7 +1221,7 @@ issue\to1\thigh\tCWE-89\tSQL Injection\tsrc/b.js:9
             "https://corgea.test/scan".into(),
         );
         let json: Value = serde_json::from_str(&render_json(&summary)).unwrap();
-        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["schema_version"], 2);
         assert_eq!(json["scan"]["reused_recent_scan"], true);
         assert_eq!(json["gate"]["result"], "pass");
         assert_eq!(json["gate"]["exit_code"], 0);
@@ -1249,7 +1255,7 @@ Malicious packages                   1     0       0    0      2
 Vulnerable packages                  0     1       0    0      1
 ----------------------------------------------------------------
 Total dependencies                   1     1       0    0      3
-1 dependency finding(s) have no severity this CLI recognizes. They count in Total only.
+1 dependency finding has no severity this CLI recognizes. It counts in Total only.
 
 Code findings by status       Critical  High  Medium  Low  Total
 ----------------------------------------------------------------
@@ -1296,7 +1302,7 @@ Go to https://corgea.test/scan to see results.
             Err(error.into()),
             vec![issue("o1", "open", "HI", "src/a.js", 1)],
         );
-        assert_eq!(summary.total_findings(), 1);
+        assert_eq!(summary.total_findings(), None);
 
         let human = render_human(&summary, false);
         assert!(
@@ -1324,7 +1330,7 @@ Go to https://corgea.test/scan to see results.
         assert_eq!(json["dependencies"]["error"], error);
         assert_eq!(json["dependencies"]["total"], Value::Null);
         assert_eq!(json["dependencies"]["malicious"], Value::Null);
-        assert_eq!(json["total_findings"], 1);
+        assert_eq!(json["total_findings"], Value::Null);
     }
 
     #[test]

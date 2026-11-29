@@ -24,7 +24,7 @@ fn scan_format_json_prints_only_the_document_on_stdout() {
     let context = output_context(&output, &transcript);
     assert_eq!(output.status.code(), Some(1), "{context}");
     let document = parse_output_json(&output, &transcript);
-    assert_eq!(document["schema_version"], 1, "{context}");
+    assert_eq!(document["schema_version"], 2, "{context}");
     assert_eq!(document["gate"]["result"], "fail", "{context}");
     assert_eq!(document["gate"]["exit_code"], 1, "{context}");
     assert_eq!(document["gate"]["tripped"], 1, "{context}");
