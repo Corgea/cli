@@ -820,6 +820,9 @@ fn start_new_scan(
     // own checksums describe exactly -- so those runs resolve a plan like any
     // other and say what came of it. A partial scan already names what to
     // analyze and carries nothing forward, so it is silent too.
+    // Worked out once for both the baseline lookup and the upload: the server
+    // only accepts a base scanned with the settings this upload declares.
+    let scan_configs = utils::api::uploaded_scan_configs(scan_type.as_deref());
     let incremental = if *disable_incremental {
         Err(FullScanReason::new(
             FullScanCause::DisabledByFlag,
@@ -856,6 +859,7 @@ fn start_new_scan(
                 exclude_narrowed: exclude.is_some(),
                 manifest: archive_contents.manifest.as_ref(),
                 ignore_paths: include_rules.project_ignore_paths.as_deref(),
+                scan_configs: scan_configs.as_deref(),
             },
         )
         // Force-included files are usually unchanged, and the server carries
@@ -880,7 +884,7 @@ fn start_new_scan(
         project_name,
         repo_info,
         utils::api::UploadOptions {
-            scan_type,
+            scan_configs,
             policy,
             metadata,
             incremental,

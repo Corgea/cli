@@ -553,7 +553,9 @@ pub struct UploadZipResult {
 /// Per-scan settings travelling with the archive without being part of it.
 #[derive(Debug)]
 pub struct UploadOptions {
-    pub scan_type: Option<String>,
+    /// The `scan_configs` field as sent, from `uploaded_scan_configs`. The
+    /// baseline lookup is given the same value, so the two cannot disagree.
+    pub scan_configs: Option<String>,
     pub policy: Option<String>,
     pub metadata: Option<String>,
     /// The diff for the server to analyze instead of the whole project, or why
@@ -574,6 +576,21 @@ pub struct UploadOptions {
     pub partial_files: Option<Vec<String>>,
 }
 
+/// What `--scan-type` becomes in the upload's `scan_configs` field, `None` when
+/// the field is not sent.
+///
+/// The one place this is worked out. The server compares a scan's settings as
+/// they were uploaded, so a baseline lookup that described this run any other
+/// way would be offered scans the upload is then refused for.
+pub fn uploaded_scan_configs(scan_type: Option<&str>) -> Option<String> {
+    let scan_type = scan_type?;
+    Some(if scan_type.contains("blast") {
+        "base".to_string()
+    } else {
+        scan_type.to_string()
+    })
+}
+
 pub fn upload_zip(
     file_path: &str,
     url: &str,
@@ -582,7 +599,7 @@ pub fn upload_zip(
     options: UploadOptions,
 ) -> Result<UploadZipResult, Box<dyn std::error::Error>> {
     let UploadOptions {
-        scan_type,
+        scan_configs,
         policy,
         metadata,
         incremental,
@@ -736,13 +753,8 @@ pub fn upload_zip(
                         multipart::Part::text(if info.dirty { DIRTY_TRUE } else { DIRTY_FALSE }),
                     );
                 }
-                if let Some(scan_type) = scan_type.clone() {
-                    let scan_type = if scan_type.contains("blast") {
-                        "base".to_string()
-                    } else {
-                        scan_type
-                    };
-                    form = form.part("scan_configs", multipart::Part::text(scan_type.to_string()));
+                if let Some(scan_configs) = &scan_configs {
+                    form = form.part("scan_configs", multipart::Part::text(scan_configs.clone()));
                 }
                 if let Some(policy) = policy.clone() {
                     form = form.part("target_policies", multipart::Part::text(policy.to_string()));
@@ -1419,6 +1431,14 @@ pub fn query_scan_list(
     request_scan_list(url, query_params)
 }
 
+/// What every baseline lookup of one run asks for, however it searches.
+pub struct BaselineQuery<'a> {
+    pub project: &'a str,
+    pub engine: &'a str,
+    /// The `scan_configs` this run will upload, from `uploaded_scan_configs`.
+    pub scan_configs: Option<&'a str>,
+}
+
 /// One page of the project's scans that could be diffed against, newest first.
 ///
 /// Filters are server-side, so the answer is usually the first entry of page
@@ -1435,14 +1455,13 @@ pub fn query_scan_list(
 /// comparison, but its stored checksums describe its contents exactly.
 pub fn query_baseline_scans(
     url: &str,
-    project: &str,
-    engine: &str,
+    query: &BaselineQuery<'_>,
     branch: Option<&str>,
     require_clean: bool,
     page: u16,
     page_size: u16,
 ) -> Result<ScansResponse, Box<dyn Error>> {
-    let mut query_params = baseline_scan_params(project, engine, require_clean, page, page_size);
+    let mut query_params = baseline_scan_params(query, require_clean, page, page_size);
     if let Some(branch) = branch {
         query_params.push(("branch", branch.to_string()));
     }
@@ -1458,21 +1477,19 @@ pub fn query_baseline_scans(
 /// they act on.
 pub fn query_baseline_scans_at_commits(
     url: &str,
-    project: &str,
-    engine: &str,
+    query: &BaselineQuery<'_>,
     shas: &[String],
     require_clean: bool,
     page: u16,
     page_size: u16,
 ) -> Result<ScansResponse, Box<dyn Error>> {
-    let mut query_params = baseline_scan_params(project, engine, require_clean, page, page_size);
+    let mut query_params = baseline_scan_params(query, require_clean, page, page_size);
     query_params.push(("sha", shas.join(",")));
     request_scan_list(url, query_params)
 }
 
 fn baseline_scan_params(
-    project: &str,
-    engine: &str,
+    query: &BaselineQuery<'_>,
     require_clean: bool,
     page: u16,
     page_size: u16,
@@ -1480,13 +1497,25 @@ fn baseline_scan_params(
     let mut query_params = vec![
         ("page", page.to_string()),
         ("page_size", page_size.to_string()),
-        ("project", project.to_string()),
-        ("engine", engine.to_string()),
+        ("project", query.project.to_string()),
+        ("engine", query.engine.to_string()),
         ("status", "complete".to_string()),
         ("exclude_pull_requests", "true".to_string()),
         // A partial scan's findings cover only the files it was pointed at,
         // so copying forward from one would drop everything else.
         ("full_project_state", "true".to_string()),
+        // The server refuses a base whose scan settings differ from the
+        // upload's and scans everything, so ask only for scans run with the
+        // settings this one will send. Always sent, empty for a run that
+        // uploads no `scan_configs`: its presence is what turns the filter
+        // on. A backend predating it ignores the parameter and answers with
+        // scans of any settings, and the scan list does not report settings
+        // to re-check here, so there a mismatched base is still refused on
+        // upload, as before.
+        (
+            "comparable_scan_configs",
+            query.scan_configs.unwrap_or_default().to_string(),
+        ),
     ];
     if require_clean {
         query_params.push(("worktree_dirty", "false".to_string()));
@@ -2663,6 +2692,48 @@ pub struct SCAIssuesResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn comparable_scan_configs_sent(scan_type: Option<&str>) -> Vec<String> {
+        let scan_configs = uploaded_scan_configs(scan_type);
+        let query = BaselineQuery {
+            project: "proj",
+            engine: "corgea-blast",
+            scan_configs: scan_configs.as_deref(),
+        };
+        baseline_scan_params(&query, false, 1, 30)
+            .into_iter()
+            .filter(|(name, _)| *name == "comparable_scan_configs")
+            .map(|(_, value)| value)
+            .collect()
+    }
+
+    #[test]
+    fn a_baseline_lookup_names_the_scan_configs_the_upload_will_carry() {
+        assert_eq!(
+            comparable_scan_configs_sent(Some("policy,secrets")),
+            ["policy,secrets"]
+        );
+    }
+
+    #[test]
+    fn a_baseline_lookup_for_a_default_run_sends_the_parameter_empty() {
+        // Present even with nothing to say: the parameter is what asks the
+        // server to drop scans this run could not use, and a default run
+        // cannot use one that ran only some scan types.
+        assert_eq!(comparable_scan_configs_sent(None), [""]);
+    }
+
+    #[test]
+    fn a_scan_type_containing_blast_is_looked_up_as_it_is_uploaded() {
+        assert_eq!(
+            uploaded_scan_configs(Some("blast,secrets")).as_deref(),
+            Some("base")
+        );
+        assert_eq!(
+            comparable_scan_configs_sent(Some("blast,secrets")),
+            ["base"]
+        );
+    }
     use reqwest::header::{HeaderMap, HeaderValue};
 
     #[test]

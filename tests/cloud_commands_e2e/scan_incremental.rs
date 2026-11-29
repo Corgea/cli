@@ -1474,6 +1474,80 @@ fn a_clean_baseline_is_found_even_when_dirty_scans_come_back_first() {
     );
 }
 
+/// The server refuses a base whose scan settings differ from the upload's and
+/// scans everything. Two jobs scanning one branch with different `--scan-type`
+/// values would each be handed the other's newest scan, so every lookup says
+/// which settings this run uploads and the server answers with scans it could
+/// actually use.
+#[test]
+fn every_baseline_lookup_names_the_scan_type_the_upload_carries() {
+    assert_lookups_and_upload_agree("policy,secrets", "policy,secrets");
+}
+
+/// `--scan-type blast` is uploaded as `base`, and the lookup has to describe
+/// the run the way the upload does or the two would name different settings.
+#[test]
+fn a_blast_scan_type_is_looked_up_under_the_name_it_is_uploaded_as() {
+    assert_lookups_and_upload_agree("blast", "base");
+}
+
+/// One `--scan-type` run through both kinds of lookup and the upload, each
+/// asserted to carry `uploaded`.
+fn assert_lookups_and_upload_agree(scan_type: &str, uploaded: &'static str) {
+    let project = git_project();
+    let base_sha = project.sha.clone();
+    second_commit(&project);
+
+    let mut plan = vec![
+        verify_request(),
+        scan_settings_request(PROJECT),
+        expected_request(
+            "look up a baseline scan of a recent commit",
+            move |request| {
+                assert_authenticated_request(request, Method::GET, "/api/v1/scans")?;
+                query_value(request, "sha")?;
+                assert_query(request, "comparable_scan_configs", uploaded)
+            },
+            json_response(scans_response(Vec::new())),
+        ),
+        expected_request(
+            "look up a baseline scan to diff against",
+            move |request| {
+                assert_authenticated_request(request, Method::GET, "/api/v1/scans")?;
+                assert_query(request, "branch", FIXTURE_BRANCH)?;
+                assert_query(request, "comparable_scan_configs", uploaded)
+            },
+            json_response(scans_response(vec![baseline_scan(&base_sha)])),
+        ),
+        start_upload(),
+        expected_request(
+            "upload BLAST archive with the diff",
+            move |request| {
+                assert_authenticated_request(
+                    request,
+                    Method::PATCH,
+                    "/api/v1/start-scan/transfer-123/",
+                )?;
+                assert_multipart_text_field(request, "scan_configs", uploaded)?;
+                assert_multipart_text_field(request, "incremental_base_sha", &base_sha)
+            },
+            json_response(json!({"scan_id": "blast-scan-123", "project_id": 91})),
+        ),
+    ];
+    plan.extend(scan_tail());
+
+    let api = ApiStub::start(plan);
+    let (mut command, _home) = cloud_command(&api, project.path());
+    command.args(["scan", "blast", "--project-name", PROJECT]);
+    command.args(["--scan-type", scan_type]);
+
+    let output = run_with_timeout(command, &api);
+    let transcript = api.assert_finished();
+    let context = output_context(&output, &transcript);
+
+    assert_eq!(output.status.code(), Some(0), "{context}");
+}
+
 /// No git repository and a baseline that stored no checksums leaves nothing to
 /// compare either way, which must not stall or fail the scan.
 #[test]

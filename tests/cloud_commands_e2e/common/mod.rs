@@ -401,6 +401,7 @@ pub(crate) fn assert_ancestor_lookup_request(
     assert_query(request, "status", "complete")?;
     assert_query(request, "exclude_pull_requests", "true")?;
     assert_query(request, "full_project_state", "true")?;
+    assert_default_run_scan_configs(request)?;
     if let Ok(branch) = query_value(request, "branch") {
         return Err(format!(
             "a lookup by commit must not ask for branch {branch}"
@@ -452,6 +453,7 @@ pub(crate) fn assert_baseline_lookup_request(
     assert_query(request, "engine", "corgea-blast")?;
     assert_query(request, "status", "complete")?;
     assert_query(request, "exclude_pull_requests", "true")?;
+    assert_default_run_scan_configs(request)?;
     match (require_clean, query_value(request, "worktree_dirty")) {
         (true, Ok(value)) if value == "false" => {}
         (true, _) => return Err("the second walk must ask for clean scans only".to_string()),
@@ -470,6 +472,14 @@ pub(crate) fn assert_baseline_lookup_request(
     };
     assert_query(request, "full_project_state", "true")?;
     assert_query(request, "branch", branch)
+}
+
+/// A run without `--scan-type` uploads no `scan_configs`, and says so on every
+/// baseline lookup with an empty value. Present rather than omitted, because
+/// the parameter being there is what makes the server drop scans whose
+/// settings differ from this run's.
+fn assert_default_run_scan_configs(request: &CapturedRequest) -> Result<(), String> {
+    assert_query(request, "comparable_scan_configs", "")
 }
 
 pub(crate) fn query_value(request: &CapturedRequest, key: &str) -> Result<String, String> {
