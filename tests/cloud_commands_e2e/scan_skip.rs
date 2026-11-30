@@ -819,6 +819,7 @@ fn a_scan_of_another_project_with_the_same_name_is_never_reused() {
         commit_lookup(&project.sha, vec![other_projects, own]),
         clean_detail(&project.sha),
         reused_scan_issues(),
+        sca_issues_request(PRIOR_SCAN, empty_issue_page()),
         reused_scan_blocking_rules(false),
     ]);
     let (mut command, _home) = cloud_command(&api, project.path());
@@ -863,6 +864,7 @@ fn a_scan_listed_without_a_project_id_is_not_reused_once_the_project_is_known() 
         commit_lookup(&project.sha, vec![unscoped, own]),
         clean_detail(&project.sha),
         reused_scan_issues(),
+        sca_issues_request(PRIOR_SCAN, empty_issue_page()),
         reused_scan_blocking_rules(false),
     ]);
     let (mut command, _home) = cloud_command(&api, project.path());
