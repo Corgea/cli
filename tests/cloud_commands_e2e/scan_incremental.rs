@@ -1679,9 +1679,42 @@ fn a_blast_scan_type_is_looked_up_under_the_name_it_is_uploaded_as() {
     assert_lookups_and_upload_agree("blast", "base");
 }
 
-/// One `--scan-type` run through both kinds of lookup and the upload, each
-/// asserted to carry `uploaded`.
-fn assert_lookups_and_upload_agree(scan_type: &str, uploaded: &'static str) {
+/// A run that scans only some policies holds policy findings of those alone,
+/// so the lookups name `--policy` the way the upload does.
+#[test]
+fn every_baseline_lookup_names_the_policies_the_upload_carries() {
+    assert_setting_on_lookups_and_upload(RunSetting {
+        flag: "--policy",
+        value: "3,7",
+        lookup_param: "comparable_target_policies",
+        upload_field: "target_policies",
+        uploaded: "3,7",
+    });
+}
+
+fn assert_lookups_and_upload_agree(scan_type: &'static str, uploaded: &'static str) {
+    assert_setting_on_lookups_and_upload(RunSetting {
+        flag: "--scan-type",
+        value: scan_type,
+        lookup_param: "comparable_scan_configs",
+        upload_field: "scan_configs",
+        uploaded,
+    });
+}
+
+/// A flag of the run, and where its value has to show up.
+#[derive(Clone, Copy)]
+struct RunSetting {
+    flag: &'static str,
+    value: &'static str,
+    lookup_param: &'static str,
+    upload_field: &'static str,
+    uploaded: &'static str,
+}
+
+/// One run with `setting` through both kinds of lookup and the upload, each
+/// asserted to carry its `uploaded` value.
+fn assert_setting_on_lookups_and_upload(setting: RunSetting) {
     let project = git_project();
     let base_sha = project.sha.clone();
     second_commit(&project);
@@ -1694,7 +1727,7 @@ fn assert_lookups_and_upload_agree(scan_type: &str, uploaded: &'static str) {
             move |request| {
                 assert_authenticated_request(request, Method::GET, "/api/v1/scans")?;
                 query_value(request, "sha")?;
-                assert_query(request, "comparable_scan_configs", uploaded)
+                assert_query(request, setting.lookup_param, setting.uploaded)
             },
             json_response(scans_response(Vec::new())),
         ),
@@ -1703,7 +1736,7 @@ fn assert_lookups_and_upload_agree(scan_type: &str, uploaded: &'static str) {
             move |request| {
                 assert_authenticated_request(request, Method::GET, "/api/v1/scans")?;
                 assert_query(request, "branch", FIXTURE_BRANCH)?;
-                assert_query(request, "comparable_scan_configs", uploaded)
+                assert_query(request, setting.lookup_param, setting.uploaded)
             },
             json_response(scans_response(vec![baseline_scan(&base_sha)])),
         ),
@@ -1716,7 +1749,7 @@ fn assert_lookups_and_upload_agree(scan_type: &str, uploaded: &'static str) {
                     Method::PATCH,
                     "/api/v1/start-scan/transfer-123/",
                 )?;
-                assert_multipart_text_field(request, "scan_configs", uploaded)?;
+                assert_multipart_text_field(request, setting.upload_field, setting.uploaded)?;
                 assert_multipart_text_field(request, "incremental_base_sha", &base_sha)
             },
             json_response(json!({"scan_id": "blast-scan-123", "project_id": 91})),
@@ -1727,7 +1760,7 @@ fn assert_lookups_and_upload_agree(scan_type: &str, uploaded: &'static str) {
     let api = ApiStub::start(plan);
     let (mut command, _home) = cloud_command(&api, project.path());
     command.args(["scan", "blast", "--project-name", PROJECT]);
-    command.args(["--scan-type", scan_type]);
+    command.args([setting.flag, setting.value]);
 
     let output = run_with_timeout(command, &api);
     let transcript = api.assert_finished();

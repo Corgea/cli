@@ -479,7 +479,8 @@ pub(crate) fn assert_baseline_lookup_request(
 /// the parameter being there is what makes the server drop scans whose
 /// settings differ from this run's.
 fn assert_default_run_scan_configs(request: &CapturedRequest) -> Result<(), String> {
-    assert_query(request, "comparable_scan_configs", "")
+    assert_query(request, "comparable_scan_configs", "")?;
+    assert_query(request, "comparable_target_policies", "")
 }
 
 pub(crate) fn query_value(request: &CapturedRequest, key: &str) -> Result<String, String> {

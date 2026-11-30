@@ -277,6 +277,8 @@ pub struct DiffSources<'a> {
     /// The `scan_configs` the upload will carry, so only scans run with the
     /// same settings are offered as a baseline.
     pub scan_configs: Option<&'a str>,
+    /// `--policy` as the upload will carry it, for the same reason.
+    pub policy: Option<&'a str>,
 }
 
 /// What an incremental scan of this upload would cover.
@@ -353,6 +355,7 @@ fn plan_diff(
         project,
         engine: BLAST_ENGINE,
         scan_configs: sources.scan_configs,
+        policy: sources.policy,
     };
     if let Some(ancestry) = &ancestry {
         lookup = match find_ancestor_baseline(
@@ -2293,6 +2296,7 @@ mod tests {
             manifest: None,
             ignore_paths: None,
             scan_configs: None,
+            policy: None,
         };
 
         let (plan, _) = plan_git_diff(&baseline, Some(&repo), &sources).expect("a plan");
@@ -2372,6 +2376,7 @@ mod tests {
             manifest: None,
             ignore_paths: None,
             scan_configs: None,
+            policy: None,
         };
         let cause = |sources: &DiffSources<'_>, repo: Option<&Repository>| {
             plan_git_diff(&baseline, repo, sources)
@@ -2427,6 +2432,7 @@ mod tests {
                 manifest: archived,
                 ignore_paths: now,
                 scan_configs: None,
+                policy: None,
             },
         )
     }

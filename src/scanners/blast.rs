@@ -859,6 +859,7 @@ fn start_new_scan(
                 manifest: archive_contents.manifest.as_ref(),
                 ignore_paths: include_rules.project_ignore_paths.as_deref(),
                 scan_configs: scan_configs.as_deref(),
+                policy: policy.as_deref(),
             },
         )
         // Force-included files are usually unchanged, and the server carries

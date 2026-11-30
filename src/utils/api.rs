@@ -1439,6 +1439,8 @@ pub struct BaselineQuery<'a> {
     pub engine: &'a str,
     /// The `scan_configs` this run will upload, from `uploaded_scan_configs`.
     pub scan_configs: Option<&'a str>,
+    /// The `target_policies` this run will upload: `--policy` as given.
+    pub policy: Option<&'a str>,
 }
 
 /// One page of the project's scans that could be diffed against, newest first.
@@ -1517,6 +1519,13 @@ fn baseline_scan_params(
         (
             "comparable_scan_configs",
             query.scan_configs.unwrap_or_default().to_string(),
+        ),
+        // The same for `--policy`: a scan limited to some policies holds
+        // policy findings of those alone, so the server refuses it as a base
+        // for a run of other policies. Empty is a run of every policy.
+        (
+            "comparable_target_policies",
+            query.policy.unwrap_or_default().to_string(),
         ),
     ];
     if require_clean {
@@ -2785,19 +2794,42 @@ pub struct SCAIssuesResponse {
 mod tests {
     use super::*;
 
-    fn comparable_scan_configs_sent(scan_type: Option<&str>) -> Vec<String> {
+    fn baseline_param_sent(
+        name: &str,
+        scan_type: Option<&str>,
+        policy: Option<&str>,
+    ) -> Vec<String> {
         let scan_configs = uploaded_scan_configs(scan_type);
         let upload_project = UploadProject::Unknown;
         let query = BaselineQuery {
             project: upload_project.scope("proj").expect("scoped"),
             engine: "corgea-blast",
             scan_configs: scan_configs.as_deref(),
+            policy,
         };
         baseline_scan_params(&query, false, 1, 30)
             .into_iter()
-            .filter(|(name, _)| *name == "comparable_scan_configs")
+            .filter(|(param, _)| *param == name)
             .map(|(_, value)| value)
             .collect()
+    }
+
+    fn comparable_scan_configs_sent(scan_type: Option<&str>) -> Vec<String> {
+        baseline_param_sent("comparable_scan_configs", scan_type, None)
+    }
+
+    #[test]
+    fn a_baseline_lookup_names_the_policies_the_upload_will_carry() {
+        assert_eq!(
+            baseline_param_sent("comparable_target_policies", None, Some("3,7")),
+            ["3,7"]
+        );
+        // Present and empty for a run of every policy, which cannot use a
+        // scan that ran only some.
+        assert_eq!(
+            baseline_param_sent("comparable_target_policies", None, None),
+            [""]
+        );
     }
 
     #[test]
