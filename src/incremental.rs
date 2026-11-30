@@ -51,7 +51,7 @@
 use crate::config::Config;
 use crate::manifest::{Manifest, MANIFEST_VERSION};
 use crate::scanners::blast::{classify_scan_status, ScanState};
-use crate::utils::api::{self, ScanResponse};
+use crate::utils::api::{self, ScanResponse, Unscoped, UploadProject};
 use corgea::statusln;
 use git2::Repository;
 use serde::Serialize;
@@ -286,9 +286,10 @@ pub struct DiffSources<'a> {
 pub fn resolve_incremental_plan(
     config: &Config,
     project_name: &str,
+    upload_project: &UploadProject,
     sources: DiffSources<'_>,
 ) -> Result<IncrementalPlan, FullScanReason> {
-    let (plan, summary) = plan_diff(config, project_name, &sources)?;
+    let (plan, summary) = plan_diff(config, project_name, upload_project, &sources)?;
     statusln!("{summary}");
     Ok(plan)
 }
@@ -297,8 +298,28 @@ pub fn resolve_incremental_plan(
 fn plan_diff(
     config: &Config,
     project_name: &str,
+    upload_project: &UploadProject,
     sources: &DiffSources<'_>,
 ) -> Result<(IncrementalPlan, String), FullScanReason> {
+    let project = match upload_project.scope(project_name) {
+        Ok(project) => project,
+        Err(Unscoped::NewProject) => {
+            return Err(FullScanReason::new(
+                FullScanCause::NoBaselineScan,
+                format!(
+                    "Corgea has no project '{project_name}' for this repository yet, so \
+                     there is no earlier scan to diff against"
+                ),
+            ))
+        }
+        Err(Unscoped::LookupFailed) => {
+            return Err(FullScanReason::new(
+                FullScanCause::BaselineLookupFailed,
+                "the Corgea project this upload lands in could not be looked up, so no \
+                 earlier scan can be shown to be its own. Run with --verbose for the error",
+            ))
+        }
+    };
     // Optional, because a checksum diff needs no repository. Only the git diff
     // below does, and it reports its absence by its real name.
     let repo = Repository::discover(".").ok();
@@ -329,7 +350,7 @@ fn plan_diff(
     // CI pipeline, which recorded no branch for a name to match.
     let mut lookup = BaselineLookup::NotFound;
     let query = api::BaselineQuery {
-        project: project_name,
+        project,
         engine: BLAST_ENGINE,
         scan_configs: sources.scan_configs,
     };
@@ -941,10 +962,13 @@ fn search_baseline(
                 }
             };
 
-            let scans = response.scans.unwrap_or_default();
+            let mut scans = response.scans.unwrap_or_default();
             if scans.is_empty() {
                 break;
             }
+            // After the end-of-list check: a page of another project's scans
+            // is not the last page.
+            scans.retain(|scan| query.project.holds(scan));
             // Newest first, so the first match on this branch is the best
             // available and no later page can improve on it. Matched
             // client-side too: a backend that ignored the branch filter would
@@ -1187,10 +1211,11 @@ fn search_ancestor_batch(
                 return best.map_or(BaselineLookup::LookupFailed, BaselineLookup::Found);
             }
         };
-        let scans = response.scans.unwrap_or_default();
+        let mut scans = response.scans.unwrap_or_default();
         if scans.is_empty() {
             break;
         }
+        scans.retain(|scan| query.project.holds(scan));
         if let Some(scan) =
             nearest_ancestor_baseline(&scans, ancestry, checksums_usable, own_root, git_diffable)
         {
