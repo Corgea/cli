@@ -920,6 +920,11 @@ pub fn render_agent(summary: &ScanSummary) -> String {
             open.rated.get(severity)
         ));
     }
+    // Only open dependency findings can lack a severity; old servers never
+    // print this row.
+    if open.unrated > 0 {
+        out.push_str(&format!("severity\tunrated\t{}\n", open.unrated));
+    }
     out.push_str("record\tstatus\tcritical\thigh\tmedium\tlow\ttotal\tmeaning\n");
     for info in &STATUSES {
         let counts = summary.counts(info.status);
@@ -1547,6 +1552,12 @@ Dependencies, any status      Critical  High  Medium  Low  Total
 
         let agent = render_agent(&summary);
         assert!(agent.contains("severity\thigh\t2\n"), "{agent}");
+        // evil-pkg is open with no severity: an agent summing these rows
+        // must still see it.
+        assert!(
+            agent.contains("severity\tlow\t0\nseverity\tunrated\t1\n"),
+            "{agent}"
+        );
         assert!(
             agent.contains(
                 "dependency_open\tmalicious\t0\t0\t0\t0\t1\t1\n\
