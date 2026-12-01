@@ -314,6 +314,17 @@ impl DependencyCounts {
             by_status,
         }
     }
+
+    /// `by_status`, or all zeros when there are no findings: nothing about
+    /// them is unknown, whatever the server version. The human summary keeps
+    /// `by_status` so that case prints as it did before statuses existed.
+    fn known_statuses(&self) -> Option<DependencyStatuses> {
+        match &self.by_status {
+            Some(statuses) => Some(statuses.clone()),
+            None if self.any_status.all().total() == 0 => Some(DependencyStatuses::default()),
+            None => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -553,10 +564,7 @@ impl ScanSummary {
     /// `None` when the dependency read failed or a dependency finding's status
     /// is unknown. A scan with no dependency findings has its open count.
     pub fn open_findings(&self) -> Option<usize> {
-        let counts = self.dependencies.as_ref().ok()?;
-        if counts.by_status.is_none() && counts.any_status.all().total() > 0 {
-            return None;
-        }
+        self.dependencies.as_ref().ok()?.known_statuses()?;
         Some(self.open().total())
     }
 
@@ -1054,15 +1062,11 @@ pub fn render_json(summary: &ScanSummary) -> String {
         "dependencies": match &summary.dependencies {
             Ok(counts) => {
                 let mut json = counts.any_status.json();
-                json["open"] = counts
-                    .by_status
+                let statuses = counts.known_statuses();
+                json["open"] = statuses
                     .as_ref()
                     .map_or(Value::Null, |statuses| statuses.open.json());
-                json["untriaged"] = counts
-                    .by_status
-                    .as_ref()
-                    .map(|statuses| statuses.untriaged)
-                    .into();
+                json["untriaged"] = statuses.map(|statuses| statuses.untriaged).into();
                 json["error"] = Value::Null;
                 json
             }
@@ -1402,6 +1406,8 @@ issue\to1\thigh\tCWE-89\tSQL Injection\tsrc/b.js:9
         assert_eq!(json["total_findings"], 8);
         // No dependency findings: nothing about them is unknown.
         assert_eq!(json["open_findings"], 2);
+        assert_eq!(json["dependencies"]["open"]["total"], 0);
+        assert_eq!(json["dependencies"]["untriaged"], 0);
     }
 
     #[test]
