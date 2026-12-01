@@ -270,7 +270,7 @@ pub struct DependencyStatuses {
     pub other: usize,
     /// `status: null`: no triage record. Doghouse's Dependencies page lists
     /// these under no status, so they count in the totals only.
-    pub untriaged: usize,
+    pub untriaged: DependencyKinds,
     pub unrecognized: Unrecognized,
 }
 
@@ -295,7 +295,7 @@ impl DependencyCounts {
             };
             match &issue.status {
                 None => by_status = None,
-                Some(None) => statuses.untriaged += 1,
+                Some(None) => statuses.untriaged.add(issue),
                 Some(Some(wire)) => match Status::parse(wire) {
                     Some(Status::Open) => statuses.open.add(issue),
                     Some(_) => statuses.other += 1,
@@ -757,7 +757,7 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
             let dependencies = counts.any_status.all().total();
             match &counts.by_status {
                 Some(statuses) => {
-                    let untriaged = match statuses.untriaged {
+                    let untriaged = match statuses.untriaged.all().total() {
                         0 => String::new(),
                         untriaged => format!(", {untriaged} with no status"),
                     };
@@ -791,8 +791,16 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
     if let Ok(counts) = &summary.dependencies {
         let malicious = counts.any_status.malicious.total();
         if malicious > 0 {
+            // Name malware with no status: `0 open` alone would read as clean.
             let open_note = match &counts.by_status {
-                Some(statuses) => format!(", {} open", statuses.open.malicious.total()),
+                Some(statuses) => {
+                    let mut note = format!(", {} open", statuses.open.malicious.total());
+                    match statuses.untriaged.malicious.total() {
+                        0 => {}
+                        untriaged => note.push_str(&format!(", {untriaged} with no status")),
+                    }
+                    note
+                }
                 None => String::new(),
             };
             out.push_str(&format!(
@@ -827,7 +835,11 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
                     "{unrated} dependency findings have no severity this CLI recognizes. They count in Total only.\n"
                 )),
             }
-            match counts.by_status.as_ref().map_or(0, |statuses| statuses.untriaged) {
+            match counts
+                .by_status
+                .as_ref()
+                .map_or(0, |statuses| statuses.untriaged.all().total())
+            {
                 0 => {}
                 1 => out.push_str(
                     "1 dependency finding has no status (no triage record). It counts in the totals only.\n",
@@ -961,9 +973,13 @@ pub fn render_agent(summary: &ScanSummary) -> String {
                     out.push_str(&format!("\t{}\t{}\n", tally.unrated, tally.total()));
                 }
             }
-            if let Some(statuses) = counts.by_status.as_ref().filter(|s| s.untriaged > 0) {
+            let untriaged = counts
+                .by_status
+                .as_ref()
+                .map_or(0, |statuses| statuses.untriaged.all().total());
+            if untriaged > 0 {
                 out.push_str("record\tcount\n");
-                out.push_str(&format!("dependency_no_status\t{}\n", statuses.untriaged));
+                out.push_str(&format!("dependency_no_status\t{untriaged}\n"));
             }
         }
         Err(error) => {
@@ -1066,7 +1082,9 @@ pub fn render_json(summary: &ScanSummary) -> String {
                 json["open"] = statuses
                     .as_ref()
                     .map_or(Value::Null, |statuses| statuses.open.json());
-                json["untriaged"] = statuses.map(|statuses| statuses.untriaged).into();
+                json["untriaged"] = statuses
+                    .map(|statuses| statuses.untriaged.all().total())
+                    .into();
                 json["error"] = Value::Null;
                 json
             }
@@ -1617,6 +1635,21 @@ Dependencies, any status      Critical  High  Medium  Low  Total
         assert_eq!(json["open_findings"], 1);
         assert_eq!(json["dependencies"]["untriaged"], 1);
         assert_eq!(json["dependencies"]["open"]["vulnerable"]["total"], 0);
+    }
+
+    #[test]
+    fn malware_with_no_status_is_named_not_shown_as_clean() {
+        let dependencies = vec![with_status(
+            dependency("evil-pkg", None, Some("malicious")),
+            None,
+        )];
+        let human = render_human(&summary_with_dependencies(Ok(dependencies), vec![]), false);
+        assert!(
+            human.contains(
+                "Malware: 1 malicious package in this scan's dependencies, 0 open, 1 with no status.\n"
+            ),
+            "{human}"
+        );
     }
 
     #[test]
