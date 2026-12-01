@@ -1852,6 +1852,7 @@ mod tests {
             severity: Some("CRITICAL".to_string()),
             classification: classification.map(|c| c.to_string()),
             cve: None,
+            status: None,
             package: SCAPackage {
                 name: "pkg".to_string(),
                 version: "1.0.0".to_string(),

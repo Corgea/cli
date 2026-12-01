@@ -223,34 +223,95 @@ impl From<SeverityCounts> for Tally {
     }
 }
 
-/// The scan's dependency findings in any status: the dependency endpoint
-/// does not report a finding's status.
+impl std::ops::Add for Tally {
+    type Output = Tally;
+
+    fn add(mut self, other: Self) -> Self {
+        self.rated += other.rated;
+        self.unrated += other.unrated;
+        self
+    }
+}
+
+/// Dependency findings split into malicious packages and the rest.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DependencyCounts {
+pub struct DependencyKinds {
     pub malicious: Tally,
     pub vulnerable: Tally,
 }
 
-impl DependencyCounts {
-    fn count(issues: &[SCAIssue]) -> Self {
-        let mut counts = DependencyCounts::default();
-        for issue in issues {
-            let tally = if issue.classification.as_deref() == Some("malicious") {
-                &mut counts.malicious
-            } else {
-                &mut counts.vulnerable
-            };
-            tally.add(Severity::parse_dependency(issue.severity.as_deref()));
-        }
-        counts
+impl DependencyKinds {
+    fn add(&mut self, issue: &SCAIssue) {
+        let tally = if issue.classification.as_deref() == Some("malicious") {
+            &mut self.malicious
+        } else {
+            &mut self.vulnerable
+        };
+        tally.add(Severity::parse_dependency(issue.severity.as_deref()));
     }
 
     fn all(&self) -> Tally {
-        let mut rated = self.malicious.rated;
-        rated += self.vulnerable.rated;
-        Tally {
-            rated,
-            unrated: self.malicious.unrated + self.vulnerable.unrated,
+        self.malicious + self.vulnerable
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "malicious": self.malicious.json(),
+            "vulnerable": self.vulnerable.json(),
+            "total": self.all().total(),
+        })
+    }
+}
+
+/// The scan's dependency findings by the status the server reports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DependencyStatuses {
+    pub open: DependencyKinds,
+    pub other: usize,
+    /// `status: null`: no triage record. Doghouse's Dependencies page lists
+    /// these under no status, so they count in the totals only.
+    pub untriaged: usize,
+    pub unrecognized: Unrecognized,
+}
+
+/// The scan's dependency findings in any status, and by status when the
+/// server reports one for each finding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DependencyCounts {
+    pub any_status: DependencyKinds,
+    /// `None` when a finding comes without a `status` key, as from servers
+    /// before doghouse#2913: the open count is then unknown, never guessed.
+    pub by_status: Option<DependencyStatuses>,
+}
+
+impl DependencyCounts {
+    fn count(issues: &[SCAIssue]) -> Self {
+        let mut any_status = DependencyKinds::default();
+        let mut by_status = (!issues.is_empty()).then(DependencyStatuses::default);
+        for issue in issues {
+            any_status.add(issue);
+            let Some(statuses) = by_status.as_mut() else {
+                continue;
+            };
+            match &issue.status {
+                None => by_status = None,
+                Some(None) => statuses.untriaged += 1,
+                Some(Some(wire)) => match Status::parse(wire) {
+                    Some(Status::Open) => statuses.open.add(issue),
+                    Some(_) => statuses.other += 1,
+                    None => {
+                        statuses.unrecognized.count += 1;
+                        statuses
+                            .unrecognized
+                            .values
+                            .insert(format!("status={wire}"));
+                    }
+                },
+            }
+        }
+        DependencyCounts {
+            any_status,
+            by_status,
         }
     }
 }
@@ -471,8 +532,43 @@ impl ScanSummary {
     /// `None` when the dependency read failed: the total is unknown, and a
     /// count without dependencies would read as clean for a malware-only scan.
     pub fn total_findings(&self) -> Option<usize> {
-        let dependencies = self.dependencies.as_ref().ok()?.all().total();
+        let dependencies = self.dependencies.as_ref().ok()?.any_status.all().total();
         Some(self.code_findings() + dependencies)
+    }
+
+    fn dependency_statuses(&self) -> Option<&DependencyStatuses> {
+        self.dependencies.as_ref().ok()?.by_status.as_ref()
+    }
+
+    /// Open code findings, plus open dependency findings when the server
+    /// reports their status.
+    fn open(&self) -> Tally {
+        let code = self.counts(Status::Open).into();
+        match self.dependency_statuses() {
+            Some(statuses) => code + statuses.open.all(),
+            None => code,
+        }
+    }
+
+    /// `None` when the dependency read failed or a dependency finding's status
+    /// is unknown. A scan with no dependency findings has its open count.
+    pub fn open_findings(&self) -> Option<usize> {
+        let counts = self.dependencies.as_ref().ok()?;
+        if counts.by_status.is_none() && counts.any_status.all().total() > 0 {
+            return None;
+        }
+        Some(self.open().total())
+    }
+
+    /// Code and dependency findings with a value this CLI does not recognize.
+    fn all_unrecognized(&self) -> Unrecognized {
+        let mut all = self.unrecognized.clone();
+        if let Some(statuses) = self.dependency_statuses() {
+            all.count += statuses.unrecognized.count;
+            all.values
+                .extend(statuses.unrecognized.values.iter().cloned());
+        }
+        all
     }
 
     fn code_findings(&self) -> usize {
@@ -584,11 +680,18 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
     const STATUS_TITLE: &str = "Code findings by status";
     const STATUS_TOTAL: &str = "Total";
 
-    let open_rows = vec![(CODE_ROW_LABEL, summary.counts(Status::Open).into())];
+    const MALICIOUS_ROW: &str = "Malicious packages";
+    const VULNERABLE_ROW: &str = "Vulnerable packages";
+
+    let mut open_rows = vec![(CODE_ROW_LABEL, summary.counts(Status::Open).into())];
+    if let Some(statuses) = summary.dependency_statuses() {
+        open_rows.push((MALICIOUS_ROW, statuses.open.malicious));
+        open_rows.push((VULNERABLE_ROW, statuses.open.vulnerable));
+    }
     let dependency_rows: Vec<(&str, Tally)> = match &summary.dependencies {
         Ok(counts) => vec![
-            ("Malicious packages", counts.malicious),
-            ("Vulnerable packages", counts.vulnerable),
+            (MALICIOUS_ROW, counts.any_status.malicious),
+            (VULNERABLE_ROW, counts.any_status.vulnerable),
         ],
         Err(_) => Vec::new(),
     };
@@ -621,7 +724,7 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
     };
 
     let scan = &summary.scan;
-    let open = summary.counts(Status::Open).total();
+    let open = summary.open().total();
     let code = summary.code_findings();
     let mut title = format!("Scan complete: {}", scan.project);
     if let Some(branch) = &scan.branch {
@@ -632,7 +735,7 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
     if scan.reused_recent_scan == RecentScanReuse::Reused {
         out.push_str("Reused a recent scan of this commit.\n");
     }
-    let unrecognized = summary.unrecognized.count;
+    let unrecognized = summary.all_unrecognized().count;
     let unrecognized_note = if unrecognized > 0 {
         format!(", {unrecognized} unrecognized")
     } else {
@@ -640,28 +743,52 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
     };
     // Without the dependency findings the total is unknown: name the count
     // as code findings so it never reads as the scan's total.
-    let (total, kind, dependency_note) = match &summary.dependencies {
+    let code_other = code - summary.counts(Status::Open).total() - summary.unrecognized.count;
+    let (total, kind, other, dependency_note) = match &summary.dependencies {
         Ok(counts) => {
-            let dependencies = counts.all().total();
-            (
-                code + dependencies,
-                "",
-                format!(", {dependencies} in dependencies"),
-            )
+            let dependencies = counts.any_status.all().total();
+            match &counts.by_status {
+                Some(statuses) => {
+                    let untriaged = match statuses.untriaged {
+                        0 => String::new(),
+                        untriaged => format!(", {untriaged} with no status"),
+                    };
+                    (
+                        code + dependencies,
+                        "",
+                        code_other + statuses.other,
+                        format!("{untriaged}, {dependencies} of them in dependencies"),
+                    )
+                }
+                None => (
+                    code + dependencies,
+                    "",
+                    code_other,
+                    format!(", {dependencies} in dependencies"),
+                ),
+            }
         }
-        Err(_) => (code, "code ", ", dependencies not fetched".to_string()),
+        Err(_) => (
+            code,
+            "code ",
+            code_other,
+            ", dependencies not fetched".to_string(),
+        ),
     };
     out.push_str(&format!(
-        "{total} {kind}{} in this scan: {}, {} in other states{unrecognized_note}{dependency_note}.\n",
+        "{total} {kind}{} in this scan: {}, {other} in other states{unrecognized_note}{dependency_note}.\n",
         if total == 1 { "finding" } else { "findings" },
         ledger.paint(&format!("{open} open"), BOLD),
-        code - open - unrecognized
     ));
     if let Ok(counts) = &summary.dependencies {
-        let malicious = counts.malicious.total();
+        let malicious = counts.any_status.malicious.total();
         if malicious > 0 {
+            let open_note = match &counts.by_status {
+                Some(statuses) => format!(", {} open", statuses.open.malicious.total()),
+                None => String::new(),
+            };
             out.push_str(&format!(
-                "{} {malicious} malicious {} in this scan's dependencies.\n",
+                "{} {malicious} malicious {} in this scan's dependencies{open_note}.\n",
                 ledger.paint("Malware:", MALWARE),
                 if malicious == 1 {
                     "package"
@@ -673,15 +800,11 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
     }
     out.push('\n');
 
-    out.push_str(&ledger.table(
-        OPEN_TITLE,
-        &open_rows,
-        (OPEN_TOTAL, summary.counts(Status::Open).into()),
-    ));
+    out.push_str(&ledger.table(OPEN_TITLE, &open_rows, (OPEN_TOTAL, summary.open())));
     out.push('\n');
     match &summary.dependencies {
         Ok(counts) => {
-            let all = counts.all();
+            let all = counts.any_status.all();
             out.push_str(&ledger.table(
                 DEPENDENCY_TITLE,
                 &dependency_rows,
@@ -694,6 +817,15 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
                 ),
                 unrated => out.push_str(&format!(
                     "{unrated} dependency findings have no severity this CLI recognizes. They count in Total only.\n"
+                )),
+            }
+            match counts.by_status.as_ref().map_or(0, |statuses| statuses.untriaged) {
+                0 => {}
+                1 => out.push_str(
+                    "1 dependency finding has no status (no triage record). It counts in the totals only.\n",
+                ),
+                untriaged => out.push_str(&format!(
+                    "{untriaged} dependency findings have no status (no triage record). They count in the totals only.\n"
                 )),
             }
         }
@@ -709,11 +841,12 @@ pub fn render_human(summary: &ScanSummary, color: bool) -> String {
         (STATUS_TOTAL, summary.all_statuses().into()),
     ));
 
-    if summary.unrecognized.count > 0 {
+    let unrecognized = summary.all_unrecognized();
+    if unrecognized.count > 0 {
         out.push_str(&format!(
             "\n{} more finding(s) have a value this CLI does not recognize ({}). They count in the total above only; update the CLI to see them in a row.\n",
-            summary.unrecognized.count,
-            unrecognized_list(&summary.unrecognized)
+            unrecognized.count,
+            unrecognized_list(&unrecognized)
         ));
     }
 
@@ -778,13 +911,13 @@ pub fn render_agent(summary: &ScanSummary) -> String {
         },
         tsv_cell(&summary.results_url)
     ));
-    let open = summary.counts(Status::Open);
+    let open = summary.open();
     out.push_str("record\tseverity\topen\n");
     for severity in Severity::ALL {
         out.push_str(&format!(
             "severity\t{}\t{}\n",
             severity.key(),
-            open.get(severity)
+            open.rated.get(severity)
         ));
     }
     out.push_str("record\tstatus\tcritical\thigh\tmedium\tlow\ttotal\tmeaning\n");
@@ -799,15 +932,25 @@ pub fn render_agent(summary: &ScanSummary) -> String {
     match &summary.dependencies {
         Ok(counts) => {
             out.push_str("record\tkind\tcritical\thigh\tmedium\tlow\tunrated\ttotal\n");
-            for (kind, tally) in [
-                ("malicious", counts.malicious),
-                ("vulnerable", counts.vulnerable),
-            ] {
-                out.push_str(&format!("dependency\t{kind}"));
-                for severity in Severity::ALL {
-                    out.push_str(&format!("\t{}", tally.rated.get(severity)));
+            let mut kinds = vec![("dependency", counts.any_status)];
+            if let Some(statuses) = &counts.by_status {
+                kinds.push(("dependency_open", statuses.open));
+            }
+            for (record, kinds) in kinds {
+                for (kind, tally) in [
+                    ("malicious", kinds.malicious),
+                    ("vulnerable", kinds.vulnerable),
+                ] {
+                    out.push_str(&format!("{record}\t{kind}"));
+                    for severity in Severity::ALL {
+                        out.push_str(&format!("\t{}", tally.rated.get(severity)));
+                    }
+                    out.push_str(&format!("\t{}\t{}\n", tally.unrated, tally.total()));
                 }
-                out.push_str(&format!("\t{}\t{}\n", tally.unrated, tally.total()));
+            }
+            if let Some(statuses) = counts.by_status.as_ref().filter(|s| s.untriaged > 0) {
+                out.push_str("record\tcount\n");
+                out.push_str(&format!("dependency_no_status\t{}\n", statuses.untriaged));
             }
         }
         Err(error) => {
@@ -815,12 +958,13 @@ pub fn render_agent(summary: &ScanSummary) -> String {
             out.push_str(&format!("dependency_error\t{}\n", tsv_cell(error)));
         }
     }
-    if summary.unrecognized.count > 0 {
+    let unrecognized = summary.all_unrecognized();
+    if unrecognized.count > 0 {
         out.push_str("record\tcount\tvalues\n");
         out.push_str(&format!(
             "unrecognized\t{}\t{}\n",
-            summary.unrecognized.count,
-            tsv_cell(&unrecognized_list(&summary.unrecognized))
+            unrecognized.count,
+            tsv_cell(&unrecognized_list(&unrecognized))
         ));
     }
     if !summary.fix_first.is_empty() {
@@ -868,6 +1012,7 @@ pub fn render_json(summary: &ScanSummary) -> String {
         RecentScanReuse::Reused => scan_json["reused_recent_scan"] = true.into(),
     }
     let gate = &summary.gate;
+    let unrecognized = summary.all_unrecognized();
     let mut by_status = Map::new();
     for info in &STATUSES {
         by_status.insert(info.key.into(), summary.counts(info.status).json());
@@ -899,24 +1044,35 @@ pub fn render_json(summary: &ScanSummary) -> String {
             "tripped": gate.tripped(),
         },
         "total_findings": summary.total_findings(),
+        "open_findings": summary.open_findings(),
         "by_status": by_status,
         "dependencies": match &summary.dependencies {
-            Ok(counts) => json!({
-                "malicious": counts.malicious.json(),
-                "vulnerable": counts.vulnerable.json(),
-                "total": counts.all().total(),
-                "error": null,
-            }),
+            Ok(counts) => {
+                let mut json = counts.any_status.json();
+                json["open"] = counts
+                    .by_status
+                    .as_ref()
+                    .map_or(Value::Null, |statuses| statuses.open.json());
+                json["untriaged"] = counts
+                    .by_status
+                    .as_ref()
+                    .map(|statuses| statuses.untriaged)
+                    .into();
+                json["error"] = Value::Null;
+                json
+            }
             Err(error) => json!({
                 "malicious": null,
                 "vulnerable": null,
                 "total": null,
+                "open": null,
+                "untriaged": null,
                 "error": error,
             }),
         },
         "unrecognized": {
-            "count": summary.unrecognized.count,
-            "values": summary.unrecognized.values,
+            "count": unrecognized.count,
+            "values": unrecognized.values,
         },
         "fix_first": fix_first,
         "results_url": summary.results_url,
@@ -982,6 +1138,7 @@ mod tests {
             severity: severity.map(str::to_string),
             classification: classification.map(str::to_string),
             cve: None,
+            status: None,
             package: SCAPackage {
                 name: name.into(),
                 version: "1.0.0".into(),
@@ -1238,6 +1395,8 @@ issue\to1\thigh\tCWE-89\tSQL Injection\tsrc/b.js:9
         assert_eq!(json["by_status"]["false_positive"]["medium"], 1);
         assert_eq!(json["fix_first"][0]["severity"], "critical");
         assert_eq!(json["total_findings"], 8);
+        // No dependency findings: nothing about them is unknown.
+        assert_eq!(json["open_findings"], 2);
     }
 
     #[test]
@@ -1301,6 +1460,10 @@ Go to https://corgea.test/scan to see results.
         assert_eq!(json["dependencies"]["malicious"]["unrated"], 1);
         assert_eq!(json["dependencies"]["vulnerable"]["high"], 1);
         assert_eq!(json["dependencies"]["error"], Value::Null);
+        // No `status` from the server: the open count is unknown, never zero.
+        assert_eq!(json.get("open_findings"), Some(&Value::Null));
+        assert_eq!(json["dependencies"].get("open"), Some(&Value::Null));
+        assert_eq!(json["dependencies"].get("untriaged"), Some(&Value::Null));
     }
 
     #[test]
@@ -1339,6 +1502,151 @@ Go to https://corgea.test/scan to see results.
         assert_eq!(json["dependencies"]["total"], Value::Null);
         assert_eq!(json["dependencies"]["malicious"], Value::Null);
         assert_eq!(json["total_findings"], Value::Null);
+    }
+
+    fn with_status(mut dependency: SCAIssue, status: Option<&str>) -> SCAIssue {
+        dependency.status = Some(status.map(str::to_string));
+        dependency
+    }
+
+    #[test]
+    fn open_dependency_findings_count_as_open() {
+        let dependencies = vec![
+            with_status(
+                dependency("evil-pkg", None, Some("malicious")),
+                Some("open"),
+            ),
+            with_status(
+                dependency("flatmap-stream", Some("CRITICAL"), Some("malicious")),
+                Some("accepted_risk"),
+            ),
+            with_status(dependency("lodash", Some("high"), None), Some("open")),
+            with_status(dependency("minimist", Some("low"), None), Some("fixed")),
+        ];
+        let summary = summary_with_dependencies(
+            Ok(dependencies),
+            vec![issue("o1", "open", "HI", "src/a.js", 1)],
+        );
+        let human = render_human(&summary, false);
+        let head = "
+Scan complete: goof, branch main, scan scan-1
+5 findings in this scan: 3 open, 2 in other states, 4 of them in dependencies.
+Malware: 2 malicious packages in this scan's dependencies, 1 open.
+
+Open issues                   Critical  High  Medium  Low  Total
+----------------------------------------------------------------
+SAST, Logic & Auth, Secrets          0     1       0    0      1
+Malicious packages                   0     0       0    0      1
+Vulnerable packages                  0     1       0    0      1
+----------------------------------------------------------------
+Total open                           0     2       0    0      3
+
+Dependencies, any status      Critical  High  Medium  Low  Total
+";
+        assert!(human.starts_with(head), "{human}");
+
+        let agent = render_agent(&summary);
+        assert!(agent.contains("severity\thigh\t2\n"), "{agent}");
+        assert!(
+            agent.contains(
+                "dependency_open\tmalicious\t0\t0\t0\t0\t1\t1\n\
+                 dependency_open\tvulnerable\t0\t1\t0\t0\t0\t1\n"
+            ),
+            "{agent}"
+        );
+
+        let json: Value = serde_json::from_str(&render_json(&summary)).unwrap();
+        assert_eq!(json["open_findings"], 3);
+        assert_eq!(json["by_status"]["open"]["total"], 1);
+        assert_eq!(json["dependencies"]["open"]["malicious"]["total"], 1);
+        assert_eq!(json["dependencies"]["open"]["malicious"]["unrated"], 1);
+        assert_eq!(json["dependencies"]["open"]["vulnerable"]["high"], 1);
+        assert_eq!(json["dependencies"]["open"]["total"], 2);
+        assert_eq!(json["dependencies"]["untriaged"], 0);
+        assert_eq!(json["total_findings"], 5);
+    }
+
+    #[test]
+    fn a_null_dependency_status_is_not_open() {
+        // Doghouse's Dependencies page lists a finding with no triage record
+        // under no status, Open included.
+        let dependencies = vec![
+            with_status(
+                dependency("evil-pkg", None, Some("malicious")),
+                Some("open"),
+            ),
+            with_status(dependency("no-triage-pkg", Some("HIGH"), None), None),
+        ];
+        let summary = summary_with_dependencies(Ok(dependencies), vec![]);
+        let human = render_human(&summary, false);
+        assert!(
+            human.contains(
+                "2 findings in this scan: 1 open, 0 in other states, 1 with no status, 2 of them in dependencies.\n"
+            ),
+            "{human}"
+        );
+        assert!(
+            human.contains(
+                "1 dependency finding has no status (no triage record). It counts in the totals only.\n"
+            ),
+            "{human}"
+        );
+        assert!(
+            human.contains("Total open                           0     0       0    0      1\n"),
+            "{human}"
+        );
+        assert!(render_agent(&summary).contains("record\tcount\ndependency_no_status\t1\n"));
+        let json: Value = serde_json::from_str(&render_json(&summary)).unwrap();
+        assert_eq!(json["open_findings"], 1);
+        assert_eq!(json["dependencies"]["untriaged"], 1);
+        assert_eq!(json["dependencies"]["open"]["vulnerable"]["total"], 0);
+    }
+
+    #[test]
+    fn an_unknown_dependency_status_is_unrecognized() {
+        let dependencies = vec![
+            with_status(
+                dependency("evil-pkg", None, Some("malicious")),
+                Some("open"),
+            ),
+            with_status(dependency("lodash", Some("high"), None), Some("snoozed")),
+        ];
+        let summary = summary_with_dependencies(Ok(dependencies), vec![]);
+        let human = render_human(&summary, false);
+        assert!(
+            human.contains(
+                "2 findings in this scan: 1 open, 0 in other states, 1 unrecognized, 2 of them in dependencies.\n"
+            ),
+            "{human}"
+        );
+        assert!(human.contains("(status=snoozed)"), "{human}");
+        assert!(render_agent(&summary).contains("unrecognized\t1\tstatus=snoozed\n"));
+        let json: Value = serde_json::from_str(&render_json(&summary)).unwrap();
+        assert_eq!(json["open_findings"], 1);
+        assert_eq!(json["unrecognized"]["count"], 1);
+        assert_eq!(json["unrecognized"]["values"][0], "status=snoozed");
+        assert_eq!(json["total_findings"], 2);
+    }
+
+    #[test]
+    fn dependency_statuses_count_only_when_every_finding_reports_one() {
+        let dependencies = vec![
+            with_status(
+                dependency("evil-pkg", None, Some("malicious")),
+                Some("open"),
+            ),
+            dependency("lodash", Some("high"), None),
+        ];
+        let summary = summary_with_dependencies(Ok(dependencies), vec![]);
+        let human = render_human(&summary, false);
+        assert!(
+            human.contains(
+                "2 findings in this scan: 0 open, 0 in other states, 2 in dependencies.\n"
+            ),
+            "{human}"
+        );
+        let json: Value = serde_json::from_str(&render_json(&summary)).unwrap();
+        assert_eq!(json.get("open_findings"), Some(&Value::Null));
     }
 
     #[test]

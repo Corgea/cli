@@ -2724,8 +2724,26 @@ pub struct SCAIssue {
     pub severity: Option<String>,
     pub classification: Option<String>,
     pub cve: Option<String>,
+    /// Outer `None`: the server sends no `status`, as before doghouse#2913.
+    /// Inner `None`: the server sends `null`, a finding with no triage record.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status: Option<Option<String>>,
     pub package: SCAPackage,
     pub location: SCALocation,
+}
+
+/// Wraps a field that is in the payload, `null` included, so an absent key
+/// (left to `#[serde(default)]`) stays distinct from a `null` one.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -2754,6 +2772,34 @@ pub struct SCAIssuesResponse {
 mod tests {
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue};
+
+    fn sca_issue_status(status_field: &str) -> Option<Option<String>> {
+        let raw = format!(
+            r#"{{
+                "id": "sca-1",
+                "created_at": "2026-01-01T00:00:00Z",
+                "description": null,
+                "details": null,
+                "severity": null,
+                "classification": "malicious",
+                "cve": null,
+                {status_field}
+                "package": {{"name": "evil-pkg", "version": "1.0.0", "ecosystem": "npm", "fix_version": null}},
+                "location": {{"path": "package-lock.json"}}
+            }}"#
+        );
+        serde_json::from_str::<SCAIssue>(&raw).unwrap().status
+    }
+
+    #[test]
+    fn sca_issue_status_tells_an_absent_key_from_null() {
+        assert_eq!(sca_issue_status(""), None);
+        assert_eq!(sca_issue_status(r#""status": null,"#), Some(None));
+        assert_eq!(
+            sca_issue_status(r#""status": "open","#),
+            Some(Some("open".into()))
+        );
+    }
 
     #[test]
     fn issue_json_omits_scanner_metadata_that_list_and_scan_reports_reemit() {
