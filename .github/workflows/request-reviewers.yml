@@ -1,0 +1,24 @@
+# Requests reviewers that review every PR but must not count as code owners.
+name: Request reviewers
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review]
+permissions:
+  pull-requests: write
+jobs:
+  request:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request corgea-security
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          for reviewer in corgea-security; do
+            if [ "$reviewer" != "$AUTHOR" ]; then
+              gh api -X POST "repos/$REPO/pulls/$PR/requested_reviewers" -f "reviewers[]=$reviewer" >/dev/null
+            fi
+          done
