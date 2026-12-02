@@ -645,8 +645,11 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
 
 fn registry_version<'a>(name: &str, resolution: &'a str) -> Option<&'a str> {
     let base = name.rsplit('/').next().unwrap_or(name);
-    let version = match resolution.split_once("/-/") {
-        Some((_, file)) => file
+    let version = match resolution
+        .strip_prefix("https://registry.npmjs.org/")
+        .and_then(|path| path.strip_prefix(name)?.strip_prefix("/-/"))
+    {
+        Some(file) => file
             .strip_prefix(base)?
             .strip_prefix('-')?
             .strip_suffix(".tgz")?,
@@ -1006,6 +1009,7 @@ mod tests {
         "gh": ["ms@github:vercel/ms#7920885", {}, "vercel-ms-7920885"],
         "gl": ["gl@git+ssh://git@gitlab.com/u/r.git#abc", {}, "abc"],
         "tar": ["ms@https://registry.npmjs.org/ms/-/ms-2.0.0.tgz", {}, "sha512-f"],
+        "evil": ["ms@https://evil.example/ms/-/ms-9.9.9.tgz", {}, "sha512-g"],
       },
     }"#;
 
