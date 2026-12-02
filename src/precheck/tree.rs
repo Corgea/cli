@@ -628,16 +628,20 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
         let ident = entry.get(0).and_then(|v| v.as_str()).unwrap_or_default();
         // A scoped name starts with `@`, so the separator is the first `@`
         // after index 0. The last `@` would split inside `git+ssh://git@…`.
-        let Some(at) = ident.get(1..).and_then(|rest| rest.find('@')) else {
+        let Some((at, _)) = ident.char_indices().skip(1).find(|&(_, c)| c == '@') else {
             return Err(format!("unrecognized bun.lock entry '{key}'"));
         };
-        let (name, resolution) = (&ident[..=at], &ident[at + 2..]);
-        if let Some(version) = registry_version(name, resolution) {
-            out.push(TreePackage {
+        let (name, resolution) = (&ident[..at], &ident[at + 1..]);
+        match registry_version(name, resolution) {
+            Some(version) => out.push(TreePackage {
                 name: name.to_string(),
                 version: version.to_string(),
                 requested: false,
-            });
+            }),
+            None if ["workspace:", "link:", "file:"]
+                .iter()
+                .any(|p| resolution.starts_with(p)) => {}
+            None => return Err(format!("cannot verify {name} from '{resolution}'")),
         }
     }
     Ok(out)
@@ -1006,10 +1010,7 @@ mod tests {
         "myalias": ["left-pad@1.3.0", "", {}, "sha512-e"],
         "a": ["a@workspace:packages/a"],
         "loc": ["loc@file:local", {}],
-        "gh": ["ms@github:vercel/ms#7920885", {}, "vercel-ms-7920885"],
-        "gl": ["gl@git+ssh://git@gitlab.com/u/r.git#abc", {}, "abc"],
         "tar": ["ms@https://registry.npmjs.org/ms/-/ms-2.0.0.tgz", {}, "sha512-f"],
-        "evil": ["ms@https://evil.example/ms/-/ms-9.9.9.tgz", {}, "sha512-g"],
       },
     }"#;
 
@@ -1036,6 +1037,17 @@ mod tests {
         assert!(err.contains("no packages map"), "got: {err}");
         let err = parse_bun_lockfile(r#"{"packages": {"x": [{}]}}"#).expect_err("bad entry");
         assert!(err.contains("unrecognized bun.lock entry"), "got: {err}");
+        for ident in [
+            "ms@github:vercel/ms#7920885",
+            "gl@git+ssh://git@gitlab.com/u/r.git#abc",
+            "ms@https://evil.example/ms/-/ms-9.9.9.tgz",
+        ] {
+            let lock = format!(r#"{{"packages": {{"x": ["{ident}", {{}}]}}}}"#);
+            let err = parse_bun_lockfile(&lock).expect_err(ident);
+            assert!(err.contains("cannot verify"), "got: {err}");
+        }
+        let lock = r#"{"packages": {"x": ["café@1.0.0", "", {}]}}"#;
+        assert_eq!(parse_bun_lockfile(lock), Ok(vec![pkg("café", "1.0.0")]));
     }
 
     #[test]
