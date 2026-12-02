@@ -1,8 +1,3 @@
-//! `corgea shims install|uninstall`: shell functions that run plain `npm`,
-//! `pip`, ... as `corgea npm -- ...`. Function lookup beats PATH, so `nvm use`,
-//! pyenv and corepack cannot bypass them, and the `corgea` child resolves the
-//! real binary on PATH, where functions do not exist, so nothing recurses.
-
 use corgea::precheck::PackageManager;
 use std::path::{Path, PathBuf};
 
@@ -46,7 +41,6 @@ pub enum Shell {
     Fish,
 }
 
-/// `(command typed, corgea subcommand)` for every shimmed command.
 fn shims() -> impl Iterator<Item = (&'static str, &'static str)> {
     PackageManager::ALL
         .iter()
@@ -147,14 +141,10 @@ fn read(file: &Path) -> Result<String, String> {
     }
 }
 
-/// Writes in place, never renamed over: rc files are often symlinks into a
-/// dotfiles repo.
 fn write(file: &Path, content: &str) -> Result<(), String> {
     std::fs::write(file, content).map_err(|e| format!("cannot write {}: {e}", file.display()))
 }
 
-/// The helper plus one function per shimmed command. `exe` is single-quoted,
-/// so a path with spaces or quotes stays one word.
 fn functions(shell: Shell, exe: &str) -> String {
     let (helper, exe, line): (_, _, fn(&str, &str) -> String) = match shell {
         Shell::Zsh | Shell::Bash => (
@@ -169,12 +159,10 @@ fn functions(shell: Shell, exe: &str) -> String {
         ),
     };
     let mut text = HEADER.to_string() + &helper.replace("{warn}", WARN).replace("{exe}", &exe);
-    text.extend(shims().map(|(c, s)| line(c, s)));
+    text.extend(shims().map(|(typed, subcommand)| line(typed, subcommand)));
     text
 }
 
-/// Byte range of the managed block in an rc file: the start marker line
-/// through the end marker, excluding the end marker's newline.
 fn block_span(content: &str) -> Result<Option<std::ops::Range<usize>>, String> {
     let mut start = None;
     let mut offset = 0;
@@ -193,9 +181,6 @@ fn block_span(content: &str) -> Result<Option<std::ops::Range<usize>>, String> {
     }
 }
 
-/// `content` with `block` replacing the managed block in place, or appended.
-/// A file with no trailing newline gets one before the block and none after,
-/// so `without_block` can restore it byte for byte.
 fn with_block(content: &str, block: &str) -> Result<String, String> {
     Ok(match block_span(content)? {
         Some(span) => format!("{}{block}{}", &content[..span.start], &content[span.end..]),
@@ -204,7 +189,6 @@ fn with_block(content: &str, block: &str) -> Result<String, String> {
     })
 }
 
-/// `content` without the managed block, or `None` when there is none.
 fn without_block(content: &str) -> Result<Option<String>, String> {
     let Some(span) = block_span(content)? else {
         return Ok(None);
@@ -224,7 +208,7 @@ mod tests {
     fn block_round_trips_and_replaces_in_place() {
         let block = format!("{START}\nnew\n{END}");
         let removed = |content: &str| without_block(content).unwrap();
-        for original in ["", "a\n", "a\n\n"] {
+        for original in ["", "a", "a\n", "a\n\n"] {
             let installed = with_block(original, &block).unwrap();
             assert_eq!(removed(&installed).as_deref(), Some(original));
         }
