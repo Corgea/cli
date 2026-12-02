@@ -583,12 +583,14 @@ pub struct UploadOptions {
 /// they were uploaded, so a baseline lookup that described this run any other
 /// way would be offered scans the upload is then refused for.
 pub fn uploaded_scan_configs(scan_type: Option<&str>) -> Option<String> {
-    let scan_type = scan_type?;
-    Some(if scan_type.contains("blast") {
-        "base".to_string()
-    } else {
-        scan_type.to_string()
-    })
+    let scan_configs: Vec<&str> = scan_type?
+        .split(',')
+        .map(|scan_type| match scan_type.trim() {
+            "blast" => "base",
+            other => other,
+        })
+        .collect();
+    Some(scan_configs.join(","))
 }
 
 pub fn upload_zip(
@@ -2849,14 +2851,18 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_type_containing_blast_is_looked_up_as_it_is_uploaded() {
+    fn blast_is_uploaded_as_base_and_the_other_scan_types_are_kept() {
         assert_eq!(
-            uploaded_scan_configs(Some("blast,secrets")).as_deref(),
+            uploaded_scan_configs(Some("blast")).as_deref(),
             Some("base")
         );
         assert_eq!(
+            uploaded_scan_configs(Some("secrets,blast,pii")).as_deref(),
+            Some("secrets,base,pii")
+        );
+        assert_eq!(
             comparable_scan_configs_sent(Some("blast,secrets")),
-            ["base"]
+            ["base,secrets"]
         );
     }
     use reqwest::header::{HeaderMap, HeaderValue};

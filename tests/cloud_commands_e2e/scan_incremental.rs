@@ -1672,11 +1672,12 @@ fn every_baseline_lookup_names_the_scan_type_the_upload_carries() {
     assert_lookups_and_upload_agree("policy,secrets", "policy,secrets");
 }
 
-/// `--scan-type blast` is uploaded as `base`, and the lookup has to describe
-/// the run the way the upload does or the two would name different settings.
+/// `--scan-type blast` is uploaded as `base` beside the other scan types, and
+/// the lookup has to describe the run the way the upload does or the two would
+/// name different settings.
 #[test]
 fn a_blast_scan_type_is_looked_up_under_the_name_it_is_uploaded_as() {
-    assert_lookups_and_upload_agree("blast", "base");
+    assert_lookups_and_upload_agree("secrets,blast", "secrets,base");
 }
 
 /// A run that scans only some policies holds policy findings of those alone,
