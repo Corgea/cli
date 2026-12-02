@@ -489,12 +489,7 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
 
     // `npm ci` installs the lockfile exactly as written — gate it from the
     // project lockfile directly.
-    if manager == PackageManager::Npm
-        && matches!(
-            subcommand.as_str(),
-            "ci" | "ic" | "clean-install" | "install-clean" | "isntall-clean"
-        )
-    {
+    if manager == PackageManager::Npm && is_npm_ci(subcommand) {
         return run_npm_ci(subcommand, rest, opts);
     }
 
@@ -541,6 +536,32 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
         parsed,
         || exec::exec_install_with_args(manager, subcommand, rest, json),
         opts,
+    )
+}
+
+/// Whether `run_install` would gate `cmd` (or refuse it) rather than pass it
+/// through. Reads only `cmd`, never the config.
+pub fn installs(manager: PackageManager, cmd: &[String]) -> bool {
+    if manager == PackageManager::Uv {
+        let sub = parse::uv_subcommand(cmd);
+        return matches!(sub.first().map(String::as_str), Some("install" | "i"))
+            || !matches!(
+                parse::classify_uv_command(sub),
+                parse::UvCommand::Passthrough
+            );
+    }
+    let Some(sub) = find_subcommand(manager, cmd).map(|i| cmd[i].as_str()) else {
+        return cmd.is_empty() && manager == PackageManager::Yarn;
+    };
+    manager.is_install_subcommand(sub)
+        || (manager == PackageManager::Npm && is_npm_ci(sub))
+        || (manager == PackageManager::Pip && sub == "add")
+}
+
+fn is_npm_ci(sub: &str) -> bool {
+    matches!(
+        sub,
+        "ci" | "ic" | "clean-install" | "install-clean" | "isntall-clean"
     )
 }
 
@@ -1236,6 +1257,30 @@ fn run_verdict_pass(
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn installs_matches_what_the_gate_checks() {
+        use PackageManager::*;
+        let cases: &[(PackageManager, &str, bool)] = &[
+            (Npm, "install x", true),
+            (Npm, "--silent i -g x", true),
+            (Npm, "ci", true),
+            (Npm, "run dev", false),
+            (Npm, "--version", false),
+            (Npm, "", false),
+            (Yarn, "", true),
+            (Pip, "add x", true),
+            (Pip, "list", false),
+            (Uv, "pip install x", true),
+            (Uv, "install x", true),
+            (Uv, "sync", true),
+            (Uv, "run x.py", false),
+        ];
+        for &(manager, cmd, expected) in cases {
+            let cmd: Vec<String> = cmd.split_whitespace().map(String::from).collect();
+            assert_eq!(installs(manager, &cmd), expected, "{manager:?} {cmd:?}");
+        }
+    }
 
     #[test]
     fn all_lists_every_package_manager() {

@@ -131,27 +131,26 @@ fn ctrl_c_returns_only_after_the_package_manager_exits() {
         .process_group(0)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !ready.exists() {
-        assert!(Instant::now() < deadline, "npm never started");
-        std::thread::sleep(Duration::from_millis(20));
-    }
     let group = format!("-{}", child.id());
-    assert!(std::process::Command::new("/bin/kill")
-        .args(["-INT", "--", &group])
-        .status()
-        .unwrap()
-        .success());
+    let kill = |signal: &str| {
+        let kill = std::process::Command::new("/bin/kill")
+            .args([signal, "--", &group])
+            .status();
+        kill.unwrap().success()
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut interrupted = false;
     let status = loop {
+        if !interrupted && ready.exists() {
+            interrupted = kill("-INT");
+            assert!(interrupted, "kill -INT failed");
+        }
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
         if Instant::now() > deadline {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-KILL", "--", &group])
-                .status();
-            panic!("npm ignored SIGINT for 30s");
+            kill("-KILL");
+            panic!("npm did not exit within 30s (interrupted: {interrupted})");
         }
         std::thread::sleep(Duration::from_millis(20));
     };

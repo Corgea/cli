@@ -199,7 +199,7 @@ fn shim_runs_a_quoted_corgea_path_and_warns_once_it_is_gone() {
 }
 
 #[test]
-fn a_shimmed_call_with_a_broken_config_warns_once_and_runs_ungated() {
+fn a_broken_config_blocks_shimmed_installs_and_warns_on_everything_else() {
     let mut h = GateHarness::new()
         .script_with_paths("npm", |_, marker| {
             format!(
@@ -215,28 +215,33 @@ fn a_shimmed_call_with_a_broken_config_warns_once_and_runs_ungated() {
         "not = valid = toml\n",
     )
     .unwrap();
-    h.cmd
-        .env("HOME", home.path())
-        .args(["npm", "--", "install", "left-pad"]);
+    h.cmd.env("HOME", home.path());
+    let run = |shim: Option<&str>, args: &[&str]| {
+        let mut cmd = with_env_of(Path::new(env!("CARGO_BIN_EXE_corgea")), &h.cmd);
+        if let Some(shim) = shim {
+            cmd.env("CORGEA_SHIM", shim);
+        }
+        cmd.args(["npm", "--"]).args(args).output().unwrap()
+    };
 
-    let typed = h.cmd.output().unwrap();
-    assert_eq!(typed.status.code(), Some(1), "{typed:?}");
-    assert_eq!(h.recorded_argv(), None, "a typed `corgea npm` still stops");
-    for stray in ["", "yarn"] {
-        let out = h.cmd.env("CORGEA_SHIM", stray).output().unwrap();
-        assert_eq!(out.status.code(), Some(1), "CORGEA_SHIM={stray:?}: {out:?}");
-        assert_eq!(
-            h.recorded_argv(),
-            None,
-            "CORGEA_SHIM={stray:?} must not run npm"
-        );
+    for shim in [None, Some(""), Some("yarn")] {
+        let out = run(shim, &["run", "dev"]);
+        assert_eq!(out.status.code(), Some(1), "CORGEA_SHIM={shim:?}: {out:?}");
     }
+    let out = run(Some("npm"), &["install", "left-pad"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("config.toml") && stderr.contains("`command npm"),
+        "{stderr}"
+    );
+    assert_eq!(h.recorded_argv(), None, "nothing may run ungated so far");
 
-    let out = h.cmd.env("CORGEA_SHIM", "npm").output().unwrap();
+    let out = run(Some("npm"), &["run", "dev"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(
         h.recorded_argv().as_deref(),
-        Some("install left-pad shim="),
+        Some("run dev shim="),
         "npm runs, and its children do not inherit CORGEA_SHIM"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);

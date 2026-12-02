@@ -309,10 +309,6 @@ mod tests {
         assert!(should_check(Some("0"), false, true, false));
         assert!(should_check(Some("false"), false, true, false));
         assert!(should_check(Some(""), false, true, false));
-    }
-
-    #[test]
-    fn a_shimmed_call_shows_no_notice() {
         assert!(!should_check(None, false, true, true));
     }
 
