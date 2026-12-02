@@ -100,6 +100,34 @@ pub(super) fn npm_root_redirect_flag(args: &[String]) -> Option<String> {
     None
 }
 
+/// `args` without the flags that make an npm install global (`-g`,
+/// `--global`, `--global=true`, `--location=global`, `--location global`).
+/// `None` when none is present, or when another flag could undo it
+/// (`--no-global`, `--global=<v>`, `-g=<v>`, another `--location`); those
+/// keep `npm_root_redirect_flag`'s handling.
+fn npm_global_install_args(args: &[String]) -> Option<Vec<String>> {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-g" | "--global" | "--global=true" | "--location=global" => i += 1,
+            "--location" if args.get(i + 1).is_some_and(|v| v == "global") => i += 2,
+            other => {
+                rest.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let undoes_global = |a: &String| {
+        a == "--no-global"
+            || a == "--location"
+            || ["--location=", "--global=", "-g="]
+                .iter()
+                .any(|p| a.starts_with(p))
+    };
+    (rest.len() < args.len() && !rest.iter().any(undoes_global)).then_some(rest)
+}
+
 /// `Err(reason)`: no safe dry-run for this manager, or the dry-run failed —
 /// the caller falls back to named-only and its warning carries `reason`.
 pub fn resolve_tree(
@@ -109,7 +137,7 @@ pub fn resolve_tree(
 ) -> Result<Vec<TreePackage>, String> {
     match manager {
         PackageManager::Pip => resolve_pip_tree(manager.binary_name(), install_args, parsed),
-        PackageManager::Npm => resolve_npm_tree(manager.binary_name(), install_args),
+        PackageManager::Npm => resolve_npm_tree(manager.binary_name(), install_args, parsed),
         PackageManager::Uv => resolve_uv_tree(parsed),
         PackageManager::Yarn | PackageManager::Pnpm => {
             Err(format!("{} has no safe dry-run", manager.binary_name()))
@@ -432,9 +460,13 @@ fn parse_pip_report(json: &str) -> Result<Vec<TreePackage>, String> {
 
 /// Direct dependency names declared by the project's `package.json` (the
 /// manifest `resolve_npm_tree` copies — nearest ancestor, like npm).
-/// Empty when the manifest is absent or unparsable — origin labeling then
-/// degrades to `(transitive)`.
-pub fn project_direct_deps() -> std::collections::HashSet<String> {
+/// Empty for a global install, which ignores the project, and when the
+/// manifest is absent or unparsable — origin labeling then degrades to
+/// `(transitive)`.
+pub fn project_direct_deps(install_args: &[String]) -> std::collections::HashSet<String> {
+    if npm_global_install_args(install_args).is_some() {
+        return Default::default();
+    }
     npm_project_root()
         .and_then(|root| std::fs::read_to_string(root.join("package.json")).ok())
         .map(|s| direct_deps_from_manifest(&s))
@@ -465,11 +497,23 @@ fn direct_deps_from_manifest(json: &str) -> std::collections::HashSet<String> {
 ///
 /// `--ignore-scripts` because npm has run lifecycle scripts under
 /// `--package-lock-only` before (npm/cli#2787).
-fn resolve_npm_tree(binary: &str, install_args: &[String]) -> Result<Vec<TreePackage>, String> {
+fn resolve_npm_tree(
+    binary: &str,
+    install_args: &[String],
+    parsed: &super::parse::ParsedInstall,
+) -> Result<Vec<TreePackage>, String> {
+    // A named global install ignores the CWD project (npm skips its `.npmrc`
+    // too), so it resolves without its global flags in an empty project. A
+    // bare `npm install -g` installs the CWD package itself, so it doesn't.
+    // shortcut: several named globals resolve as one project and may hoist
+    // to other versions than separate global installs; resolve each spec
+    // alone if that gap matters.
+    let global_args = npm_global_install_args(install_args).filter(|_| !parsed.targets.is_empty());
+    let args = global_args.as_deref().unwrap_or(install_args);
     // Flags that redirect npm's project root would defeat the throwaway-dir
     // isolation below (`--prefix` overrides `current_dir`, so the dry run
     // would write the USER'S package-lock.json) — degrade to named-only.
-    if let Some(flag) = npm_root_redirect_flag(install_args) {
+    if let Some(flag) = npm_root_redirect_flag(args) {
         return Err(format!(
             "'{flag}' redirects npm's project root; lockfile resolution skipped"
         ));
@@ -485,12 +529,17 @@ fn resolve_npm_tree(binary: &str, install_args: &[String]) -> Result<Vec<TreePac
     // `.npmrc` makes the resolution emit no lockfile → named-only fallback
     // by design, not a hole: nothing executes either way.
     let root = npm_project_root();
-    for manifest in [
-        "package.json",
-        "package-lock.json",
-        "npm-shrinkwrap.json",
-        ".npmrc",
-    ] {
+    let manifests: &[&str] = if global_args.is_some() {
+        &[]
+    } else {
+        &[
+            "package.json",
+            "package-lock.json",
+            "npm-shrinkwrap.json",
+            ".npmrc",
+        ]
+    };
+    for manifest in manifests {
         let src = match &root {
             Some(root) => root.join(manifest),
             None => std::path::PathBuf::from(manifest),
@@ -500,9 +549,15 @@ fn resolve_npm_tree(binary: &str, install_args: &[String]) -> Result<Vec<TreePac
                 .map_err(|e| format!("copy {manifest}: {e}"))?;
         }
     }
+    // Without a manifest here npm adopts the nearest ancestor holding
+    // `package.json` or `node_modules` as the project and writes there.
+    let manifest = work.path().join("package.json");
+    if !manifest.exists() {
+        std::fs::write(&manifest, "{}").map_err(|e| format!("write package.json: {e}"))?;
+    }
     let mut cmd = Command::new(&resolved);
     cmd.arg("install")
-        .args(install_args)
+        .args(args)
         .args([
             "--package-lock-only",
             "--ignore-scripts",
@@ -944,5 +999,49 @@ mod tests {
     #[test]
     fn npm_root_redirect_flag_plain_install_has_no_redirect() {
         assert!(npm_root_redirect_flag(&args(&["install", "lodash"])).is_none());
+    }
+
+    #[test]
+    fn npm_global_install_args_strips_only_plain_global_flags() {
+        let globals: [&[&str]; 6] = [
+            &["-g"],
+            &["--global"],
+            &["--global=true"],
+            &["--location=global"],
+            &["--location", "global"],
+            &["-g", "--location=global"],
+        ];
+        for flags in globals {
+            let mut a = args(flags);
+            a.extend(args(&["lodash", "--save-exact"]));
+            assert_eq!(
+                npm_global_install_args(&a),
+                Some(args(&["lodash", "--save-exact"])),
+                "{flags:?}"
+            );
+        }
+        let not_plainly_global: [&[&str]; 5] = [
+            &["lodash"],
+            &["--location=user", "lodash"],
+            &["--global=false", "lodash"],
+            &["-g", "--no-global", "lodash"],
+            &["-g", "--location", "user", "lodash"],
+        ];
+        for a in not_plainly_global {
+            assert_eq!(npm_global_install_args(&args(a)), None, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn npm_global_install_with_prefix_or_no_targets_still_degrades() {
+        let a = args(&["-g", "--prefix", "/x", "lodash"]);
+        let parsed = super::super::parse::parse_install_args(PackageManager::Npm, &a).unwrap();
+        let err = resolve_npm_tree("npm", &a, &parsed)
+            .expect_err("a redirected global install must not resolve");
+        assert!(err.contains("'--prefix'"), "got: {err}");
+        // Bare `npm install -g` installs the CWD package, not an empty project.
+        let err = resolve_npm_tree("npm", &args(&["-g"]), &Default::default())
+            .expect_err("a bare global install must not resolve");
+        assert!(err.contains("'-g'"), "got: {err}");
     }
 }

@@ -321,9 +321,10 @@ labeled by provenance (`(transitive)`, `(from requirements)`,
 (found like uv finds it — nearest ancestor). `yarn` and `pnpm` have no safe
 dry-run, so they verify the named targets only; bare `yarn`/`pnpm` installs
 run unchecked after a stderr note
-(`note: bare '<pm> <sub>' is not gated …`). Whenever a dry-run fails or an
-npm flag redirects the project root (`--prefix`, `-g`), the gate falls back
-to named-only and prints
+(`note: bare '<pm> <sub>' is not gated …`). `npm install -g <pkg>` resolves
+its tree in an empty temp project, since a global install ignores the CWD
+project. Whenever a dry-run fails or an npm flag redirects the project root
+(`--prefix`, `-C`), the gate falls back to named-only and prints
 `warning: transitive dependencies not checked (…); only named packages were verified.`
 — for pip/uv, entries of `-r requirements.txt` files are still parsed and
 verified in that fallback. Verdict requests run in a bounded pool
@@ -406,7 +407,7 @@ The gate is a wrapper, not an enforcement boundary. By design it cannot catch:
   verdicts each `name@version`, but it cannot vouch that a substituted
   registry serves the same artifact those advisories describe.
 - **Named-only fallback** — when a dry-run fails (old pip, broken resolution)
-  or `--prefix`/`-g` redirects npm's root, transitive dependencies install
+  or `--prefix`/`-C` redirects npm's root, transitive dependencies install
   unchecked behind the printed warning.
 - **Ungated managers** — bare `yarn`/`pnpm` installs run unchecked (see the
   bare-install note above); only their named targets are verified.
