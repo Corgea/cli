@@ -710,8 +710,6 @@ fn main() {
         // `config.toml` is a file the user can edit, so a bad one is theirs to
         // fix, not a Rust panic with a backtrace note.
         Err(e) => {
-            // A bad config must not break a shimmed `npm`: run it ungated, as
-            // the shim does when corgea is missing.
             if let (Ok(shim), Some((manager, args))) = (
                 std::env::var("CORGEA_SHIM"),
                 cli.command.as_ref().and_then(install_wrap),
@@ -724,7 +722,7 @@ fn main() {
         }
     };
     init_logging(&corgea_config);
-    update_check::notify_if_update_available(cli.command.as_ref().and_then(install_wrap).is_none());
+    update_check::notify_if_update_available(cli.command.as_ref().and_then(install_wrap).is_some());
     fn verify_token_and_exit_when_fail(config: &Config) {
         if config.get_token().is_empty() {
             ::log::error!("No token set.\nPlease run 'corgea login' to authenticate.\nFor more info checkout our docs at Check out our docs at https://docs.corgea.app/install_cli#login-with-the-cli");

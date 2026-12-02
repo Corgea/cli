@@ -544,7 +544,6 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
     )
 }
 
-/// Run the package manager with `cmd` and no gate.
 pub fn run_ungated(manager: PackageManager, cmd: &[String]) -> i32 {
     exec::exec_command(manager.binary_name(), cmd)
 }

@@ -11,8 +11,7 @@
 //!     surfaces under `CORGEA_DEBUG=1`. A failed lookup still stamps the
 //!     cache, so an unreachable GitHub costs one attempt per interval.
 //!   * The notice goes to stderr and only when stderr is a terminal outside
-//!     CI, so piped/JSON output and pipelines never see it. A shimmed `npm`
-//!     or `pip` never shows it: the user did not type `corgea`.
+//!     CI, so piped/JSON output and pipelines never see it.
 //!   * The request uses its own client, not `utils::api`'s shared one, so the
 //!     Corgea token and cookies never reach GitHub.
 
@@ -46,9 +45,8 @@ enum InstallMethod {
 }
 
 /// Print an upgrade notice if a newer release is known, and refresh the
-/// cached answer in the background when it is due. `refresh` is false for
-/// commands that exec another program, which would kill the refresh thread.
-pub fn notify_if_update_available(refresh: bool) {
+/// cached answer in the background when it is due.
+pub fn notify_if_update_available(will_exec: bool) {
     let disabled = std::env::var(DISABLE_ENV_VAR).ok();
     let in_ci = std::env::var_os("CI").is_some();
     if !should_check(
@@ -71,7 +69,7 @@ pub fn notify_if_update_available(refresh: bool) {
         }
     }
 
-    if refresh && is_due(cache.as_ref(), unix_now()) {
+    if !will_exec && is_due(cache.as_ref(), unix_now()) {
         let spawned = std::thread::Builder::new()
             .name("corgea-update-check".to_string())
             .spawn(move || refresh_cache(&cache_path, LATEST_RELEASE_API_URL, known_latest));
