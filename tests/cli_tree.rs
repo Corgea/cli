@@ -13,7 +13,7 @@
 mod common;
 
 use common::{
-    key, tree_harness, vulnerable_body, GateHarness, NPM_LOCK, RESOLUTION_FAILS, TREE_REPORT,
+    emit, key, tree_harness, vulnerable_body, GateHarness, NPM_LOCK, RESOLUTION_FAILS, TREE_REPORT,
     UV_COMPILED,
 };
 use std::collections::HashMap;
@@ -456,6 +456,101 @@ fn npm_root_redirect_flag_degrades_to_named_only() {
             elsewhere.path().display()
         ))
     );
+}
+
+#[test]
+fn npm_global_short_cluster_never_spawns_the_dry_run() {
+    // `-gD` is `-g -D` to npm. Only the plain `-g` rewrite may resolve a
+    // global tree, so this degrades to named-only without a dry run.
+    let mut dry_run = std::path::PathBuf::new();
+    let mut h = GateHarness::new()
+        .script_with_paths("npm", |bin, marker| {
+            dry_run = bin.join("dry-run.txt");
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" --package-lock-only \"*) printf '%s' \"$*\" > '{dry}'; exit 1;; esac\nprintf '%s' \"$*\" > '{marker}'\nexit 0\n",
+                dry = dry_run.display(),
+                marker = marker.display(),
+            )
+        })
+        .oldpkg_registry()
+        .vuln_checks(HashMap::new())
+        .in_project_dir()
+        .build();
+    let out = h
+        .cmd
+        .args(["npm", "install", "-gD", "oldpkg@1.0.0"])
+        .output()
+        .expect("run corgea");
+
+    assert_eq!(
+        std::fs::read_to_string(&dry_run).ok(),
+        None,
+        "npm must never resolve a global tree"
+    );
+    assert_eq!(out.status.code(), Some(0), "clean named target proceeds");
+    assert_eq!(
+        h.recorded_argv().as_deref(),
+        Some("install -gD oldpkg@1.0.0")
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("transitive dependencies not checked") && stderr.contains("'-gD'"),
+        "must degrade loudly naming the flag: {stderr}"
+    );
+}
+
+#[test]
+fn npm_global_install_checks_transitives_without_the_cwd_project() {
+    let project = TempDir::new().expect("project dir");
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"dependencies":{"projdep":"1.0.0","evildep":"0.4.2"}}"#,
+    )
+    .expect("write package.json");
+    let mut checks = HashMap::new();
+    checks.insert(
+        key("npm", "evildep", "0.4.2"),
+        vulnerable_evildep_body("npm"),
+    );
+    let mut dry_run = std::path::PathBuf::new();
+    let mut h = GateHarness::new()
+        .script_with_paths("npm", |bin, marker| {
+            dry_run = bin.join("dry-run.txt");
+            let lock = bin.join("lock.json");
+            std::fs::write(&lock, NPM_LOCK).expect("write lock payload");
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" --package-lock-only \"*) printf '%s\\n' \"$*\" > '{dry}'; [ -f package.json ] && {manifest} >> '{dry}'; {lock} > package-lock.json; exit 0;; esac\nprintf '%s' \"$*\" > '{marker}'\nexit 0\n",
+                dry = dry_run.display(),
+                manifest = emit(std::path::Path::new("package.json")),
+                lock = emit(&lock),
+                marker = marker.display(),
+            )
+        })
+        .oldpkg_registry()
+        .vuln_checks(checks)
+        .build();
+    let out = h
+        .cmd
+        .current_dir(project.path())
+        .args(["npm", "install", "-g", "oldpkg@1.0.0"])
+        .output()
+        .expect("run corgea");
+
+    assert_eq!(out.status.code(), Some(1), "transitive vuln must block");
+    assert_eq!(h.recorded_argv(), None, "the global install must not run");
+    let seen = std::fs::read_to_string(&dry_run).expect("dry-run recorded");
+    let mut lines = seen.lines();
+    assert_eq!(
+        lines.next(),
+        Some("install oldpkg@1.0.0 --install-strategy=shallow --global-style --package-lock-only --ignore-scripts --no-audit --no-fund"),
+        "dry-run argv: {seen}"
+    );
+    assert_eq!(lines.next(), Some("{}"), "dry-run manifest: {seen}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for needle in ["evildep", "CVE-2024-0002", "(transitive)"] {
+        assert!(stdout.contains(needle), "stdout: {stdout}");
+    }
+    assert!(!stdout.contains("already in package.json"), "{stdout}");
 }
 
 #[test]
