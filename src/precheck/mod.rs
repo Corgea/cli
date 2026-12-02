@@ -47,6 +47,16 @@ pub enum PackageManager {
 }
 
 impl PackageManager {
+    /// Every supported manager. `corgea shims` defines a shell function for
+    /// each, so a manager added here is shimmed too.
+    pub const ALL: &'static [PackageManager] = &[
+        PackageManager::Npm,
+        PackageManager::Yarn,
+        PackageManager::Pnpm,
+        PackageManager::Pip,
+        PackageManager::Uv,
+    ];
+
     pub fn binary_name(self) -> &'static str {
         match self {
             PackageManager::Npm => "npm",
@@ -1224,6 +1234,21 @@ fn run_verdict_pass(
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn all_lists_every_package_manager() {
+        use PackageManager::*;
+        for manager in [Npm, Yarn, Pnpm, Pip, Uv] {
+            // Exhaustive on purpose: a new variant fails to compile here,
+            // which points to this list and to `ALL`.
+            match manager {
+                Npm | Yarn | Pnpm | Pip | Uv => assert!(
+                    PackageManager::ALL.contains(&manager),
+                    "{manager:?} is missing from PackageManager::ALL"
+                ),
+            }
+        }
+    }
 
     #[test]
     fn install_subcommand_recognition() {
