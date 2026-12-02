@@ -797,42 +797,33 @@ fn bunfig_without_scanner(text: &str) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
-/// Replaces `user:token@` with `***@` and every `key=value` after `?` or `#`
-/// with `key=***`, so lockfile credentials never reach output and a redacted
-/// value never reads as a bare, verifiable semver. A URL's userinfo ends
-/// before its first `/`; any other string masks up to its last `@`.
+/// Masks credentials so lockfile URLs never leak them to output: `user:token@`
+/// becomes `***@`, any query becomes `?***`, and a fragment survives only as a
+/// bare commit hash. Masked text never reads as a bare, verifiable semver.
+/// A URL's userinfo ends before its first `/`; any other string masks up to its
+/// last `@`. Neither looks past the first `?` or `#`.
 fn redact_credentials(url: &str) -> String {
+    let (body, tail) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
     let scheme_char = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
-    let (start, end) = match url.find("://") {
-        Some(i) if url[..i].chars().all(scheme_char) => (
+    let (start, end) = match body.find("://") {
+        Some(i) if body[..i].chars().all(scheme_char) => (
             i + 3,
-            url[i + 3..].find('/').map_or(url.len(), |j| i + 3 + j),
+            body[i + 3..].find('/').map_or(body.len(), |j| i + 3 + j),
         ),
-        _ => (0, url.len()),
+        _ => (0, body.len()),
     };
-    let url = match url[start..end].rfind('@') {
-        Some(at) => format!("{}***@{}", &url[..start], &url[start + at + 1..]),
-        None => url.to_string(),
+    let body = match body[start..end].rfind('@') {
+        Some(at) => format!("{}***@{}", &body[..start], &body[start + at + 1..]),
+        None => body.to_string(),
     };
-    let Some(params) = url.find(['?', '#']) else {
-        return url;
+    let (query, fragment) = tail.split_at(tail.find('#').unwrap_or(tail.len()));
+    let query = if query.is_empty() { "" } else { "?***" };
+    let commit = |f: &str| (7..=40).contains(&f.len()) && f.chars().all(|c| c.is_ascii_hexdigit());
+    let fragment = match fragment.strip_prefix('#') {
+        Some(f) if !commit(f) => "#***",
+        _ => fragment,
     };
-    let mut out = url[..params].to_string();
-    let mut in_value = false;
-    for c in url[params..].chars() {
-        match c {
-            '?' | '#' | '&' => in_value = false,
-            '=' if !in_value => {
-                in_value = true;
-                out.push_str("=***");
-                continue;
-            }
-            _ if in_value => continue,
-            _ => {}
-        }
-        out.push(c);
-    }
-    out
+    format!("{body}{query}{fragment}")
 }
 
 /// `npm:<name>@<semver>` or `npm:@scope/<name>@<semver>`, with no room for `user:secret@`.
@@ -1268,6 +1259,11 @@ mod tests {
           "query": ["r@git+https://github.com/o/r.git?token=ghp_q&ref=main#a", {}, "x"],
           "frag": ["s@https://h.example/p.tgz#auth=ghp_f", {}, "x"],
           "privq": ["t@1.0.0", "https://r.example/?token=ghp_r", {}, "x"],
+          "keyless": ["k@https://h.example/p.tgz?ghp_k", {}, "x"],
+          "enc": ["l@https://h.example/q.tgz?token%3Dghp_e", {}, "x"],
+          "hashval": ["m@https://h.example/r.tgz?token=ab#ghp_h", {}, "x"],
+          "atq": ["n@https://h.example?token=x@ghp_a", {}, "x"],
+          "atq2": ["o@o/r.git?token=x@ghp_b", {}, "x"],
           "noslash": ["h@npm:@foo@7.0.0", "", {}, "x"],
           "unscopedslash": ["i@npm:foo/bar@8.0.0", "", {}, "x"],
           "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
@@ -1285,22 +1281,27 @@ mod tests {
                 ("***@3.0.0", false),
                 ("***@4.0.0", false),
                 ("***@5.0.0", false),
-                ("***@6.0.0#://x", false),
+                ("***@6.0.0#***", false),
                 ("***@7.0.0", false),
                 ("***@8.0.0", false),
                 ("***@github.com:o/r.git", false),
                 ("./vendor/ms-2.1.3.tgz", false),
-                ("1.0.0 from https://r.example/?token=***", false),
+                ("1.0.0 from https://r.example/?***", false),
                 ("1.2.3 from https://evil.example/", false),
                 ("1.3.0", true),
-                ("git+https://***@github.com/o/r.git#a", false),
-                ("git+https://github.com/o/r.git?token=***&ref=***#a", false),
+                ("git+https://***@github.com/o/r.git#***", false),
+                ("git+https://github.com/o/r.git?***#***", false),
                 ("github:vercel/ms#7920885", false),
                 ("https://evil.example/ms/-/ms-9.9.9.tgz", false),
-                ("https://h.example/p.tgz#auth=***", false),
+                ("https://h.example/p.tgz#***", false),
+                ("https://h.example/p.tgz?***", false),
+                ("https://h.example/q.tgz?***", false),
+                ("https://h.example/r.tgz?***#***", false),
+                ("https://h.example?***", false),
                 ("npm:@isaacs/string-width@5.1.1", false),
                 ("npm:debug@4.3.4", false),
                 ("npm:string_decoder@1.1.1", false),
+                ("o/r.git?***", false),
             ]
         );
         let lock = r#"{"packages": {"x": ["💩@1.0.0", "", {}]}}"#;

@@ -189,7 +189,7 @@ fn bun_add_blocks_a_malicious_transitive() {
         "evildep",
         "known malicious",
         "(transitive)",
-        "resolved from github:u/gitdep#abc",
+        "resolved from github:u/gitdep#abc1234",
     ] {
         assert!(stdout.contains(needle), "stdout: {stdout}");
     }
