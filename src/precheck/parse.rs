@@ -398,12 +398,12 @@ struct PositionalSplit {
 }
 
 /// Known install flags that take a separate value argument, per manager.
-/// The fallback heuristic in [`skip_unknown_flag`] only skips URL/path-like
-/// values, so a bare-word value (`-w my-workspace`) would otherwise parse —
-/// and get verified or blocked — as a package spec. Not exhaustive; the
-/// heuristic still backstops anything unlisted. The same letter can differ
-/// by manager: npm's `-w <name>` takes a value, while pnpm's `-w`
-/// (workspace-root) and yarn's `-W` are boolean.
+/// Any other flag is treated as boolean, so its value parses — and gets
+/// verified or blocked — as a package spec. That errs toward checking: an
+/// unknown flag must never hide the target after it, and a wrongly kept
+/// value only blocks under fail-closed (`--flag=value` avoids it). The
+/// same letter can differ by manager: npm's `-w <name>` takes a value,
+/// while pnpm's `-w` (workspace-root) and yarn's `-W` are boolean.
 pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
     match manager {
         PackageManager::Npm => matches!(
@@ -427,6 +427,15 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--userconfig"
                 | "--globalconfig"
                 | "--depth"
+                | "--proxy"
+                | "--https-proxy"
+                | "--noproxy"
+                | "--cafile"
+                | "--ca"
+                | "--cert"
+                | "--key"
+                | "--save-prefix"
+                | "--node-gyp"
         ),
         PackageManager::Pnpm => matches!(
             flag,
@@ -546,8 +555,7 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
 /// `--save-dev`, `--no-save`, ...) are dropped on their own. Flags
 /// that take a value can be written as either `--flag=value` or
 /// `--flag value`; known value-taking flags ([`takes_value`]) skip the
-/// next token outright, anything else skips it only if it looks like a
-/// value (a URL / path), never like a package spec.
+/// next token, and any other flag is boolean: the next token stays a spec.
 fn extract_node_positionals(manager: PackageManager, args: &[String]) -> PositionalSplit {
     let mut out = PositionalSplit::default();
     let mut i = 0;
@@ -584,7 +592,7 @@ fn extract_node_positionals(manager: PackageManager, args: &[String]) -> Positio
                 i += 2;
                 continue;
             }
-            i = skip_unknown_flag(args, i);
+            i += 1;
             continue;
         }
         out.specs.push(a.clone());
@@ -593,32 +601,11 @@ fn extract_node_positionals(manager: PackageManager, args: &[String]) -> Positio
     out
 }
 
-/// Advance past an unknown flag at `i`. `--flag=value` is self-contained;
-/// otherwise peek at the next arg and skip it too if it doesn't look like
-/// a package spec (contains `://` or is path-like) — see the heuristic
-/// rationale on [`extract_node_positionals`].
-fn skip_unknown_flag(args: &[String], i: usize) -> usize {
-    if args[i].contains('=') {
-        return i + 1;
-    }
-    let next_is_value = args
-        .get(i + 1)
-        .map(|n| {
-            !n.starts_with('-')
-                && (n.contains("://")
-                    || n.starts_with('/')
-                    || n.starts_with("./")
-                    || n.starts_with('~'))
-        })
-        .unwrap_or(false);
-    i + if next_is_value { 2 } else { 1 }
-}
-
 /// pip's argument grammar is more structured than npm's: there are
 /// known flags that take a value (`-r FILE`, `-c FILE`, `-e PATH`,
 /// `--index-url URL`, `--target DIR`, ...). We special-case `-r/-c/-e`
-/// because they affect behaviour, and treat the rest with the same
-/// liberal heuristic as npm.
+/// because they affect behaviour; other flags follow [`takes_value`] as
+/// for npm.
 fn extract_pip_positionals(args: &[String]) -> Result<PositionalSplit, String> {
     let mut out = PositionalSplit::default();
     let mut i = 0;
@@ -691,7 +678,7 @@ fn extract_pip_positionals(args: &[String]) -> Result<PositionalSplit, String> {
                 i += 2;
                 continue;
             }
-            i = skip_unknown_flag(args, i);
+            i += 1;
             continue;
         }
         out.specs.push(a.clone());
@@ -1017,6 +1004,50 @@ mod tests {
         let args = vec!["--workspace=my-workspace".to_string(), "lodash".to_string()];
         let p = extract_node_positionals(PackageManager::Npm, &args);
         assert_eq!(p.specs, vec!["lodash".to_string()]);
+    }
+
+    #[test]
+    fn unknown_flag_never_hides_the_next_target() {
+        // An unknown flag is treated as boolean: whatever follows it stays
+        // visible to the gate. A URL/path target that an unknown flag
+        // swallowed would install unchecked even in fail-closed mode.
+        for target in [
+            "https://x.test/evil.tgz",
+            "/abs/pkg",
+            "./pkg",
+            "~/pkg",
+            "lodash",
+        ] {
+            let args = vec!["--some-unknown-flag".to_string(), target.to_string()];
+            for manager in [
+                PackageManager::Npm,
+                PackageManager::Pnpm,
+                PackageManager::Yarn,
+            ] {
+                let p = extract_node_positionals(manager, &args);
+                assert_eq!(p.specs, vec![target.to_string()], "{manager:?} {target}");
+            }
+            let p = extract_pip_positionals(&args).unwrap();
+            assert_eq!(p.specs, vec![target.to_string()], "pip {target}");
+        }
+    }
+
+    #[test]
+    fn npm_known_valued_flags_skip_their_path_or_url_value() {
+        for (flag, value) in [
+            ("--registry", "https://registry.example.com/"),
+            ("--prefix", "/opt/node"),
+            ("--cache", "~/.npm-cache"),
+            ("--userconfig", "./.npmrc"),
+            ("--proxy", "http://proxy.local:3128"),
+            ("--https-proxy", "http://proxy.local:3128"),
+            ("--cafile", "/etc/ssl/ca.pem"),
+            ("--save-prefix", "~"),
+        ] {
+            let args = vec![flag.to_string(), value.to_string(), "lodash".to_string()];
+            let p = extract_node_positionals(PackageManager::Npm, &args);
+            assert_eq!(p.specs, vec!["lodash".to_string()], "flag {flag}");
+        }
     }
 
     #[test]
