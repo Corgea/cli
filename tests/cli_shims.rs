@@ -92,6 +92,22 @@ fn zsh_install_is_idempotent_and_uninstall_restores_the_rc_file() {
 }
 
 #[test]
+fn symlinked_rc_file_stays_a_symlink_through_install_and_uninstall() {
+    let home = TempDir::new().unwrap();
+    let target = home.path().join("dotfiles-bashrc");
+    let rc = home.path().join(".bashrc");
+    std::fs::write(&target, "export FOO=1\n").unwrap();
+    std::os::unix::fs::symlink(&target, &rc).unwrap();
+    let read = || std::fs::read_to_string(&target).unwrap();
+    let is_symlink = || rc.symlink_metadata().unwrap().file_type().is_symlink();
+    shims(home.path(), "bash", &["install"]);
+    assert!(is_symlink() && read().contains("corgea shims"));
+    shims(home.path(), "bash", &["uninstall"]);
+    assert!(is_symlink());
+    assert_eq!(read(), "export FOO=1\n");
+}
+
+#[test]
 fn fish_install_writes_its_own_file_and_uninstall_deletes_it() {
     let home = TempDir::new().unwrap();
     let file = home.path().join("xdg/fish/conf.d/corgea-shims.fish");
@@ -156,19 +172,25 @@ fn shims_gate_plain_npm_and_pip3_in_bash_and_zsh() {
 }
 
 #[test]
-fn shim_warns_and_runs_ungated_when_corgea_is_gone() {
+fn shim_runs_a_quoted_corgea_path_and_warns_once_it_is_gone() {
     let bash = which::which("bash").expect("bash");
     let mut h = GateHarness::new()
         .fake_recorder("npm", REAL_PM_EXIT)
         .build();
     let home = TempDir::new().unwrap();
     h.cmd.env("HOME", home.path());
-    let exe = home.path().join("corgea");
+    let dir = home.path().join("it's a \"dir\"");
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("corgea");
     std::fs::copy(env!("CARGO_BIN_EXE_corgea"), &exe).unwrap();
     install_shims(&exe, &h.cmd, "bash");
-    std::fs::remove_file(&exe).unwrap();
-
     let rc = home.path().join(".bashrc");
+    let out = run_in_shell(&h.cmd, &bash, &rc, "npm --version");
+    assert_eq!(out.status.code(), Some(REAL_PM_EXIT), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("ungated"), "{stderr}");
+
+    std::fs::remove_file(&exe).unwrap();
     let out = run_in_shell(&h.cmd, &bash, &rc, "npm --version");
     assert_eq!(out.status.code(), Some(REAL_PM_EXIT), "{out:?}");
     assert_eq!(h.recorded_argv().as_deref(), Some("--version"));

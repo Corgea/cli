@@ -218,4 +218,11 @@ mod tests {
         assert_eq!(removed(&middle).as_deref(), Some("a\nb\n"));
         assert!(without_block(&format!("a\n{START}\nold\n")).is_err());
     }
+
+    #[test]
+    fn fish_quotes_a_path_with_spaces_and_quotes_as_one_word() {
+        let text = functions(Shell::Fish, r#"/a b/it's "q" \x/corgea"#);
+        let want = r#"set -l exe '/a b/it\'s "q" \\x/corgea'"#;
+        assert!(text.contains(want), "{text}");
+    }
 }
