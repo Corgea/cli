@@ -712,15 +712,11 @@ fn main() {
         Ok(config) => config,
         // `config.toml` is a file the user can edit, so a bad one is theirs to
         // fix, not a Rust panic with a backtrace note.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData && shimmed.is_some() => {
+            eprintln!("warning: {e}\nUntil it is fixed, {shim} runs with default settings: installs get public checks unless CORGEA_TOKEN is set.");
+            Config::defaults()
+        }
         Err(e) => {
-            if let (std::io::ErrorKind::InvalidData, Some((manager, args))) = (e.kind(), shimmed) {
-                if corgea::precheck::installs(manager, &args.cmd) {
-                    eprintln!("Failed to load config: {e}\nInstalls stay blocked until it is fixed; `command {shim} ...` skips the gate.");
-                    std::process::exit(1);
-                }
-                eprintln!("warning: {e}\nrunning {shim} ungated until it is fixed");
-                std::process::exit(corgea::precheck::run_ungated(manager, &args.cmd));
-            }
             eprintln!("Failed to load config: {}", e);
             std::process::exit(1);
         }

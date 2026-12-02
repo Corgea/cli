@@ -199,14 +199,22 @@ fn shim_runs_a_quoted_corgea_path_and_warns_once_it_is_gone() {
 }
 
 #[test]
-fn a_broken_config_blocks_shimmed_installs_and_warns_on_everything_else() {
+fn a_broken_config_under_a_shim_falls_back_to_default_settings() {
+    let mut checks = HashMap::new();
+    checks.insert(
+        key("npm", "oldpkg", "1.0.0"),
+        vulnerable_body("npm", "oldpkg", "1.0.0", "CVE-2024-0007", None),
+    );
     let mut h = GateHarness::new()
         .script_with_paths("npm", |_, marker| {
             format!(
-                "#!/bin/sh\nprintf '%s shim=%s' \"$*\" \"$CORGEA_SHIM\" > '{}'\n",
+                "#!/bin/sh\ncase \" $* \" in *\" --package-lock-only \"*) exit 1;; esac\nprintf '%s shim=%s' \"$*\" \"$CORGEA_SHIM\" > '{}'\n",
                 marker.display()
             )
         })
+        .oldpkg_registry()
+        .vuln_checks(checks)
+        .in_project_dir()
         .build();
     let home = TempDir::new().unwrap();
     std::fs::create_dir_all(home.path().join(".corgea")).unwrap();
@@ -228,14 +236,14 @@ fn a_broken_config_blocks_shimmed_installs_and_warns_on_everything_else() {
         let out = run(shim, &["run", "dev"]);
         assert_eq!(out.status.code(), Some(1), "CORGEA_SHIM={shim:?}: {out:?}");
     }
-    let out = run(Some("npm"), &["install", "left-pad"]);
+    let out = run(Some("npm"), &["install", "oldpkg@1.0.0"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("config.toml") && stderr.contains("`command npm"),
-        "{stderr}"
+        stderr.contains("Refusing to run install"),
+        "the gate still checks: {stderr}"
     );
-    assert_eq!(h.recorded_argv(), None, "nothing may run ungated so far");
+    assert_eq!(h.recorded_argv(), None, "a flagged install never runs npm");
 
     let out = run(Some("npm"), &["run", "dev"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -246,5 +254,5 @@ fn a_broken_config_blocks_shimmed_installs_and_warns_on_everything_else() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(stderr.matches("config.toml").count(), 1, "{stderr}");
-    assert!(stderr.contains("running npm ungated"), "{stderr}");
+    assert!(stderr.contains("default settings"), "{stderr}");
 }
