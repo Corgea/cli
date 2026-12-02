@@ -129,15 +129,15 @@ pub(super) fn root_redirect_flag(manager: PackageManager, args: &[String]) -> Op
         PackageManager::Npm => npm_root_redirect_flag(args),
         PackageManager::Bun => args
             .iter()
-            .find(|a| is_bun_cwd_flag(a) || is_bun_global_flag(a))
+            .find(|a| moves_bun_install_target(a) || is_bun_global_flag(a))
             .cloned(),
         _ => None,
     }
 }
 
-// bun reads `--location global` as `--global`; the split form is not
-// resolved, so it degrades like `--cwd`.
-fn is_bun_cwd_flag(arg: &str) -> bool {
+// `--cwd` moves bun to another project; bun reads `--location global` as
+// `--global`, and the split form's value is not resolved here.
+fn moves_bun_install_target(arg: &str) -> bool {
     arg == "--cwd" || arg.starts_with("--cwd=") || arg == "--location"
 }
 
@@ -672,10 +672,10 @@ fn resolve_bun_tree(
     install_args: &[String],
     parsed: &super::parse::ParsedInstall,
 ) -> Result<Vec<TreePackage>, String> {
-    // `--cwd` would point bun back at a real project and write its lockfile.
-    if let Some(flag) = install_args.iter().find(|a| is_bun_cwd_flag(a)) {
+    // These would point bun back at a real project or the global root and write its lockfile.
+    if let Some(flag) = install_args.iter().find(|a| moves_bun_install_target(a)) {
         return Err(format!(
-            "'{flag}' redirects bun's project root; lockfile resolution skipped"
+            "'{flag}' moves bun's install target; lockfile resolution skipped"
         ));
     }
     if let Some(flag) = install_args.iter().find(|a| is_bun_config_flag(a)) {
