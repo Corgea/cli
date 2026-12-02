@@ -142,7 +142,19 @@ fn ctrl_c_returns_only_after_the_package_manager_exits() {
         .status()
         .unwrap()
         .success());
-    let status = child.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &group])
+                .status();
+            panic!("npm ignored SIGINT for 30s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(
         h.recorded_argv().is_some(),
         "corgea exited before npm finished"
