@@ -772,7 +772,7 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
                 continue;
             }
             // An alias (`npm:debug@4.3.4`) is not a URL; keep it whole so it stays unverifiable.
-            None if resolution.starts_with("npm:") => resolution.to_string(),
+            None if is_npm_alias(resolution) => resolution.to_string(),
             None => redact_userinfo(resolution),
         };
         out.push(TreePackage {
@@ -802,6 +802,18 @@ fn redact_userinfo(url: &str) -> String {
     let end = url[start..].find('/').map_or(url.len(), |i| start + i);
     let at = url[start..end].rfind('@').map_or(start, |i| start + i + 1);
     format!("{}{}", &url[..start], &url[at..])
+}
+
+/// `npm:<name>@<semver>` or `npm:@scope/<name>@<semver>`, with no room for `user:secret@`.
+fn is_npm_alias(resolution: &str) -> bool {
+    let Some((name, version)) = resolution
+        .strip_prefix("npm:")
+        .and_then(|rest| rest.rsplit_once('@'))
+    else {
+        return false;
+    };
+    let bare = name.strip_prefix('@').unwrap_or(name);
+    !bare.is_empty() && !bare.contains(['@', ':']) && is_verifiable_version(version)
 }
 
 pub(super) fn is_verifiable_version(version: &str) -> bool {
@@ -1207,6 +1219,7 @@ mod tests {
           "scp": ["q@oauth2:ghp_s@github.com:o/r.git", {}, "x"],
           "alias": ["alias@npm:debug@4.3.4", "", {}, "x"],
           "scoped": ["sw@npm:@isaacs/string-width@5.1.1", "", {}, "x"],
+          "npmcred": ["a@npm:oauth2:ghp_s@github.com:o/r.git", "", {}, "x"],
           "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
         let mut got = parse_bun_lockfile(lock).expect("parse");
         got.sort_by(|a, b| a.version.cmp(&b.version));
@@ -1221,6 +1234,7 @@ mod tests {
                 ("1.2.3 from https://evil.example/", false),
                 ("1.3.0", true),
                 ("git+https://github.com/o/r.git#a", false),
+                ("github.com:o/r.git", false),
                 ("github.com:o/r.git", false),
                 ("github:vercel/ms#7920885", false),
                 ("https://evil.example/ms/-/ms-9.9.9.tgz", false),
