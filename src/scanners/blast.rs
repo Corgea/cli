@@ -1854,9 +1854,9 @@ mod tests {
             cve: None,
             status: None,
             package: SCAPackage {
-                name: "pkg".to_string(),
-                version: "1.0.0".to_string(),
-                ecosystem: "npm".to_string(),
+                name: Some("pkg".to_string()),
+                version: Some("1.0.0".to_string()),
+                ecosystem: Some("npm".to_string()),
                 fix_version: None,
             },
             location: SCALocation {

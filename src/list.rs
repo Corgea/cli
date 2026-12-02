@@ -113,8 +113,8 @@ pub fn run(config: &Config, args: ListArgs) {
 
             table.push(vec![
                 issue.id.clone(),
-                issue.package.name.clone(),
-                issue.package.version.clone(),
+                issue.package.name.clone().unwrap_or("N/A".to_string()),
+                issue.package.version.clone().unwrap_or("N/A".to_string()),
                 issue
                     .package
                     .fix_version
@@ -123,7 +123,7 @@ pub fn run(config: &Config, args: ListArgs) {
                 issue.severity.clone().unwrap_or("N/A".to_string()),
                 issue.classification.clone().unwrap_or("N/A".to_string()),
                 issue.cve.clone().unwrap_or("N/A".to_string()),
-                issue.package.ecosystem.clone(),
+                issue.package.ecosystem.clone().unwrap_or("N/A".to_string()),
                 shortened_path,
             ]);
         }
