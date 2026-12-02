@@ -773,7 +773,6 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
             {
                 continue;
             }
-            // An alias (`npm:debug@4.3.4`) is not a URL; keep it whole so it stays unverifiable.
             None if is_npm_alias(resolution) => resolution.to_string(),
             None => redact_userinfo(resolution),
         };
@@ -825,14 +824,13 @@ fn is_npm_alias(resolution: &str) -> bool {
         return false;
     };
     let name_char = |c: char| c.is_ascii_alphanumeric() || "-._~".contains(c);
-    let parts: Vec<&str> = match name.strip_prefix('@') {
-        Some(scoped) => scoped.split('/').collect(),
-        None => vec![name],
+    let (parts, rest) = match name.strip_prefix('@') {
+        Some(scoped) => (2, scoped),
+        None => (1, name),
     };
-    let want = if name.starts_with('@') { 2 } else { 1 };
-    parts.len() == want
-        && parts
-            .iter()
+    rest.split('/').count() == parts
+        && rest
+            .split('/')
             .all(|p| !p.is_empty() && p.chars().all(name_char))
         && is_verifiable_version(version)
 }
