@@ -782,7 +782,6 @@ fn bunfig_without_scanner(text: &str) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
-/// Drops `user:token@` from a URL so lockfile credentials never reach output.
 fn redact_userinfo(url: &str) -> String {
     let start = url.find("://").map_or(0, |i| i + 3);
     let end = url[start..].find('/').map_or(url.len(), |i| start + i);
