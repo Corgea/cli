@@ -14,11 +14,13 @@ const HEADER: &str = "\
 # Written by `corgea shims install`; remove with `corgea shims uninstall`.
 ";
 
-const WARN: &str = r"corgea not found at %s; running %s ungated, rerun `corgea shims install`\n";
+const WARN: &str =
+    r"corgea not found at %s or on PATH; running %s ungated, rerun `corgea shims install`\n";
 
 const POSIX_HELPER: &str = r#"function __corgea_shim {
-  local c="$1" s="$2"; shift 2
-  if [ -x {exe} ]; then {exe} "$s" -- "$@"; return; fi
+  local c="$1" s="$2" exe={exe}; shift 2
+  [ -x "$exe" ] || exe=$(command -v corgea)
+  if [ -x "$exe" ]; then CORGEA_SHIM="$c" "$exe" "$s" -- "$@"; return; fi
   printf '{warn}' {exe} "$c" >&2
   command "$c" "$@"
 }
@@ -26,8 +28,10 @@ const POSIX_HELPER: &str = r#"function __corgea_shim {
 
 const FISH_HELPER: &str = r#"function __corgea_shim --argument-names c s
     set -e argv[1..2]
-    if test -x {exe}
-        {exe} $s -- $argv
+    set -l exe {exe}
+    test -x $exe; or set exe (command -v corgea)
+    if test -x "$exe"
+        CORGEA_SHIM=$c $exe $s -- $argv
         return $status
     end
     printf '{warn}' {exe} $c >&2
@@ -53,9 +57,8 @@ fn shims() -> impl Iterator<Item = (&'static str, &'static str)> {
 pub fn install(shell: Option<Shell>) -> Result<String, String> {
     let shell = resolve_shell(shell)?;
     let file = shim_file(shell)?;
-    let exe = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
-        .map_err(|e| format!("cannot locate the corgea binary: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot locate the corgea binary: {e}"))?;
     let exe = exe
         .to_str()
         .ok_or("the corgea binary's path is not valid UTF-8")?;

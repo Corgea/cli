@@ -128,6 +128,7 @@ fn assert_shims_gate(shell: &str) {
     let mut h = GateHarness::new()
         .fake_tree_pm("npm", RESOLUTION_FAILS, 7)
         .fake_tree_pm("pip3", RESOLUTION_FAILS, 7)
+        .fake_recorder("pip", 9)
         .oldpkg_registry()
         .vuln_checks(checks)
         .in_project_dir()
@@ -147,6 +148,10 @@ fn assert_shims_gate(shell: &str) {
     let out = run("pip3 install oldpkg==1.0.0");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(h.recorded_argv(), None, "a blocked install never runs pip3");
+
+    // `pip3` runs pip3, not a `pip` from another Python earlier on PATH.
+    let out = run("pip3 --version");
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
 
     let out = run("command npm install oldpkg@1.0.0");
     assert_eq!(out.status.code(), Some(7), "{out:?}");
