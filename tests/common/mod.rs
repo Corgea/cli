@@ -113,7 +113,8 @@ pub const NPM_LOCK: &str = r#"{"name":"proj","lockfileVersion":3,"packages":{
 #[allow(dead_code)]
 pub const BUN_LOCK: &str = r#"{"lockfileVersion":1,"packages":{
   "oldpkg":["oldpkg@1.0.0","",{"dependencies":{"evildep":"0.4.2"}},"sha512-a"],
-  "evildep":["evildep@0.4.2","",{},"sha512-b"],}}"#;
+  "evildep":["evildep@0.4.2","",{},"sha512-b"],
+  "gitdep":["gitdep@github:u/gitdep#abc",{},"abc"],}}"#;
 
 /// `uv pip compile` stdout: `oldpkg` + transitive `evildep`, same shape as
 /// `TREE_REPORT` / `NPM_LOCK`.

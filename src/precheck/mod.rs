@@ -682,7 +682,7 @@ fn warn_registry_override(
             .any(|f| a.as_str() == *f || a.starts_with(&format!("{f}=")))
     }) {
         eprintln!(
-            "warning: '{flag}' points {} at a custom registry/index; the gate resolves and verdicts against the default registry and cannot vouch the installed artifact matches.",
+            "warning: '{flag}' points {} at a custom registry/index; the gate verdicts each resolved version against the public advisory set and cannot vouch the installed artifact matches.",
             manager.binary_name()
         );
     }
@@ -697,7 +697,7 @@ fn warn_registry_override(
         let paths = [npmrc_registry_override_path(npm_root), bunfig.flatten()];
         for path in paths.into_iter().flatten() {
             eprintln!(
-                "warning: '{}' sets a custom registry; the gate resolves and verdicts against the default registry and cannot vouch the installed artifact matches.",
+                "warning: '{}' sets a custom registry; the gate verdicts each resolved version against the public advisory set and cannot vouch the installed artifact matches.",
                 path.display()
             );
         }
@@ -732,11 +732,29 @@ fn npmrc_registry_override_path(npm_root: Option<&std::path::Path>) -> Option<st
 }
 
 fn bunfig_registry_override_path() -> Option<std::path::PathBuf> {
-    let root = tree::npm_project_root().unwrap_or_default();
-    let path = root.join("bunfig.toml");
-    let doc: toml::Table = std::fs::read_to_string(&path).ok()?.parse().ok()?;
-    let install = doc.get("install")?.as_table()?;
-    (install.contains_key("registry") || install.contains_key("scopes")).then_some(path)
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let candidates = [
+        Some(
+            tree::npm_project_root()
+                .unwrap_or_default()
+                .join("bunfig.toml"),
+        ),
+        home.map(|h| h.join(".bunfig.toml")),
+        xdg.map(|x| x.join("bun").join("bunfig.toml")),
+    ];
+    candidates.into_iter().flatten().find(|path| {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(doc) = text.parse::<toml::Table>() else {
+            return true;
+        };
+        let install = doc.get("install").and_then(|v| v.as_table());
+        install.is_some_and(|i| i.contains_key("registry") || i.contains_key("scopes"))
+    })
 }
 
 /// Does this `.npmrc` content select a custom registry? True when an
@@ -1156,7 +1174,14 @@ fn run_tree_pass(
         .verdict
         .as_ref()
         .expect("tree pass requires verdict config");
-    let results = verdict::verdict_pool(jobs, cfg, manager);
+    let (jobs, unverifiable): (Vec<_>, Vec<_>) = jobs
+        .into_iter()
+        .partition(|p| manager != PackageManager::Bun || tree::is_verifiable_version(&p.version));
+    let mut results = verdict::verdict_pool(jobs, cfg, manager);
+    results.extend(unverifiable.into_iter().map(|p| {
+        let reason = format!("resolved from {}, not the npm registry", p.version);
+        (p, VerdictStatus::Unverifiable(reason))
+    }));
     let transitive = verdict::apply_verdicts(manager, results, outcomes, &direct_deps);
     TreeReport::Full {
         resolved_count,

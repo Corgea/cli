@@ -185,7 +185,12 @@ fn bun_add_blocks_a_malicious_transitive() {
     );
     assert_eq!(h.recorded_argv(), None, "bun must not run");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for needle in ["evildep", "known malicious", "(transitive)"] {
+    for needle in [
+        "evildep",
+        "known malicious",
+        "(transitive)",
+        "resolved from github:u/gitdep#abc",
+    ] {
         assert!(stdout.contains(needle), "stdout: {stdout}");
     }
 }

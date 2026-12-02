@@ -429,27 +429,25 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--depth"
         ),
         // From `bun add --help`. `-c`/`--config` and `--catalog` take only an
-        // attached value: bun reads the next token as a package spec.
+        // attached value: bun reads the next token as a package spec. bun 1.3
+        // also installs the token after `--filter`, `--libc`, `--env-file` and
+        // `--minimum-release-age-excludes`, so it is checked as a spec.
         PackageManager::Bun => matches!(
             flag,
             "--cwd"
                 | "-F"
-                | "--filter"
                 | "--registry"
                 | "--omit"
                 | "--cpu"
                 | "--os"
-                | "--libc"
                 | "--backend"
                 | "--linker"
                 | "--cache-dir"
                 | "--ca"
                 | "--cafile"
-                | "--env-file"
                 | "--network-concurrency"
                 | "--concurrent-scripts"
                 | "--minimum-release-age"
-                | "--minimum-release-age-excludes"
         ),
         PackageManager::Pnpm => matches!(
             flag,
@@ -1092,6 +1090,16 @@ mod tests {
             let t = targets(&[flag, "value", "pkg"]);
             let names: Vec<&str> = t.iter().map(|t| t.name.as_str()).collect();
             assert_eq!(names, ["pkg"], "flag {flag}");
+        }
+        for flag in [
+            "--filter",
+            "--libc",
+            "--env-file",
+            "--minimum-release-age-excludes",
+        ] {
+            let t = targets(&[flag, "value", "pkg"]);
+            let names: Vec<&str> = t.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, ["value", "pkg"], "flag {flag}");
         }
     }
 

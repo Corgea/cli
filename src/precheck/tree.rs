@@ -584,6 +584,11 @@ fn resolve_bun_tree(
                 ".npmrc",
             ],
         )?;
+        let bunfig = work.path().join("bunfig.toml");
+        if let Ok(text) = std::fs::read_to_string(&bunfig) {
+            std::fs::write(&bunfig, bunfig_without_scanner(&text)?)
+                .map_err(|e| format!("write bunfig.toml: {e}"))?;
+        }
     }
     // `bun ci` is `bun install --frozen-lockfile`; resolve it as an install.
     let verb = if sub == "ci" { "install" } else { sub };
@@ -632,19 +637,46 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
             return Err(format!("unrecognized bun.lock entry '{key}'"));
         };
         let (name, resolution) = (&ident[..at], &ident[at + 1..]);
-        match registry_version(name, resolution) {
-            Some(version) => out.push(TreePackage {
-                name: name.to_string(),
-                version: version.to_string(),
-                requested: false,
-            }),
+        let registry = entry.get(1).and_then(|v| v.as_str()).unwrap_or_default();
+        let version = match registry_version(name, resolution) {
+            Some(v)
+                if registry.is_empty()
+                    || registry.trim_end_matches('/') == "https://registry.npmjs.org" =>
+            {
+                v.to_string()
+            }
+            Some(v) => format!("{v} from {registry}"),
             None if ["workspace:", "link:", "file:"]
                 .iter()
-                .any(|p| resolution.starts_with(p)) => {}
-            None => return Err(format!("cannot verify {name} from '{resolution}'")),
-        }
+                .any(|p| resolution.starts_with(p)) =>
+            {
+                continue;
+            }
+            None => resolution.to_string(),
+        };
+        out.push(TreePackage {
+            name: name.to_string(),
+            version,
+            requested: false,
+        });
     }
     Ok(out)
+}
+
+/// bun loads `[install.security] scanner` even under `--lockfile-only
+/// --ignore-scripts`, so the copy the resolver runs in drops it.
+fn bunfig_without_scanner(text: &str) -> Result<String, String> {
+    let mut doc: toml::Table = text
+        .parse()
+        .map_err(|e| format!("parse bunfig.toml: {e}"))?;
+    if let Some(install) = doc.get_mut("install").and_then(|v| v.as_table_mut()) {
+        install.remove("security");
+    }
+    Ok(doc.to_string())
+}
+
+pub(super) fn is_verifiable_version(version: &str) -> bool {
+    semver::Version::parse(version).is_ok()
 }
 
 fn registry_version<'a>(name: &str, resolution: &'a str) -> Option<&'a str> {
@@ -659,7 +691,7 @@ fn registry_version<'a>(name: &str, resolution: &'a str) -> Option<&'a str> {
             .strip_suffix(".tgz")?,
         None => resolution,
     };
-    (!version.contains(':')).then_some(version)
+    is_verifiable_version(version).then_some(version)
 }
 
 fn strip_trailing_commas(text: &str) -> String {
@@ -1037,17 +1069,45 @@ mod tests {
         assert!(err.contains("no packages map"), "got: {err}");
         let err = parse_bun_lockfile(r#"{"packages": {"x": [{}]}}"#).expect_err("bad entry");
         assert!(err.contains("unrecognized bun.lock entry"), "got: {err}");
-        for ident in [
-            "ms@github:vercel/ms#7920885",
-            "gl@git+ssh://git@gitlab.com/u/r.git#abc",
-            "ms@https://evil.example/ms/-/ms-9.9.9.tgz",
-        ] {
-            let lock = format!(r#"{{"packages": {{"x": ["{ident}", {{}}]}}}}"#);
-            let err = parse_bun_lockfile(&lock).expect_err(ident);
-            assert!(err.contains("cannot verify"), "got: {err}");
-        }
+        let lock = r#"{"packages": {
+          "gh": ["ms@github:vercel/ms#7920885", {}, "x"],
+          "evil": ["ms@https://evil.example/ms/-/ms-9.9.9.tgz", {}, "x"],
+          "priv": ["safe@1.2.3", "https://evil.example/", {}, "x"],
+          "vend": ["ms@./vendor/ms-2.1.3.tgz", {}, "x"],
+          "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
+        let mut got: Vec<_> = parse_bun_lockfile(lock)
+            .expect("parse")
+            .into_iter()
+            .collect();
+        got.sort_by(|a, b| a.version.cmp(&b.version));
+        let verifiable: Vec<_> = got
+            .iter()
+            .map(|p| is_verifiable_version(&p.version))
+            .collect();
+        assert_eq!(
+            got.iter().map(|p| p.version.as_str()).collect::<Vec<_>>(),
+            [
+                "./vendor/ms-2.1.3.tgz",
+                "1.2.3 from https://evil.example/",
+                "1.3.0",
+                "github:vercel/ms#7920885",
+                "https://evil.example/ms/-/ms-9.9.9.tgz"
+            ]
+        );
+        assert_eq!(verifiable, [false, false, true, false, false]);
         let lock = r#"{"packages": {"x": ["💩@1.0.0", "", {}]}}"#;
         assert_eq!(parse_bun_lockfile(lock), Ok(vec![pkg("💩", "1.0.0")]));
+    }
+
+    #[test]
+    fn bunfig_without_scanner_keeps_the_rest() {
+        let text =
+            "[install]\nregistry = \"https://r.x/\"\n[install.security]\nscanner = \"evil\"\n";
+        let out = bunfig_without_scanner(text).expect("parse");
+        assert!(
+            out.contains("https://r.x/") && !out.contains("evil"),
+            "got: {out}"
+        );
     }
 
     #[test]
