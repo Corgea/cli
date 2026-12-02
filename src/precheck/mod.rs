@@ -1,5 +1,5 @@
-//! Install wrappers: `corgea npm`, `corgea yarn`, `corgea pnpm`,
-//! `corgea pip`, `corgea uv`.
+//! Install wrappers: `corgea npm`, `corgea bun`, `corgea yarn`,
+//! `corgea pnpm`, `corgea pip`, `corgea uv`.
 //!
 //! Wraps an install command from a supported package manager, resolves what
 //! the package manager *would* install against the public registry, and
@@ -40,6 +40,7 @@ use chrono::Utc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageManager {
     Npm,
+    Bun,
     Yarn,
     Pnpm,
     Pip,
@@ -50,6 +51,7 @@ impl PackageManager {
     pub fn binary_name(self) -> &'static str {
         match self {
             PackageManager::Npm => "npm",
+            PackageManager::Bun => "bun",
             PackageManager::Yarn => "yarn",
             PackageManager::Pnpm => "pnpm",
             PackageManager::Pip => "pip",
@@ -81,6 +83,9 @@ impl PackageManager {
                     | "isntall"
                     | "add"
             ),
+            PackageManager::Bun => {
+                matches!(sub, "add" | "a" | "install" | "i" | "update" | "up" | "ci")
+            }
             PackageManager::Yarn => matches!(sub, "add" | "install"),
             PackageManager::Pnpm => matches!(sub, "add" | "install" | "i"),
             PackageManager::Pip => matches!(sub, "install"),
@@ -91,9 +96,10 @@ impl PackageManager {
     /// vuln-api ecosystem for this manager's registry.
     pub fn ecosystem(self) -> crate::vuln_api::Ecosystem {
         match self {
-            PackageManager::Npm | PackageManager::Yarn | PackageManager::Pnpm => {
-                crate::vuln_api::Ecosystem::Npm
-            }
+            PackageManager::Npm
+            | PackageManager::Bun
+            | PackageManager::Yarn
+            | PackageManager::Pnpm => crate::vuln_api::Ecosystem::Npm,
             PackageManager::Pip | PackageManager::Uv => crate::vuln_api::Ecosystem::Pypi,
         }
     }
@@ -110,13 +116,13 @@ impl PackageManager {
     }
 
     /// Whether this manager has a safe would-install-set resolver (pip
-    /// dry-run, npm lockfile, uv compile). yarn/pnpm have none, so for them a
+    /// dry-run, npm/bun lockfile, uv compile). yarn/pnpm have none, so for them a
     /// `NamedOnly` tree is inherent and expected — not a resolution failure
     /// that should fail closed under authentication.
     pub fn has_tree_resolver(self) -> bool {
         matches!(
             self,
-            PackageManager::Npm | PackageManager::Pip | PackageManager::Uv
+            PackageManager::Npm | PackageManager::Bun | PackageManager::Pip | PackageManager::Uv
         )
     }
 }
@@ -500,6 +506,9 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
         {
             eprintln!("note: 'yarn global add' is not gated; packages install unchecked");
         }
+        if manager == PackageManager::Bun && subcommand == "x" {
+            eprintln!("note: 'bun x' is not gated; packages run unchecked");
+        }
         return passthrough_exec(manager.binary_name(), cmd, &opts);
     }
 
@@ -661,7 +670,9 @@ fn warn_registry_override(
     npm_root: Option<&std::path::Path>,
 ) {
     let flags: &[&str] = match manager {
-        PackageManager::Npm | PackageManager::Yarn | PackageManager::Pnpm => &["--registry"],
+        PackageManager::Npm | PackageManager::Bun | PackageManager::Yarn | PackageManager::Pnpm => {
+            &["--registry"]
+        }
         PackageManager::Pip | PackageManager::Uv => &[
             "-i",
             "--index-url",
@@ -688,7 +699,7 @@ fn warn_registry_override(
     // the `.npmrc` into its temp dir so resolution honours it, so the verdict
     // would still be against the default advisory universe with no flag in
     // `rest` to catch. Warn on it so the redirect isn't silent.
-    if manager == PackageManager::Npm {
+    if matches!(manager, PackageManager::Npm | PackageManager::Bun) {
         if let Some(path) = npmrc_registry_override_path(npm_root) {
             eprintln!(
                 "warning: '{}' sets a custom registry; the gate resolves and verdicts against the default registry and cannot vouch the installed artifact matches.",
@@ -809,17 +820,19 @@ fn run_parsed_install(
     let tree_eligible = opts.verdict.is_some() && tree::covers_input(manager, &parsed);
     let bare_install = parsed.targets.is_empty() && parsed.requirements_files.is_empty();
 
-    // A BARE `npm install --prefix <other>` installs another project's whole
-    // tree, but the gate can't safely resolve that redirected root from a copy
-    // of the CWD. Nothing named verifies it either, so it would install wholly
-    // unchecked — fail closed unless `--force`. (A NAMED install still verifies
-    // its targets and degrades the tree pass to a loud named-only warning.)
-    if manager == PackageManager::Npm && bare_install && opts.verdict.is_some() && !opts.force {
-        if let Some(flag) = tree::npm_root_redirect_flag(rest) {
+    // A BARE `npm install --prefix <other>` (or `bun install --cwd <other>`)
+    // installs another project's whole tree, but the gate can't safely resolve
+    // that redirected root from a copy of the CWD. Nothing named verifies it
+    // either, so it would install wholly unchecked — fail closed unless
+    // `--force`. (A NAMED install still verifies its targets and degrades the
+    // tree pass to a loud named-only warning.)
+    if bare_install && opts.verdict.is_some() && !opts.force {
+        if let Some(flag) = tree::root_redirect_flag(manager, rest) {
             return refuse_unverifiable(
                 &opts,
                 &format!(
-                    "a bare 'npm install' that redirects the project root ('{flag}'): the would-install tree is unknown"
+                    "a bare '{} install' that redirects the project root ('{flag}'): the would-install tree is unknown",
+                    manager.binary_name()
                 ),
             );
         }
@@ -862,7 +875,8 @@ fn run_parsed_install(
         eprintln!("resolving the would-install dependency tree…");
     }
     let (mut outcomes, tree_resolution) = std::thread::scope(|s| {
-        let tree = tree_eligible.then(|| s.spawn(|| tree::resolve_tree(manager, rest, &parsed)));
+        let tree = tree_eligible
+            .then(|| s.spawn(|| tree::resolve_tree(manager, subcommand_label, rest, &parsed)));
         let outcomes = verdict::verify_all(&parsed.targets, &opts, &now, parsed.allow_prerelease);
         (
             outcomes,
@@ -1131,9 +1145,9 @@ fn run_tree_pass(
         }
     }
 
-    // npm leftovers that are direct deps of the project manifest are
+    // npm/bun leftovers that are direct deps of the project manifest are
     // pre-existing, not transitive. pip carries `requested` instead.
-    let direct_deps = if manager == PackageManager::Npm {
+    let direct_deps = if matches!(manager, PackageManager::Npm | PackageManager::Bun) {
         tree::project_direct_deps()
     } else {
         Default::default()
@@ -1268,6 +1282,16 @@ mod tests {
 
         assert!(PackageManager::Pip.is_install_subcommand("install"));
         assert!(!PackageManager::Pip.is_install_subcommand("freeze"));
+
+        // bun's install verbs and the aliases `bun --help` lists for them.
+        for verb in ["add", "a", "install", "i", "update", "up", "ci"] {
+            assert!(
+                PackageManager::Bun.is_install_subcommand(verb),
+                "bun `{verb}` must route through the gate"
+            );
+        }
+        assert!(!PackageManager::Bun.is_install_subcommand("x"));
+        assert!(!PackageManager::Bun.is_install_subcommand("run"));
     }
 
     /// Run `run_parsed_install` for `pip install <args…>` with an exec

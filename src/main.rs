@@ -419,6 +419,8 @@ enum Commands {
     },
     /// Wrap `npm` commands: gate install targets on Corgea's vuln verdicts, then run npm.
     Npm(InstallWrapArgs),
+    /// Wrap `bun` commands: gate install targets on Corgea's vuln verdicts, then run bun.
+    Bun(InstallWrapArgs),
     /// Wrap `yarn` commands: gate install targets on Corgea's vuln verdicts, then run yarn.
     Yarn(InstallWrapArgs),
     /// Wrap `pnpm` commands: gate install targets on Corgea's vuln verdicts, then run pnpm.
@@ -1174,6 +1176,9 @@ fn main() {
         // `install_gate_fail_closed` is on.
         Some(Commands::Npm(args)) => {
             run_install_wrap_command(corgea::precheck::PackageManager::Npm, args, &corgea_config)
+        }
+        Some(Commands::Bun(args)) => {
+            run_install_wrap_command(corgea::precheck::PackageManager::Bun, args, &corgea_config)
         }
         Some(Commands::Yarn(args)) => {
             run_install_wrap_command(corgea::precheck::PackageManager::Yarn, args, &corgea_config)

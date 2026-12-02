@@ -96,7 +96,7 @@ pub fn parse_install_args(
 ) -> Result<ParsedInstall, String> {
     match manager {
         PackageManager::Pip => parse_pip_install_args(args),
-        PackageManager::Npm | PackageManager::Yarn | PackageManager::Pnpm => {
+        PackageManager::Npm | PackageManager::Bun | PackageManager::Yarn | PackageManager::Pnpm => {
             let default_tag = npm_default_tag(args);
             Ok(build_parsed_install(
                 extract_node_positionals(manager, args),
@@ -427,6 +427,29 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--userconfig"
                 | "--globalconfig"
                 | "--depth"
+        ),
+        // From `bun add --help`. `-c`/`--config` and `--catalog` take only an
+        // attached value: bun reads the next token as a package spec.
+        PackageManager::Bun => matches!(
+            flag,
+            "--cwd"
+                | "-F"
+                | "--filter"
+                | "--registry"
+                | "--omit"
+                | "--cpu"
+                | "--os"
+                | "--libc"
+                | "--backend"
+                | "--linker"
+                | "--cache-dir"
+                | "--ca"
+                | "--cafile"
+                | "--env-file"
+                | "--network-concurrency"
+                | "--concurrent-scripts"
+                | "--minimum-release-age"
+                | "--minimum-release-age-excludes"
         ),
         PackageManager::Pnpm => matches!(
             flag,
@@ -1039,6 +1062,39 @@ mod tests {
         ];
         let p = extract_node_positionals(PackageManager::Pnpm, &args);
         assert_eq!(p.specs, vec!["lodash".to_string()]);
+    }
+
+    #[test]
+    fn bun_install_args_parse_as_npm_specs() {
+        let targets = |xs: &[&str]| {
+            let args: Vec<String> = xs.iter().map(|s| s.to_string()).collect();
+            parse_install_args(PackageManager::Bun, &args)
+                .expect("parse")
+                .targets
+        };
+        let t = targets(&["lodash@4.17.20", "-d"]);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].name, "lodash");
+        assert!(matches!(&t[0].kind, TargetKind::Npm(NpmSpec::Exact(v)) if v == "4.17.20"));
+
+        let t = targets(&["-D", "@scope/pkg@^1"]);
+        assert_eq!(t[0].name, "@scope/pkg");
+        assert!(matches!(&t[0].kind, TargetKind::Npm(NpmSpec::Range(r)) if r == "^1"));
+
+        let t = targets(&["-g", "pkg"]);
+        assert_eq!(t[0].name, "pkg");
+        assert!(matches!(t[0].kind, TargetKind::Npm(NpmSpec::Latest)));
+
+        // An npm alias spec classifies the same way it does for npm.
+        let t = targets(&["alias@npm:debug@4.3.4"]);
+        assert!(matches!(t[0].kind, TargetKind::Unverifiable { .. }));
+
+        // bun's value flags take a bare-word value that is never a target.
+        for flag in ["--cwd", "-F", "--registry", "--omit"] {
+            let t = targets(&[flag, "value", "pkg"]);
+            let names: Vec<&str> = t.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, ["pkg"], "flag {flag}");
+        }
     }
 
     #[test]

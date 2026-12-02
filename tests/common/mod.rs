@@ -110,6 +110,13 @@ pub const NPM_LOCK: &str = r#"{"name":"proj","lockfileVersion":3,"packages":{
   "node_modules/oldpkg":{"version":"1.0.0"},
   "node_modules/evildep":{"version":"0.4.2"}}}"#;
 
+/// bun.lock fixture (JSON with trailing commas, as bun writes it): named
+/// `oldpkg` 1.0.0 + transitive `evildep` 0.4.2.
+#[allow(dead_code)]
+pub const BUN_LOCK: &str = r#"{"lockfileVersion":1,"packages":{
+  "oldpkg":["oldpkg@1.0.0","",{"dependencies":{"evildep":"0.4.2"}},"sha512-a"],
+  "evildep":["evildep@0.4.2","",{},"sha512-b"],}}"#;
+
 /// `uv pip compile` stdout: `oldpkg` + transitive `evildep`, same shape as
 /// `TREE_REPORT` / `NPM_LOCK`.
 #[allow(dead_code)]
@@ -223,7 +230,8 @@ pub const RESOLUTION_FAILS: &str = "RESOLUTION_FAILS";
 /// Write an executable tree-aware fake package manager into `dir`. An
 /// invocation carrying the manager's tree flag emits `payload` (stdout for
 /// pip's `--dry-run --report -`, `./package-lock.json` for npm's
-/// `--package-lock-only`, whose cwd is the resolver's throwaway temp dir)
+/// `--package-lock-only` and `./bun.lock` for bun's `--lockfile-only`, whose
+/// cwd is the resolver's throwaway temp dir)
 /// and exits 0 — the tree pass; if `payload` is `RESOLUTION_FAILS` it exits
 /// non-zero instead, emitting nothing. Any other invocation records its
 /// argv to `marker` and exits `exit_code`.
@@ -239,6 +247,7 @@ pub fn write_fake_tree_pm(
     let (tree_flag, redirect, fail_exit) = match binary {
         "pip" | "pip3" => ("--dry-run", "", 2),
         "npm" => ("--package-lock-only", " > package-lock.json", 1),
+        "bun" => ("--lockfile-only", " > bun.lock", 1),
         "uv" => ("compile", "", 1),
         other => panic!("unsupported fake manager {other}"),
     };

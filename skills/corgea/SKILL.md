@@ -287,7 +287,7 @@ parse (network, auth, unknown package spec, bad version) emit
 command-line usage (missing arguments, unknown flags) gets the CLI's
 standard usage text on stderr instead, also exit 2.
 
-### Install Wrappers — `corgea pip|npm|yarn|pnpm|uv <args...>`
+### Install Wrappers — `corgea pip|npm|bun|yarn|pnpm|uv <args...>`
 
 Run a package manager through Corgea's install gate. Install commands with
 named targets are resolved against the public registry first, then each
@@ -318,11 +318,13 @@ a temp dir, never touching your lockfile), and `uv pip install` / `uv add` /
 verdicted, so a flagged **transitive** dependency blocks the install too,
 labeled by provenance (`(transitive)`, `(from requirements)`,
 `(already in package.json)`, `(locked)`). `uv sync` is gated from `uv.lock`
-(found like uv finds it — nearest ancestor). `yarn` and `pnpm` have no safe
+(found like uv finds it — nearest ancestor). `bun add`/`a`, `install`/`i`, `update`/`up`
+and `ci` (`-d`/`-D`/`-g` too) resolve via an isolated `bun <verb> --lockfile-only
+--ignore-scripts`; `bun add -g` resolves in an empty project. `yarn` and `pnpm` have no safe
 dry-run, so they verify the named targets only; bare `yarn`/`pnpm` installs
 run unchecked after a stderr note
 (`note: bare '<pm> <sub>' is not gated …`). Whenever a dry-run fails or an
-npm flag redirects the project root (`--prefix`, `-g`), the gate falls back
+npm flag redirects the project root (`--prefix`, `-g`, or bun's `--cwd`), the gate falls back
 to named-only and prints
 `warning: transitive dependencies not checked (…); only named packages were verified.`
 — for pip/uv, entries of `-r requirements.txt` files are still parsed and
@@ -412,8 +414,8 @@ The gate is a wrapper, not an enforcement boundary. By design it cannot catch:
   bare-install note above); only their named targets are verified.
 - **Ungated uv/yarn subcommands** — `uv run` (project sync on first run,
   `--with` packages), `uv tool install`/`uv tool run`, and
-  `yarn global add` install packages without a gate; each prints an
-  ungated note instead of passing silently.
+  `yarn global add` and `bun x` install packages without a gate; each prints an
+  ungated note instead of passing silently (the standalone `bunx` is not wrapped).
 
 ## Common Workflows
 

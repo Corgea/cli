@@ -6,7 +6,7 @@
 //! applies format-control directives found *inside* `-r` files after CLI
 //! parsing, so requirements files are pre-scanned and any `--no-binary` /
 //! `--only-binary` line refuses the dry-run (named-only fallback) instead.
-//! npm: `--ignore-scripts` guards npm/cli#2787.
+//! npm and bun: `--ignore-scripts` (npm/cli#2787).
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -35,14 +35,15 @@ pub struct TreePackage {
 /// Whether this manager's resolver has anything to resolve for the parsed
 /// install. pip's dry-run and uv's compile also read `-r` requirements
 /// files, so those make an install eligible even with no named targets.
-/// npm's lockfile resolution reads `package.json`, so a bare `npm install`
-/// is eligible whenever the project (found like npm finds it — nearest
-/// ancestor manifest) has one.
+/// npm's and bun's lockfile resolution reads `package.json`, so a bare
+/// install is eligible whenever the project (found like npm finds it —
+/// nearest ancestor manifest) has one.
 pub fn covers_input(manager: PackageManager, parsed: &super::parse::ParsedInstall) -> bool {
     !parsed.targets.is_empty()
         || (matches!(manager, PackageManager::Pip | PackageManager::Uv)
             && !parsed.requirements_files.is_empty())
-        || (manager == PackageManager::Npm && npm_project_root().is_some())
+        || (matches!(manager, PackageManager::Npm | PackageManager::Bun)
+            && npm_project_root().is_some())
 }
 
 /// Nearest ancestor file named `name`, starting at the CWD.
@@ -100,16 +101,42 @@ pub(super) fn npm_root_redirect_flag(args: &[String]) -> Option<String> {
     None
 }
 
+/// The flag that points `manager` at another project root, if any: npm's
+/// (`npm_root_redirect_flag`), or bun's `--cwd` / `-g` / `--global`.
+pub(super) fn root_redirect_flag(manager: PackageManager, args: &[String]) -> Option<String> {
+    match manager {
+        PackageManager::Npm => npm_root_redirect_flag(args),
+        PackageManager::Bun => args
+            .iter()
+            .find(|a| is_bun_cwd_flag(a) || is_bun_global_flag(a))
+            .cloned(),
+        _ => None,
+    }
+}
+
+fn is_bun_cwd_flag(arg: &str) -> bool {
+    arg == "--cwd" || arg.starts_with("--cwd=")
+}
+
+fn is_bun_global_flag(arg: &str) -> bool {
+    arg == "-g" || arg == "--global"
+}
+
 /// `Err(reason)`: no safe dry-run for this manager, or the dry-run failed —
 /// the caller falls back to named-only and its warning carries `reason`.
+/// `subcommand` is the install verb the user ran (bun resolves with it).
 pub fn resolve_tree(
     manager: PackageManager,
+    subcommand: &str,
     install_args: &[String],
     parsed: &super::parse::ParsedInstall,
 ) -> Result<Vec<TreePackage>, String> {
     match manager {
         PackageManager::Pip => resolve_pip_tree(manager.binary_name(), install_args, parsed),
         PackageManager::Npm => resolve_npm_tree(manager.binary_name(), install_args),
+        PackageManager::Bun => {
+            resolve_bun_tree(subcommand, install_args, !parsed.targets.is_empty())
+        }
         PackageManager::Uv => resolve_uv_tree(parsed),
         PackageManager::Yarn | PackageManager::Pnpm => {
             Err(format!("{} has no safe dry-run", manager.binary_name()))
@@ -484,22 +511,15 @@ fn resolve_npm_tree(binary: &str, install_args: &[String]) -> Result<Vec<TreePac
     // be undone by an `ignore-scripts=false` line). A `package-lock=false`
     // `.npmrc` makes the resolution emit no lockfile → named-only fallback
     // by design, not a hole: nothing executes either way.
-    let root = npm_project_root();
-    for manifest in [
-        "package.json",
-        "package-lock.json",
-        "npm-shrinkwrap.json",
-        ".npmrc",
-    ] {
-        let src = match &root {
-            Some(root) => root.join(manifest),
-            None => std::path::PathBuf::from(manifest),
-        };
-        if src.exists() {
-            std::fs::copy(&src, work.path().join(manifest))
-                .map_err(|e| format!("copy {manifest}: {e}"))?;
-        }
-    }
+    copy_project_files(
+        work.path(),
+        &[
+            "package.json",
+            "package-lock.json",
+            "npm-shrinkwrap.json",
+            ".npmrc",
+        ],
+    )?;
     let mut cmd = Command::new(&resolved);
     cmd.arg("install")
         .args(install_args)
@@ -523,6 +543,146 @@ fn resolve_npm_tree(binary: &str, install_args: &[String]) -> Result<Vec<TreePac
     let lock = std::fs::read_to_string(&lock_path)
         .map_err(|e| format!("read generated {}: {e}", lock_path.display()))?;
     parse_npm_lockfile(&lock)
+}
+
+/// Copy each of `files` present in the project npm/bun would operate on
+/// (nearest ancestor `package.json`, else the CWD) into `dest`.
+fn copy_project_files(dest: &std::path::Path, files: &[&str]) -> Result<(), String> {
+    let root = npm_project_root();
+    for file in files {
+        let src = match &root {
+            Some(root) => root.join(file),
+            None => std::path::PathBuf::from(file),
+        };
+        if src.exists() {
+            std::fs::copy(&src, dest.join(file)).map_err(|e| format!("copy {file}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolve bun's would-install set like `resolve_npm_tree`: rerun the command
+/// with `--lockfile-only` in a throwaway copy of the project and read the
+/// text `bun.lock` it writes. A global install never reads the project, so
+/// it resolves the named specs in an empty one.
+fn resolve_bun_tree(
+    subcommand: &str,
+    install_args: &[String],
+    named: bool,
+) -> Result<Vec<TreePackage>, String> {
+    // `--cwd` would point bun back at a real project and write its lockfile.
+    if let Some(flag) = install_args.iter().find(|a| is_bun_cwd_flag(a)) {
+        return Err(format!(
+            "'{flag}' redirects bun's project root; lockfile resolution skipped"
+        ));
+    }
+    let global = install_args.iter().any(|a| is_bun_global_flag(a));
+    if global && !named {
+        return Err("a bare global bun install names no packages to resolve".to_string());
+    }
+    let bun = super::exec::resolve_binary("bun")?;
+    let work = tempfile::tempdir().map_err(|e| format!("create temp dir: {e}"))?;
+    if global {
+        std::fs::write(work.path().join("package.json"), "{}")
+            .map_err(|e| format!("write package.json: {e}"))?;
+    } else {
+        copy_project_files(
+            work.path(),
+            &[
+                "package.json",
+                "bun.lock",
+                "bun.lockb",
+                "bunfig.toml",
+                ".npmrc",
+            ],
+        )?;
+    }
+    // `bun ci` is `bun install --frozen-lockfile`; resolve it as an install.
+    let verb = if subcommand == "ci" {
+        "install"
+    } else {
+        subcommand
+    };
+    // `--no-save` would stop bun writing the lockfile this pass reads.
+    let mut cmd = Command::new(&bun);
+    cmd.arg(verb)
+        .args(
+            install_args
+                .iter()
+                .filter(|a| !is_bun_global_flag(a) && *a != "--no-save"),
+        )
+        .args([
+            "--lockfile-only",
+            "--ignore-scripts",
+            "--save-text-lockfile",
+        ])
+        .current_dir(work.path());
+    let output = run_bounded(cmd, TREE_RESOLVE_TIMEOUT)
+        .map_err(|e| format!("run bun lockfile resolution: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "bun lockfile resolution failed: {}",
+            stderr_tail(&output)
+        ));
+    }
+    let lock = std::fs::read_to_string(work.path().join("bun.lock"))
+        .map_err(|e| format!("read generated bun.lock: {e}"))?;
+    parse_bun_lockfile(&lock)
+}
+
+/// Parse a text `bun.lock`. Each `packages` value is an array led by
+/// `"<name>@<resolution>"`; the key is an install path (`debug/ms`) or an
+/// alias, so the name comes from the entry. A resolution holding `:`
+/// (`workspace:`, `file:`, `link:`, `github:`, git and tarball URLs) has no
+/// registry identity and is skipped.
+pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String> {
+    let lock: serde_json::Value = serde_json::from_str(&strip_trailing_commas(text))
+        .map_err(|e| format!("parse bun.lock: {e}"))?;
+    let packages = lock
+        .get("packages")
+        .and_then(|v| v.as_object())
+        .ok_or("bun.lock has no packages map")?;
+    let mut out = Vec::new();
+    for (key, entry) in packages {
+        let ident = entry.get(0).and_then(|v| v.as_str()).unwrap_or_default();
+        // A scoped name starts with `@`, so the separator is the first `@`
+        // after index 0. The last `@` would split inside `git+ssh://git@…`.
+        let Some(at) = ident.get(1..).and_then(|rest| rest.find('@')) else {
+            return Err(format!("unrecognized bun.lock entry '{key}'"));
+        };
+        let (name, version) = (&ident[..=at], &ident[at + 2..]);
+        if !version.contains(':') {
+            out.push(TreePackage {
+                name: name.to_string(),
+                version: version.to_string(),
+                requested: false,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// `bun.lock` is JSON plus trailing commas (bun writes no comments). Drop
+/// each comma that directly precedes a closing `}` or `]`, outside strings.
+fn strip_trailing_commas(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for (i, c) in text.char_indices() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == ',' && text[i + 1..].trim_start().starts_with(['}', ']']) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub(super) fn parse_npm_lockfile(json: &str) -> Result<Vec<TreePackage>, String> {
@@ -837,6 +997,52 @@ mod tests {
             err.contains("deeper than") || err.contains("recursion limit"),
             "got: {err}"
         );
+    }
+
+    // Shaped like a real `bun add --lockfile-only` bun.lock: trailing commas,
+    // a nested `debug/ms` key, an npm alias key, and entries with no
+    // registry identity (workspace, file, github, git URL, tarball URL).
+    const BUN_LOCK: &str = r#"{
+      "lockfileVersion": 1,
+      "workspaces": {
+        "": { "name": "odd,}name", "dependencies": { "debug": "4.3.4", }, },
+      },
+      "packages": {
+        "debug": ["debug@4.3.4", "", { "dependencies": { "ms": "2.1.2" } }, "sha512-a"],
+        "ms": ["ms@2.1.3", "", {}, "sha512-b"],
+        "debug/ms": ["ms@2.1.2", "", {}, "sha512-c"],
+        "@types/ms": ["@types/ms@0.7.34", "", {}, "sha512-d"],
+        "myalias": ["left-pad@1.3.0", "", {}, "sha512-e"],
+        "a": ["a@workspace:packages/a"],
+        "loc": ["loc@file:local", {}],
+        "gh": ["ms@github:vercel/ms#7920885", {}, "vercel-ms-7920885"],
+        "gl": ["gl@git+ssh://git@gitlab.com/u/r.git#abc", {}, "abc"],
+        "tar": ["ms@https://registry.npmjs.org/ms/-/ms-2.0.0.tgz", {}, "sha512-f"],
+      },
+    }"#;
+
+    #[test]
+    fn parse_bun_lockfile_keeps_registry_packages_only() {
+        let mut pkgs = parse_bun_lockfile(BUN_LOCK).expect("parse bun.lock");
+        pkgs.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+        assert_eq!(
+            pkgs,
+            vec![
+                pkg("@types/ms", "0.7.34"),
+                pkg("debug", "4.3.4"),
+                pkg("left-pad", "1.3.0"),
+                pkg("ms", "2.1.2"),
+                pkg("ms", "2.1.3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_bun_lockfile_rejects_unrecognized_shapes() {
+        let err = parse_bun_lockfile(r#"{"lockfileVersion": 1,}"#).expect_err("no packages");
+        assert!(err.contains("no packages map"), "got: {err}");
+        let err = parse_bun_lockfile(r#"{"packages": {"x": [{}]}}"#).expect_err("bad entry");
+        assert!(err.contains("unrecognized bun.lock entry"), "got: {err}");
     }
 
     #[test]
