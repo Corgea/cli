@@ -1492,7 +1492,6 @@ mod tests {
         let resolution = tree::parse_bun_lockfile(lock);
         let opts = authenticated_opts(false);
         assert!(verdict::fail_closed(&opts));
-        let now = Utc::now();
         let report = run_tree_pass(
             PackageManager::Bun,
             &[],
@@ -1500,19 +1499,14 @@ mod tests {
             &mut Vec::new(),
             &parse::ParsedInstall::default(),
             &opts,
-            &now,
+            &Utc::now(),
         );
         let TreeReport::Full { transitive, .. } = report else {
             panic!("expected a full tree report");
         };
         let mut got: Vec<_> = transitive
             .iter()
-            .map(|t| {
-                (
-                    t.version.as_str(),
-                    t.verdict.blocks(verdict::fail_closed(&opts)),
-                )
-            })
+            .map(|t| (t.version.as_str(), t.verdict.blocks(true)))
             .collect();
         got.sort();
         assert_eq!(
