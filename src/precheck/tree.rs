@@ -800,9 +800,16 @@ fn bunfig_without_scanner(text: &str) -> Result<String, String> {
 
 /// Replaces `user:token@` with `***@`, so lockfile credentials never reach
 /// output and a redacted value never reads as a bare, verifiable semver.
+/// A URL's userinfo ends before its first `/`; any other string masks up to its last `@`.
 fn redact_userinfo(url: &str) -> String {
-    let start = url.find("://").map_or(0, |i| i + 3);
-    let end = url[start..].find('/').map_or(url.len(), |i| start + i);
+    let scheme_char = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
+    let (start, end) = match url.find("://") {
+        Some(i) if url[..i].chars().all(scheme_char) => (
+            i + 3,
+            url[i + 3..].find('/').map_or(url.len(), |j| i + 3 + j),
+        ),
+        _ => (0, url.len()),
+    };
     match url[start..end].rfind('@') {
         Some(at) => format!("{}***@{}", &url[..start], &url[start + at + 1..]),
         None => url.to_string(),
@@ -1228,6 +1235,10 @@ mod tests {
           "npmver": ["b@npm:x:ghp_s@1.2.3", "", {}, "x"],
           "bare": ["c@oauth2:ghp_s@2.0.0", "", {}, "x"],
           "pct": ["d@npm:oauth2%3Aghp_s@3.0.0", "", {}, "x"],
+          "scopedcred": ["e@npm:@s/oauth2:ghp_s@4.0.0", "", {}, "x"],
+          "slash": ["f@npm:user:ghp_s/pkg@5.0.0", "", {}, "x"],
+          "late": ["g@oauth2:ghp_s@6.0.0#://x", "", {}, "x"],
+          "under": ["u@npm:string_decoder@1.1.1", "", {}, "x"],
           "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
         let mut got = parse_bun_lockfile(lock).expect("parse");
         got.sort_by(|a, b| a.version.cmp(&b.version));
@@ -1241,6 +1252,9 @@ mod tests {
                 ("***@1.2.3", false),
                 ("***@2.0.0", false),
                 ("***@3.0.0", false),
+                ("***@4.0.0", false),
+                ("***@5.0.0", false),
+                ("***@6.0.0#://x", false),
                 ("***@github.com:o/r.git", false),
                 ("./vendor/ms-2.1.3.tgz", false),
                 ("1.2.3 from https://evil.example/", false),
@@ -1250,6 +1264,7 @@ mod tests {
                 ("https://evil.example/ms/-/ms-9.9.9.tgz", false),
                 ("npm:@isaacs/string-width@5.1.1", false),
                 ("npm:debug@4.3.4", false),
+                ("npm:string_decoder@1.1.1", false),
             ]
         );
         let lock = r#"{"packages": {"x": ["💩@1.0.0", "", {}]}}"#;
