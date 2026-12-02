@@ -766,7 +766,7 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
             {
                 v.to_string()
             }
-            Some(v) => format!("{v} from {}", redact_userinfo(registry)),
+            Some(v) => format!("{v} from {}", redact_credentials(registry)),
             None if ["workspace:", "link:", "file:"]
                 .iter()
                 .any(|p| resolution.starts_with(p)) =>
@@ -774,7 +774,7 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
                 continue;
             }
             None if is_npm_alias(resolution) => resolution.to_string(),
-            None => redact_userinfo(resolution),
+            None => redact_credentials(resolution),
         };
         out.push(TreePackage {
             name: name.to_string(),
@@ -797,10 +797,11 @@ fn bunfig_without_scanner(text: &str) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
-/// Replaces `user:token@` with `***@`, so lockfile credentials never reach
-/// output and a redacted value never reads as a bare, verifiable semver.
-/// A URL's userinfo ends before its first `/`; any other string masks up to its last `@`.
-fn redact_userinfo(url: &str) -> String {
+/// Replaces `user:token@` with `***@` and every `key=value` after `?` or `#`
+/// with `key=***`, so lockfile credentials never reach output and a redacted
+/// value never reads as a bare, verifiable semver. A URL's userinfo ends
+/// before its first `/`; any other string masks up to its last `@`.
+fn redact_credentials(url: &str) -> String {
     let scheme_char = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
     let (start, end) = match url.find("://") {
         Some(i) if url[..i].chars().all(scheme_char) => (
@@ -809,10 +810,29 @@ fn redact_userinfo(url: &str) -> String {
         ),
         _ => (0, url.len()),
     };
-    match url[start..end].rfind('@') {
+    let url = match url[start..end].rfind('@') {
         Some(at) => format!("{}***@{}", &url[..start], &url[start + at + 1..]),
         None => url.to_string(),
+    };
+    let Some(params) = url.find(['?', '#']) else {
+        return url;
+    };
+    let mut out = url[..params].to_string();
+    let mut in_value = false;
+    for c in url[params..].chars() {
+        match c {
+            '?' | '#' | '&' => in_value = false,
+            '=' if !in_value => {
+                in_value = true;
+                out.push_str("=***");
+                continue;
+            }
+            _ if in_value => continue,
+            _ => {}
+        }
+        out.push(c);
     }
+    out
 }
 
 /// `npm:<name>@<semver>` or `npm:@scope/<name>@<semver>`, with no room for `user:secret@`.
@@ -1245,6 +1265,9 @@ mod tests {
           "slash": ["f@npm:user:ghp_s/pkg@5.0.0", "", {}, "x"],
           "late": ["g@oauth2:ghp_s@6.0.0#://x", "", {}, "x"],
           "under": ["u@npm:string_decoder@1.1.1", "", {}, "x"],
+          "query": ["r@git+https://github.com/o/r.git?token=ghp_q&ref=main#a", {}, "x"],
+          "frag": ["s@https://h.example/p.tgz#auth=ghp_f", {}, "x"],
+          "privq": ["t@1.0.0", "https://r.example/?token=ghp_r", {}, "x"],
           "noslash": ["h@npm:@foo@7.0.0", "", {}, "x"],
           "unscopedslash": ["i@npm:foo/bar@8.0.0", "", {}, "x"],
           "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
@@ -1267,11 +1290,14 @@ mod tests {
                 ("***@8.0.0", false),
                 ("***@github.com:o/r.git", false),
                 ("./vendor/ms-2.1.3.tgz", false),
+                ("1.0.0 from https://r.example/?token=***", false),
                 ("1.2.3 from https://evil.example/", false),
                 ("1.3.0", true),
                 ("git+https://***@github.com/o/r.git#a", false),
+                ("git+https://github.com/o/r.git?token=***&ref=***#a", false),
                 ("github:vercel/ms#7920885", false),
                 ("https://evil.example/ms/-/ms-9.9.9.tgz", false),
+                ("https://h.example/p.tgz#auth=***", false),
                 ("npm:@isaacs/string-width@5.1.1", false),
                 ("npm:debug@4.3.4", false),
                 ("npm:string_decoder@1.1.1", false),
