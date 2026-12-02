@@ -440,7 +440,6 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--cert"
                 | "--key"
                 | "--save-prefix"
-                | "--node-gyp"
         ),
         PackageManager::Pnpm => matches!(
             flag,
@@ -1064,6 +1063,11 @@ mod tests {
             let p = extract_pip_positionals(PackageManager::Pip, &args).unwrap();
             assert_eq!(p.specs, vec![target.to_string()], "pip {target}");
         }
+        // npm 8-10 have no `node-gyp` config key (npm 11 does): npm 10
+        // installs the token after `--node-gyp`, so it must stay a spec.
+        let args = vec!["--node-gyp".to_string(), "left-pad".to_string()];
+        let p = extract_node_positionals(PackageManager::Npm, &args);
+        assert_eq!(p.specs, vec!["left-pad".to_string()]);
     }
 
     #[test]
