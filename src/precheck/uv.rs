@@ -27,7 +27,7 @@ pub(super) fn run_uv(cmd: &[String], opts: PrecheckOptions) -> i32 {
             super::passthrough_exec("uv", cmd, &opts)
         }
         parse::UvCommand::PipInstall { install_args } => {
-            let parsed = match parse::parse_pip_install_args(install_args) {
+            let parsed = match parse::parse_pip_install_args(PackageManager::Uv, install_args) {
                 Ok(p) => p,
                 Err(e) => {
                     return super::refuse_guard(

@@ -881,6 +881,7 @@ fn run_parsed_install(
     let tree = if let Some(resolution) = tree_resolution {
         Some(run_tree_pass(
             manager,
+            rest,
             resolution,
             &mut outcomes,
             &parsed,
@@ -1092,6 +1093,7 @@ fn resolved_jobs(outcomes: &[TargetOutcome]) -> impl Iterator<Item = tree::TreeP
 /// Only called when `opts.verdict.is_some()`.
 fn run_tree_pass(
     manager: PackageManager,
+    install_args: &[String],
     resolution: Result<Vec<tree::TreePackage>, String>,
     outcomes: &mut Vec<TargetOutcome>,
     parsed: &parse::ParsedInstall,
@@ -1142,7 +1144,7 @@ fn run_tree_pass(
     // npm leftovers that are direct deps of the project manifest are
     // pre-existing, not transitive. pip carries `requested` instead.
     let direct_deps = if manager == PackageManager::Npm {
-        tree::project_direct_deps()
+        tree::project_direct_deps(install_args)
     } else {
         Default::default()
     };
