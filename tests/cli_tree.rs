@@ -459,6 +459,47 @@ fn npm_root_redirect_flag_degrades_to_named_only() {
 }
 
 #[test]
+fn npm_global_short_cluster_never_spawns_the_dry_run() {
+    // `-gD` is `-g -D` to npm. Only the plain `-g` rewrite may resolve a
+    // global tree, so this degrades to named-only without a dry run.
+    let mut dry_run = std::path::PathBuf::new();
+    let mut h = GateHarness::new()
+        .script_with_paths("npm", |bin, marker| {
+            dry_run = bin.join("dry-run.txt");
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" --package-lock-only \"*) printf '%s' \"$*\" > '{dry}'; exit 1;; esac\nprintf '%s' \"$*\" > '{marker}'\nexit 0\n",
+                dry = dry_run.display(),
+                marker = marker.display(),
+            )
+        })
+        .oldpkg_registry()
+        .vuln_checks(HashMap::new())
+        .in_project_dir()
+        .build();
+    let out = h
+        .cmd
+        .args(["npm", "install", "-gD", "oldpkg@1.0.0"])
+        .output()
+        .expect("run corgea");
+
+    assert_eq!(
+        std::fs::read_to_string(&dry_run).ok(),
+        None,
+        "npm must never resolve a global tree"
+    );
+    assert_eq!(out.status.code(), Some(0), "clean named target proceeds");
+    assert_eq!(
+        h.recorded_argv().as_deref(),
+        Some("install -gD oldpkg@1.0.0")
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("transitive dependencies not checked") && stderr.contains("'-gD'"),
+        "must degrade loudly naming the flag: {stderr}"
+    );
+}
+
+#[test]
 fn npm_global_install_checks_transitives_without_the_cwd_project() {
     let project = TempDir::new().expect("project dir");
     std::fs::write(

@@ -81,20 +81,46 @@ pub(super) fn npm_lockfile_in(dir: &std::path::Path) -> Option<std::path::PathBu
 /// `--location=project` / `--location=user` merely select which config layer
 /// is read/written and leave what installs untouched, so only the `global`
 /// value counts — in both `--location=global` and `--location global` forms.
+///
+/// npm's option parser (nopt) strips every leading dash, splits off
+/// `=value`, expands clusters of one-letter shorthands (`-gD`, `--C`) and
+/// unique abbreviations (`--prefi`). Every 3+ letter prefix counts, and
+/// every one-dash flag counts as a cluster, so a spelling npm would not
+/// expand (`--glob`, `-Cx`) fails closed.
 pub(super) fn npm_root_redirect_flag(args: &[String]) -> Option<String> {
-    const ROOT_REDIRECT_FLAGS: [&str; 4] = ["--prefix", "-C", "--global", "-g"];
+    // (option, its shorthand, redirects only with the value `global`)
+    const REDIRECTS: [(&str, char, bool); 3] = [
+        ("global", 'g', false),
+        ("prefix", 'C', false),
+        ("location", 'L', true),
+    ];
+    // npm 10's one-letter shorthands (`@npmcli/config` definitions). No npm
+    // option name uses only these and holds `g`, `C` or `L`, so
+    // `--registry` is never a cluster.
+    const SHORTHANDS: &str = "?BCDEHLOPSacdfghlmnpqsvwy";
     for (i, a) in args.iter().enumerate() {
-        if ROOT_REDIRECT_FLAGS
-            .iter()
-            .any(|f| a.as_str() == *f || a.starts_with(&format!("{f}=")))
-        {
-            return Some(a.clone());
-        }
-        if a == "--location=global" {
-            return Some(a.clone());
-        }
-        if a == "--location" && args.get(i + 1).is_some_and(|v| v == "global") {
-            return Some("--location global".to_string());
+        let Some(dashed) = a.strip_prefix('-') else {
+            continue;
+        };
+        let stripped = dashed.trim_start_matches('-');
+        let (name, inline) = match stripped.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (stripped, None),
+        };
+        let value = inline.or_else(|| args.get(i + 1).map(String::as_str));
+        let cluster = !dashed.starts_with('-') || name.chars().all(|c| SHORTHANDS.contains(c));
+        for (option, short, only_global) in REDIRECTS {
+            let named =
+                (name.len() >= 3 && option.starts_with(name)) || (cluster && name.contains(short));
+            if named && !only_global {
+                return Some(a.clone());
+            }
+            if named && value == Some("global") {
+                return Some(match inline {
+                    Some(_) => a.clone(),
+                    None => format!("{a} global"),
+                });
+            }
         }
     }
     None
@@ -1028,6 +1054,57 @@ mod tests {
     #[test]
     fn npm_root_redirect_flag_plain_install_has_no_redirect() {
         assert!(npm_root_redirect_flag(&args(&["install", "lodash"])).is_none());
+    }
+
+    #[test]
+    fn npm_root_redirect_flag_catches_every_npm_spelling() {
+        let redirects: [(&[&str], &str); 19] = [
+            (&["-gD", "lodash"], "-gD"),
+            (&["-Dg", "lodash"], "-Dg"),
+            (&["-DC", "/x", "lodash"], "-DC"),
+            (&["-Cx", "lodash"], "-Cx"),
+            (&["--g", "lodash"], "--g"),
+            (&["--gD", "lodash"], "--gD"),
+            (&["--C", "/x", "lodash"], "--C"),
+            (&["-global", "lodash"], "-global"),
+            (&["--glob", "lodash"], "--glob"),
+            (&["--globa", "lodash"], "--globa"),
+            (&["-prefix", "/x", "lodash"], "-prefix"),
+            (&["--pref", "/x", "lodash"], "--pref"),
+            (&["--prefi=/x", "lodash"], "--prefi=/x"),
+            (&["-L", "global", "lodash"], "-L global"),
+            (&["-L=global", "lodash"], "-L=global"),
+            (&["-DL", "global", "lodash"], "-DL global"),
+            (&["--L", "global", "lodash"], "--L global"),
+            (&["--loc=global", "lodash"], "--loc=global"),
+            (&["-locat", "global", "lodash"], "-locat global"),
+        ];
+        let missed: Vec<_> = redirects
+            .iter()
+            .filter(|(a, flag)| npm_root_redirect_flag(&args(a)).as_deref() != Some(*flag))
+            .collect();
+        assert!(missed.is_empty(), "missed: {missed:?}");
+
+        let lookalikes: [&[&str]; 13] = [
+            &["--location=user", "lodash"],
+            &["-L", "user", "lodash"],
+            &["-L=project", "lodash"],
+            &["--loc=user", "lodash"],
+            &["--tag", "global", "lodash"],
+            &["-E", "-f", "-D", "lodash"],
+            &["-dd", "lodash"],
+            &["-w=packages/global", "lodash"],
+            &["--loglevel=silent", "lodash"],
+            &["--registry", "https://registry.npmjs.org/", "lodash"],
+            &["--legacy-peer-deps", "lodash"],
+            &["--global-style", "lodash"],
+            &["--no-global", "lodash"],
+        ];
+        let flagged: Vec<_> = lookalikes
+            .iter()
+            .filter(|a| npm_root_redirect_flag(&args(a)).is_some())
+            .collect();
+        assert!(flagged.is_empty(), "flagged: {flagged:?}");
     }
 
     #[test]

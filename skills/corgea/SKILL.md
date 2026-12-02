@@ -327,9 +327,12 @@ in an empty temp project with npm's global (shallow) layout, since a global
 install ignores the CWD project. Its only other flags may be `--registry`,
 `--loglevel=`, `--ignore-scripts`, `--no-audit`, `--no-fund`, `--force`,
 `--silent`, `--quiet` and `--save-exact`. Any other flag, or a path, git or
-URL target, falls back to named-only, and a bare `npm install -g` is refused. Whenever a dry-run fails
-or an npm flag redirects the project root
-(`--prefix`, `-C`), the gate falls back to named-only and prints
+URL target, falls back to named-only. A bare `npm install -g`, like any bare
+install that redirects the project root (`--prefix`, `-C`), is refused before
+resolution because nothing named would be verified; `--force` runs it
+unchecked. Whenever a dry-run fails or an npm flag redirects a named
+install's project root (`--prefix`, `-C`), the gate falls back to named-only
+and prints
 `warning: transitive dependencies not checked (…); only named packages were verified.`
 — for pip/uv, entries of `-r requirements.txt` files are still parsed and
 verified in that fallback. Verdict requests run in a bounded pool
