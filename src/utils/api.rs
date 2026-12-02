@@ -2549,7 +2549,8 @@ pub struct Location {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CorgeaFile {
     pub name: String,
-    pub language: String,
+    /// Nullable on the server (`heeler.Issue.language`).
+    pub language: Option<String>,
     pub path: String,
 }
 
@@ -2748,9 +2749,10 @@ where
 
 #[derive(Deserialize, Serialize, Debug)]
 pub struct SCAPackage {
-    pub name: String,
-    pub version: String,
-    pub ecosystem: String,
+    /// Null on the server when the scanner could not name the package.
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub ecosystem: Option<String>,
     pub fix_version: Option<String>,
 }
 
@@ -2799,6 +2801,22 @@ mod tests {
             sca_issue_status(r#""status": "open","#),
             Some(Some("open".into()))
         );
+    }
+
+    #[test]
+    fn deserializes_sca_issue_with_unknown_package() {
+        // Doghouse `DependencyIssueDetection.package`, `version` and
+        // `ecosystem` are nullable and served as null.
+        let raw = r#"{
+            "id": "sca-2",
+            "created_at": "2026-01-01T00:00:00Z",
+            "package": {"name": null, "version": null, "ecosystem": null, "fix_version": null},
+            "location": {"path": "requirements.txt"}
+        }"#;
+
+        let issue: SCAIssue = serde_json::from_str(raw).expect("unknown package must parse");
+        assert_eq!(issue.package.name, None);
+        assert_eq!(issue.location.path, "requirements.txt");
     }
 
     #[test]
@@ -3107,6 +3125,36 @@ mod tests {
         assert_eq!(issue.classification.id, "Maintainability");
         assert_eq!(issue.classification.name, "Maintainability");
         assert!(issue.classification.description.is_none());
+    }
+
+    #[test]
+    fn deserializes_issue_with_null_file_language() {
+        // Doghouse `Issue.language` is nullable and the issues API sends it as-is.
+        let body = r#"{
+            "status": "ok",
+            "issues": [
+                {
+                    "id": "22222222-2222-2222-2222-222222222222",
+                    "urgency": "HI",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "status": "open",
+                    "classification": {"id": "CWE-89", "name": "SQL Injection", "description": null},
+                    "location": {
+                        "file": {"name": "app.py", "language": null, "path": "app/app.py"},
+                        "project": {"name": "proj", "branch": null, "git_sha": null},
+                        "line_number": 7
+                    },
+                    "auto_triage": {"false_positive_detection": {"status": "valid"}},
+                    "auto_fix_suggestion": {"status": "no_fix"}
+                }
+            ]
+        }"#;
+
+        let parsed: ProjectIssuesResponse =
+            serde_json::from_str(body).expect("null language must not fail the issue page");
+        let issue = &parsed.issues.expect("issues present")[0];
+        assert_eq!(issue.location.file.language, None);
+        assert_eq!(issue.location.file.path, "app/app.py");
     }
 
     #[test]

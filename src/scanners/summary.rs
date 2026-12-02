@@ -1133,7 +1133,7 @@ mod tests {
             location: Location {
                 file: CorgeaFile {
                     name: String::new(),
-                    language: String::new(),
+                    language: None,
                     path: path.into(),
                 },
                 line_number: line,
@@ -1167,9 +1167,9 @@ mod tests {
             cve: None,
             status: None,
             package: SCAPackage {
-                name: name.into(),
-                version: "1.0.0".into(),
-                ecosystem: "npm".into(),
+                name: Some(name.into()),
+                version: Some("1.0.0".into()),
+                ecosystem: Some("npm".into()),
                 fix_version: None,
             },
             location: SCALocation {
