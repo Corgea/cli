@@ -629,8 +629,8 @@ fn resolve_bun_tree(
 /// Parse a text `bun.lock`. Each `packages` value is an array led by
 /// `"<name>@<resolution>"`; the key is an install path (`debug/ms`) or an
 /// alias, so the name comes from the entry. A resolution holding `:`
-/// (`workspace:`, `file:`, `link:`, `github:`, git and tarball URLs) has no
-/// registry identity and is skipped.
+/// (`workspace:`, `file:`, `link:`, `github:`, git and other URLs) has no
+/// registry identity and is skipped; a registry tarball URL keeps its version.
 pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String> {
     let lock: serde_json::Value = serde_json::from_str(&strip_trailing_commas(text))
         .map_err(|e| format!("parse bun.lock: {e}"))?;
@@ -646,7 +646,16 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
         let Some(at) = ident.get(1..).and_then(|rest| rest.find('@')) else {
             return Err(format!("unrecognized bun.lock entry '{key}'"));
         };
-        let (name, version) = (&ident[..=at], &ident[at + 2..]);
+        let (name, resolution) = (&ident[..=at], &ident[at + 2..]);
+        // A registry tarball URL (`…/ms/-/ms-2.0.0.tgz`) still names a version.
+        let base = name.rsplit('/').next().unwrap_or(name);
+        let version = (resolution.split_once("/-/"))
+            .and_then(|(_, file)| {
+                file.strip_prefix(base)?
+                    .strip_prefix('-')?
+                    .strip_suffix(".tgz")
+            })
+            .unwrap_or(resolution);
         if !version.contains(':') {
             out.push(TreePackage {
                 name: name.to_string(),
@@ -997,7 +1006,8 @@ mod tests {
 
     // Shaped like a real `bun add --lockfile-only` bun.lock: trailing commas,
     // a nested `debug/ms` key, an npm alias key, and entries with no
-    // registry identity (workspace, file, github, git URL, tarball URL).
+    // registry identity (workspace, file, github, git URL), plus a registry
+    // tarball URL that keeps its version.
     const BUN_LOCK: &str = r#"{
       "lockfileVersion": 1,
       "workspaces": {
@@ -1027,6 +1037,7 @@ mod tests {
                 pkg("@types/ms", "0.7.34"),
                 pkg("debug", "4.3.4"),
                 pkg("left-pad", "1.3.0"),
+                pkg("ms", "2.0.0"),
                 pkg("ms", "2.1.2"),
                 pkg("ms", "2.1.3"),
             ]
