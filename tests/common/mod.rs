@@ -226,7 +226,6 @@ pub fn write_fake_recorder(
 #[allow(dead_code)]
 pub const RESOLUTION_FAILS: &str = "RESOLUTION_FAILS";
 
-/// Write an executable tree-aware fake package manager into `dir`.
 #[cfg(unix)]
 #[allow(dead_code)]
 pub fn write_fake_tree_pm(
