@@ -1481,10 +1481,13 @@ mod tests {
     }
 
     #[test]
-    fn bun_absolute_file_and_link_rows_are_unverifiable_and_block_fail_closed() {
+    fn bun_file_and_link_rows_are_unverifiable_and_block_fail_closed() {
         let lock = r#"{"packages": {
           "evil": ["evil@file:/tmp/evil.tgz", "", {}, "sha"],
           "lnk": ["lnk@link:/opt/lnk", {}],
+          "loc": ["loc@file:local", {}],
+          "reltgz": ["reltgz@file:../evil.tgz", {}],
+          "rellnk": ["rellnk@link:../lnk", {}],
           "ws": ["ws@workspace:packages/ws"]}}"#;
         let resolution = tree::parse_bun_lockfile(lock);
         let opts = authenticated_opts(false);
@@ -1512,7 +1515,16 @@ mod tests {
             })
             .collect();
         got.sort();
-        assert_eq!(got, [("file:/tmp/evil.tgz", true), ("link:/opt/lnk", true)]);
+        assert_eq!(
+            got,
+            [
+                ("file:../evil.tgz", true),
+                ("file:/tmp/evil.tgz", true),
+                ("file:local", true),
+                ("link:../lnk", true),
+                ("link:/opt/lnk", true),
+            ]
+        );
         assert!(transitive
             .iter()
             .all(|t| matches!(t.verdict, VerdictStatus::Unverifiable(_))));
