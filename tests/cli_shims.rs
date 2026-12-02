@@ -108,11 +108,40 @@ fn symlinked_rc_file_stays_a_symlink_through_install_and_uninstall() {
 }
 
 #[test]
+fn a_failed_install_leaves_the_rc_file_untouched() {
+    let home = TempDir::new().unwrap();
+    let dotfiles = home.path().join("dotfiles");
+    std::fs::create_dir(&dotfiles).unwrap();
+    std::fs::write(dotfiles.join("bashrc"), "export FOO=1\n").unwrap();
+    std::os::unix::fs::symlink(dotfiles.join("bashrc"), home.path().join(".bashrc")).unwrap();
+    let set_readonly = |on| {
+        let mut perms = std::fs::metadata(&dotfiles).unwrap().permissions();
+        perms.set_readonly(on);
+        std::fs::set_permissions(&dotfiles, perms).unwrap();
+    };
+    set_readonly(true);
+    let (mut cmd, _unused_home) = corgea_isolated();
+    let out = cmd
+        .env("HOME", home.path())
+        .args(["shims", "install", "--shell", "bash"])
+        .output()
+        .unwrap();
+    set_readonly(false);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot write"),
+        "{out:?}"
+    );
+    let rc = std::fs::read_to_string(dotfiles.join("bashrc")).unwrap();
+    assert_eq!(rc, "export FOO=1\n");
+}
+
+#[test]
 fn fish_install_writes_its_own_file_and_uninstall_deletes_it() {
     let home = TempDir::new().unwrap();
     let file = home.path().join("xdg/fish/conf.d/corgea-shims.fish");
     shims(home.path(), "fish", &["install"]);
     let text = std::fs::read_to_string(&file).expect("fish file written");
+    assert!(text.starts_with("if status is-interactive\n"), "{text}");
     assert!(text.contains("function npm;"), "{text}");
     shims(home.path(), "fish", &["uninstall"]);
     assert!(!file.exists());
