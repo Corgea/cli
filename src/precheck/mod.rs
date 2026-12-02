@@ -1479,4 +1479,42 @@ mod tests {
         let ok = std::thread::spawn(|| Ok(Vec::new()));
         assert_eq!(tree_resolution_from_join(ok.join()), Ok(Vec::new()));
     }
+
+    #[test]
+    fn bun_absolute_file_and_link_rows_are_unverifiable_and_block_fail_closed() {
+        let lock = r#"{"packages": {
+          "evil": ["evil@file:/tmp/evil.tgz", "", {}, "sha"],
+          "lnk": ["lnk@link:/opt/lnk", {}],
+          "ws": ["ws@workspace:packages/ws"]}}"#;
+        let resolution = tree::parse_bun_lockfile(lock);
+        let opts = authenticated_opts(false);
+        assert!(verdict::fail_closed(&opts));
+        let now = Utc::now();
+        let report = run_tree_pass(
+            PackageManager::Bun,
+            &[],
+            resolution,
+            &mut Vec::new(),
+            &parse::ParsedInstall::default(),
+            &opts,
+            &now,
+        );
+        let TreeReport::Full { transitive, .. } = report else {
+            panic!("expected a full tree report");
+        };
+        let mut got: Vec<_> = transitive
+            .iter()
+            .map(|t| {
+                (
+                    t.version.as_str(),
+                    t.verdict.blocks(verdict::fail_closed(&opts)),
+                )
+            })
+            .collect();
+        got.sort();
+        assert_eq!(got, [("file:/tmp/evil.tgz", true), ("link:/opt/lnk", true)]);
+        assert!(transitive
+            .iter()
+            .all(|t| matches!(t.verdict, VerdictStatus::Unverifiable(_))));
+    }
 }
