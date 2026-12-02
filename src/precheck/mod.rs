@@ -47,8 +47,6 @@ pub enum PackageManager {
 }
 
 impl PackageManager {
-    /// Every supported manager. `corgea shims` defines a shell function for
-    /// each, so a manager added here is shimmed too.
     pub const ALL: &'static [PackageManager] = &[
         PackageManager::Npm,
         PackageManager::Yarn,
@@ -1243,7 +1241,6 @@ mod tests {
     #[test]
     fn all_lists_every_package_manager() {
         use PackageManager::*;
-        // A new variant breaks this exhaustive match, which points here and to `ALL`.
         let every = |m| match m {
             Npm | Yarn | Pnpm | Pip | Uv => m,
         };

@@ -1,6 +1,3 @@
-//! `corgea shims`: rc-file round trips, and plain `npm`/`pip3` gated in a real
-//! shell. HOME, ZDOTDIR and XDG_CONFIG_HOME are temp dirs; no real rc file.
-
 #![cfg(unix)]
 
 mod common;
@@ -12,8 +9,9 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-/// `corgea shims <args>` with HOME, ZDOTDIR and XDG_CONFIG_HOME inside `home`
-/// and `$SHELL` naming `shell`. Asserts success and returns stdout.
+const REAL_PM_EXIT: i32 = 7;
+const OTHER_PIP_EXIT: i32 = 9;
+
 fn shims(home: &Path, shell: &str, args: &[&str]) -> String {
     let (mut cmd, _unused_home) = corgea_isolated();
     let out = cmd
@@ -29,7 +27,6 @@ fn shims(home: &Path, shell: &str, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// `program` with `like`'s environment and working directory.
 fn with_env_of(program: &Path, like: &Command) -> Command {
     let mut cmd = Command::new(program);
     for (k, v) in like.get_envs() {
@@ -50,8 +47,6 @@ fn install_shims(corgea: &Path, like: &Command, shell: &str) {
     assert!(out.as_ref().is_ok_and(|o| o.status.success()), "{out:?}");
 }
 
-/// Source `rc` in `shell`, then run `line`, failing the test if it never
-/// finishes: a shim that calls itself would not.
 fn run_in_shell(like: &Command, shell: &Path, rc: &Path, line: &str) -> Output {
     let mut cmd = with_env_of(shell, like);
     if shell.ends_with("zsh") {
@@ -80,21 +75,36 @@ fn zsh_install_is_idempotent_and_uninstall_restores_the_rc_file() {
     let home = TempDir::new().unwrap();
     let rc = home.path().join("zdot/.zshrc");
     std::fs::create_dir_all(rc.parent().unwrap()).unwrap();
-    // No trailing newline: the case a naive append and remove gets wrong.
-    let original = "export FOO=1\nalias ll='ls -l'";
-    std::fs::write(&rc, original).unwrap();
+    let no_trailing_newline = "export FOO=1\nalias ll='ls -l'";
+    std::fs::write(&rc, no_trailing_newline).unwrap();
     let read = || std::fs::read_to_string(&rc).unwrap();
 
-    shims(home.path(), "zsh", &["install"]); // no --shell: taken from $SHELL
+    shims(home.path(), "zsh", &["install"]);
     let installed = read();
-    assert!(installed.starts_with(original), "{installed}");
+    assert!(installed.starts_with(no_trailing_newline), "{installed}");
     assert_eq!(installed.matches("# >>> corgea shims >>>").count(), 1);
     shims(home.path(), "zsh", &["install"]);
     assert_eq!(read(), installed);
     shims(home.path(), "zsh", &["uninstall"]);
-    assert_eq!(read(), original);
+    assert_eq!(read(), no_trailing_newline);
     assert!(shims(home.path(), "zsh", &["uninstall"]).contains("nothing to remove"));
-    assert_eq!(read(), original);
+    assert_eq!(read(), no_trailing_newline);
+}
+
+#[test]
+fn symlinked_rc_file_stays_a_symlink_through_install_and_uninstall() {
+    let home = TempDir::new().unwrap();
+    let target = home.path().join("dotfiles-bashrc");
+    let rc = home.path().join(".bashrc");
+    std::fs::write(&target, "export FOO=1\n").unwrap();
+    std::os::unix::fs::symlink(&target, &rc).unwrap();
+    let read = || std::fs::read_to_string(&target).unwrap();
+    let is_symlink = || rc.symlink_metadata().unwrap().file_type().is_symlink();
+    shims(home.path(), "bash", &["install"]);
+    assert!(is_symlink() && read().contains("corgea shims"));
+    shims(home.path(), "bash", &["uninstall"]);
+    assert!(is_symlink());
+    assert_eq!(read(), "export FOO=1\n");
 }
 
 #[test]
@@ -109,8 +119,6 @@ fn fish_install_writes_its_own_file_and_uninstall_deletes_it() {
     assert!(shims(home.path(), "fish", &["uninstall"]).contains("nothing to remove"));
 }
 
-/// Install shims for `shell` and drive them from a real shell against a
-/// vulnerable `oldpkg` and fake npm/pip3 that record argv and exit 7.
 fn assert_shims_gate(shell: &str) {
     let Ok(shell_bin) = which::which(shell) else {
         eprintln!("skipping: {shell} is not installed");
@@ -124,9 +132,9 @@ fn assert_shims_gate(shell: &str) {
         );
     }
     let mut h = GateHarness::new()
-        .fake_tree_pm("npm", RESOLUTION_FAILS, 7)
-        .fake_tree_pm("pip3", RESOLUTION_FAILS, 7)
-        .fake_recorder("pip", 9)
+        .fake_tree_pm("npm", RESOLUTION_FAILS, REAL_PM_EXIT)
+        .fake_tree_pm("pip3", RESOLUTION_FAILS, REAL_PM_EXIT)
+        .fake_recorder("pip", OTHER_PIP_EXIT)
         .oldpkg_registry()
         .vuln_checks(checks)
         .in_project_dir()
@@ -137,8 +145,6 @@ fn assert_shims_gate(shell: &str) {
     let rc = home.path().join(format!(".{shell}rc"));
     let run = |line: &str| run_in_shell(&h.cmd, &shell_bin, &rc, line);
 
-    // `--force` before the verb is npm's. Without the shim's `--`, corgea
-    // would read it as its own gate bypass and run the install.
     let out = run("npm --force install oldpkg@1.0.0");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(h.recorded_argv(), None, "a blocked install never runs npm");
@@ -147,17 +153,15 @@ fn assert_shims_gate(shell: &str) {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(h.recorded_argv(), None, "a blocked install never runs pip3");
 
-    // `pip3` runs pip3, not a `pip` from another Python earlier on PATH.
     let out = run("pip3 --version");
-    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert_eq!(out.status.code(), Some(REAL_PM_EXIT), "{out:?}");
 
     let out = run("command npm install oldpkg@1.0.0");
-    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert_eq!(out.status.code(), Some(REAL_PM_EXIT), "{out:?}");
     assert_eq!(h.recorded_argv().as_deref(), Some("install oldpkg@1.0.0"));
 
-    // corgea finds the real npm on PATH, not the function, so this ends.
     let out = run("npm --version");
-    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert_eq!(out.status.code(), Some(REAL_PM_EXIT), "{out:?}");
     assert_eq!(h.recorded_argv().as_deref(), Some("--version"));
 }
 
@@ -168,19 +172,27 @@ fn shims_gate_plain_npm_and_pip3_in_bash_and_zsh() {
 }
 
 #[test]
-fn shim_warns_and_runs_ungated_when_corgea_is_gone() {
+fn shim_runs_a_quoted_corgea_path_and_warns_once_it_is_gone() {
     let bash = which::which("bash").expect("bash");
-    let mut h = GateHarness::new().fake_recorder("npm", 7).build();
+    let mut h = GateHarness::new()
+        .fake_recorder("npm", REAL_PM_EXIT)
+        .build();
     let home = TempDir::new().unwrap();
     h.cmd.env("HOME", home.path());
-    let exe = home.path().join("corgea");
+    let dir = home.path().join("it's a \"dir\"");
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("corgea");
     std::fs::copy(env!("CARGO_BIN_EXE_corgea"), &exe).unwrap();
     install_shims(&exe, &h.cmd, "bash");
-    std::fs::remove_file(&exe).unwrap();
-
     let rc = home.path().join(".bashrc");
     let out = run_in_shell(&h.cmd, &bash, &rc, "npm --version");
-    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert_eq!(out.status.code(), Some(REAL_PM_EXIT), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("ungated"), "{stderr}");
+
+    std::fs::remove_file(&exe).unwrap();
+    let out = run_in_shell(&h.cmd, &bash, &rc, "npm --version");
+    assert_eq!(out.status.code(), Some(REAL_PM_EXIT), "{out:?}");
     assert_eq!(h.recorded_argv().as_deref(), Some("--version"));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("running npm ungated"), "{stderr}");
