@@ -101,7 +101,8 @@ fn symlinked_rc_file_stays_a_symlink_through_install_and_uninstall() {
     std::os::unix::fs::symlink(&target, &rc).unwrap();
     let planted = home.path().join("planted");
     std::fs::write(&planted, "keep\n").unwrap();
-    std::os::unix::fs::symlink(&planted, target.with_extension("corgea-tmp")).unwrap();
+    let planted_link = target.with_extension("corgea-tmp");
+    std::os::unix::fs::symlink(&planted, &planted_link).unwrap();
     let read = || std::fs::read_to_string(&target).unwrap();
     let is_symlink = || rc.symlink_metadata().unwrap().file_type().is_symlink();
     shims(home.path(), "bash", &["install"]);
@@ -110,6 +111,7 @@ fn symlinked_rc_file_stays_a_symlink_through_install_and_uninstall() {
     assert!(is_symlink());
     assert_eq!(read(), "export FOO=1\n");
     assert_eq!(std::fs::read_to_string(&planted).unwrap(), "keep\n");
+    assert!(planted_link.symlink_metadata().is_ok());
 }
 
 #[test]

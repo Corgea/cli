@@ -144,24 +144,18 @@ fn read(file: &Path) -> Result<String, String> {
 
 fn write(file: &Path, content: &str) -> Result<(), String> {
     let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    let tmp = target.with_extension("corgea-tmp");
-    let _ = std::fs::remove_file(&tmp);
+    let dir = target.parent().unwrap_or(Path::new("."));
+    // Random name, O_EXCL, mode 0600, removed on drop if any step fails.
     let written = (|| {
-        let mut f = std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         if let Ok(meta) = std::fs::metadata(&target) {
-            f.set_permissions(meta.permissions())?;
+            tmp.as_file().set_permissions(meta.permissions())?;
         }
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &target)
+        tmp.write_all(content.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&target).map(drop).map_err(|e| e.error)
     })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written.map_err(|e| format!("cannot write {}: {e}", file.display()))
+    written.map_err(|e: std::io::Error| format!("cannot write {}: {e}", file.display()))
 }
 
 fn functions(shell: Shell, exe: &str) -> String {
