@@ -824,9 +824,17 @@ fn is_npm_alias(resolution: &str) -> bool {
     else {
         return false;
     };
-    let bare = name.strip_prefix('@').unwrap_or(name);
-    let name_char = |c: char| c.is_ascii_alphanumeric() || "-._~/".contains(c);
-    !bare.is_empty() && bare.chars().all(name_char) && is_verifiable_version(version)
+    let name_char = |c: char| c.is_ascii_alphanumeric() || "-._~".contains(c);
+    let parts: Vec<&str> = match name.strip_prefix('@') {
+        Some(scoped) => scoped.split('/').collect(),
+        None => vec![name],
+    };
+    let want = if name.starts_with('@') { 2 } else { 1 };
+    parts.len() == want
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(name_char))
+        && is_verifiable_version(version)
 }
 
 pub(super) fn is_verifiable_version(version: &str) -> bool {
@@ -1239,6 +1247,8 @@ mod tests {
           "slash": ["f@npm:user:ghp_s/pkg@5.0.0", "", {}, "x"],
           "late": ["g@oauth2:ghp_s@6.0.0#://x", "", {}, "x"],
           "under": ["u@npm:string_decoder@1.1.1", "", {}, "x"],
+          "noslash": ["h@npm:@foo@7.0.0", "", {}, "x"],
+          "unscopedslash": ["i@npm:foo/bar@8.0.0", "", {}, "x"],
           "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
         let mut got = parse_bun_lockfile(lock).expect("parse");
         got.sort_by(|a, b| a.version.cmp(&b.version));
@@ -1255,6 +1265,8 @@ mod tests {
                 ("***@4.0.0", false),
                 ("***@5.0.0", false),
                 ("***@6.0.0#://x", false),
+                ("***@7.0.0", false),
+                ("***@8.0.0", false),
                 ("***@github.com:o/r.git", false),
                 ("./vendor/ms-2.1.3.tgz", false),
                 ("1.2.3 from https://evil.example/", false),
