@@ -1046,8 +1046,8 @@ mod tests {
             let err = parse_bun_lockfile(&lock).expect_err(ident);
             assert!(err.contains("cannot verify"), "got: {err}");
         }
-        let lock = r#"{"packages": {"x": ["café@1.0.0", "", {}]}}"#;
-        assert_eq!(parse_bun_lockfile(lock), Ok(vec![pkg("café", "1.0.0")]));
+        let lock = r#"{"packages": {"x": ["💩@1.0.0", "", {}]}}"#;
+        assert_eq!(parse_bun_lockfile(lock), Ok(vec![pkg("💩", "1.0.0")]));
     }
 
     #[test]
