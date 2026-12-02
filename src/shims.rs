@@ -15,7 +15,7 @@ const WARN: &str =
 
 const POSIX_HELPER: &str = r#"function __corgea_shim {
   local c="$1" s="$2" exe={exe}; shift 2
-  [ -x "$exe" ] || exe=$(command -v corgea)
+  [ -x "$exe" ] || exe=$(command -v corgea) || :
   if [ -x "$exe" ]; then CORGEA_SHIM="$c" "$exe" "$s" -- "$@"; return; fi
   printf '{warn}' {exe} "$c" >&2
   command "$c" "$@"
@@ -148,20 +148,18 @@ fn read(file: &Path) -> Result<String, String> {
 
 fn write(file: &Path, content: &str) -> Result<(), String> {
     let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    let tmp = target.with_extension("corgea-tmp");
+    let dir = target.parent().unwrap_or(Path::new("."));
+    // Random name, O_EXCL, mode 0600, removed on drop if any step fails.
     let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         if let Ok(meta) = std::fs::metadata(&target) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
+            tmp.as_file().set_permissions(meta.permissions())?;
         }
-        std::fs::rename(&tmp, &target)
+        tmp.write_all(content.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&target).map(drop).map_err(|e| e.error)
     })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written.map_err(|e| format!("cannot write {}: {e}", file.display()))
+    written.map_err(|e: std::io::Error| format!("cannot write {}: {e}", file.display()))
 }
 
 fn functions(shell: Shell, exe: &str) -> String {
