@@ -150,6 +150,7 @@ fn ctrl_c_returns_only_after_the_package_manager_exits() {
         }
         if Instant::now() > deadline {
             kill("-KILL");
+            let _ = child.wait();
             panic!("npm did not exit within 30s (interrupted: {interrupted})");
         }
         std::thread::sleep(Duration::from_millis(20));
