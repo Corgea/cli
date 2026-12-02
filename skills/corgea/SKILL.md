@@ -324,9 +324,10 @@ run unchecked after a stderr note
 (`note: bare '<pm> <sub>' is not gated …`). A named, plainly global install
 (`npm install -g <pkg>`, `--global`, `--location=global`) resolves its tree
 in an empty temp project with npm's global (shallow) layout, since a global
-install ignores the CWD project. Other `-g` forms (with `--no-global`, a
-non-global `--location`, `-g=<v>`, or `--prefix`/`-C`) fall back to
-named-only, and a bare `npm install -g` is refused. Whenever a dry-run fails
+install ignores the CWD project. Its only other flags may be `--registry`,
+`--loglevel=`, `--ignore-scripts`, `--no-audit`, `--no-fund`, `--force`,
+`--silent`, `--quiet` and `--save-exact`. Any other flag, or a path, git or
+URL target, falls back to named-only, and a bare `npm install -g` is refused. Whenever a dry-run fails
 or an npm flag redirects the project root
 (`--prefix`, `-C`), the gate falls back to named-only and prints
 `warning: transitive dependencies not checked (…); only named packages were verified.`

@@ -103,12 +103,15 @@ pub(super) fn npm_root_redirect_flag(args: &[String]) -> Option<String> {
 /// npm forces the shallow layout on every global install (arborist:
 /// `installStrategy: global ? 'shallow' : …`). A bare `npm install -g`
 /// installs the CWD package, and a path, git or URL target installs code the
-/// empty temp project can't stand in for.
+/// empty temp project can't stand in for. npm also accepts aliases,
+/// abbreviations and combined short flags, so every other flag must be on an
+/// allowlist of flags that leave location, prefix, project and layout alone.
 fn npm_global_install_args(args: &[String]) -> Option<Vec<String>> {
     // npm 7/8 know only `--global-style`; npm 9+ also take (and prefer)
     // `--install-strategy`.
     const SHALLOW: [&str; 2] = ["--install-strategy=shallow", "--global-style"];
     let mut rest = Vec::with_capacity(args.len() + SHALLOW.len());
+    let mut targets = Vec::new();
     let mut global = false;
     let mut i = 0;
     while i < args.len() {
@@ -116,58 +119,48 @@ fn npm_global_install_args(args: &[String]) -> Option<Vec<String>> {
         let next = args.get(i + 1).map(String::as_str);
         // npm reads a `true`/`false` right after a boolean flag as its value.
         let bool_len = 1 + usize::from(matches!(next, Some("true" | "false")));
-        match a {
+        let kept = match a {
             "-g" | "--global" if next == Some("false") => return None,
             "-g" | "--global" => {
                 global = true;
                 i += bool_len;
+                continue;
             }
             "--global=true" | "--location=global" => {
                 global = true;
                 i += 1;
+                continue;
             }
             "--location" if next == Some("global") => {
                 global = true;
                 i += 2;
+                continue;
             }
-            "--global-style"
-            | "--no-global-style"
-            | "--legacy-bundling"
-            | "--no-legacy-bundling" => i += bool_len,
-            "--install-strategy" if next.is_none_or(|v| v.starts_with('-')) => return None,
-            "--install-strategy" => i += 2,
-            _ if matches!(
-                a.split_once('='),
-                Some((
-                    "--install-strategy" | "--global-style" | "--legacy-bundling",
-                    _
-                ))
-            ) =>
-            {
-                i += 1
-            }
+            "--ignore-scripts" | "--no-audit" | "--no-fund" | "--force" | "-f" | "--save-exact"
+            | "-E" => bool_len,
+            // Shorthands for `--loglevel <level>`: a following `true`/`false`
+            // stays a target.
+            "--silent" | "-s" | "--quiet" | "-q" => 1,
+            "--registry" if next.is_some_and(|v| !v.starts_with('-')) => 2,
+            _ if a.starts_with("--registry=") || a.starts_with("--loglevel=") => 1,
+            _ if a.starts_with('-') => return None,
             _ => {
-                rest.push(a.to_string());
-                i += 1;
+                targets.push(a.to_string());
+                1
             }
-        }
+        };
+        rest.extend_from_slice(&args[i..i + kept]);
+        i += kept;
     }
-    let undoes_global = |a: &String| {
-        a == "--no-global"
-            || a == "--location"
-            || ["--location=", "--global=", "-g=", "--no-global="]
-                .iter()
-                .any(|p| a.starts_with(p))
-    };
-    let names_only_registry_packages = super::parse::parse_install_args(PackageManager::Npm, &rest)
-        .is_ok_and(|parsed| {
+    let names_only_registry_packages =
+        super::parse::parse_install_args(PackageManager::Npm, &targets).is_ok_and(|parsed| {
             !parsed.targets.is_empty()
                 && parsed
                     .targets
                     .iter()
                     .all(|t| matches!(t.kind, super::TargetKind::Npm(_)))
         });
-    if !global || !names_only_registry_packages || rest.iter().any(undoes_global) {
+    if !global || !names_only_registry_packages {
         return None;
     }
     rest.extend(SHALLOW.map(String::from));
@@ -1071,6 +1064,16 @@ mod tests {
         for a in not_plainly_global {
             assert_eq!(npm_global_install_args(&args(a)), None, "{a:?}");
         }
+        assert_eq!(
+            npm_global_install_args(&args(&["-g", "--registry", "https://r.example", "lodash"])),
+            Some(args(&[
+                "--registry",
+                "https://r.example",
+                "lodash",
+                "--install-strategy=shallow",
+                "--global-style"
+            ]))
+        );
     }
 
     #[test]
@@ -1097,34 +1100,42 @@ mod tests {
     }
 
     #[test]
-    fn npm_global_install_args_pins_the_shallow_layout() {
-        let layouts: [&[&str]; 6] = [
-            &["--install-strategy", "nested"],
-            &["--install-strategy=hoisted"],
-            &["--legacy-bundling"],
-            &["--legacy-bundling", "true"],
-            &["--global-style=false"],
-            &["--no-global-style"],
+    fn npm_global_install_args_refuses_flags_off_the_allowlist() {
+        let refused: [&[&str]; 23] = [
+            &["-g", "--local", "lodash"],
+            &["-g", "-L=global", "lodash"],
+            &["-g", "-L", "global", "lodash"],
+            &["-L", "global", "lodash"],
+            &["-g", "--", "lodash"],
+            &["-g", "--no-no-global", "lodash"],
+            &["-g", "--glob", "lodash"],
+            &["-gD", "lodash"],
+            &["-g", "--install-strategy", "nested", "lodash"],
+            &["-g", "--unknown-flag", "lodash"],
+            &["-g", "--install-strategy=hoisted", "lodash"],
+            &["-g", "--legacy-bundling", "lodash"],
+            &["-g", "--legacy-bundling", "true", "lodash"],
+            &["-g", "--global-style=false", "lodash"],
+            &["-g", "--no-global-style", "lodash"],
+            &["-g", "--no-global=true", "lodash"],
+            &["-g", "--no-global=false", "lodash"],
+            &["-g", "--global=false", "lodash"],
+            &["-g", "--install-strategy", "--prefix", "/tmp/pwn", "lodash"],
+            &["-g", "--install-strategy", "--prefix=/tmp/pwn", "lodash"],
+            &["-g", "lodash", "--install-strategy"],
+            &["-g", "--registry", "--prefix=/tmp/pwn", "lodash"],
+            &["-g", "lodash", "--registry"],
         ];
-        for flags in layouts {
-            let mut a = args(&["-g"]);
-            a.extend(args(flags));
-            a.push("lodash".to_string());
-            assert_eq!(
-                npm_global_install_args(&a),
-                Some(args(&[
-                    "lodash",
-                    "--install-strategy=shallow",
-                    "--global-style"
-                ])),
-                "{flags:?}"
-            );
-        }
+        let rewritten: Vec<_> = refused
+            .iter()
+            .filter(|a| npm_global_install_args(&args(a)).is_some())
+            .collect();
+        assert!(rewritten.is_empty(), "rewritten: {rewritten:?}");
     }
 
     #[test]
     fn npm_global_install_args_refuses_non_registry_targets() {
-        let targets: [&[&str]; 7] = [
+        let targets: [&[&str]; 8] = [
             &["."],
             &["file:."],
             &["./dir"],
@@ -1132,6 +1143,7 @@ mod tests {
             &["git+https://github.com/a/b.git"],
             &["https://example.com/x.tgz"],
             &["lodash", "./dir"],
+            &["-f", "git+https://github.com/a/b.git", "lodash"],
         ];
         for t in targets {
             let mut a = args(&["-g"]);
@@ -1141,32 +1153,10 @@ mod tests {
     }
 
     #[test]
-    fn npm_global_install_args_refuses_no_global_with_a_value() {
-        for flag in ["--no-global=true", "--no-global=false"] {
-            let a = args(&["-g", flag, "lodash"]);
-            assert_eq!(npm_global_install_args(&a), None, "{a:?}");
-        }
-    }
-
-    #[test]
-    fn npm_global_install_args_refuses_install_strategy_without_a_value() {
-        let missing_value: [&[&str]; 3] = [
-            &["--install-strategy", "--prefix", "/tmp/pwn", "lodash"],
-            &["--install-strategy", "--prefix=/tmp/pwn", "lodash"],
-            &["lodash", "--install-strategy"],
-        ];
-        for flags in missing_value {
-            let mut a = args(&["-g"]);
-            a.extend(args(flags));
-            assert_eq!(npm_global_install_args(&a), None, "{a:?}");
-        }
-    }
-
-    #[test]
     fn npm_global_install_with_prefix_or_no_targets_still_degrades() {
         let err = resolve_npm_tree("npm", &args(&["-g", "--prefix", "/x", "lodash"]))
             .expect_err("a redirected global install must not resolve");
-        assert!(err.contains("'--prefix'"), "got: {err}");
+        assert!(err.contains("'-g'"), "got: {err}");
         let err = resolve_npm_tree("npm", &args(&["-g"]))
             .expect_err("a bare global install must not resolve");
         assert!(err.contains("'-g'"), "got: {err}");

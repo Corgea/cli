@@ -491,7 +491,7 @@ fn npm_global_install_checks_transitives_without_the_cwd_project() {
     let out = h
         .cmd
         .current_dir(project.path())
-        .args(["npm", "install", "-g", "--legacy-bundling", "oldpkg@1.0.0"])
+        .args(["npm", "install", "-g", "oldpkg@1.0.0"])
         .output()
         .expect("run corgea");
 
