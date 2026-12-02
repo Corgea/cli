@@ -222,6 +222,15 @@ fn a_shimmed_call_with_a_broken_config_warns_once_and_runs_ungated() {
     let typed = h.cmd.output().unwrap();
     assert_eq!(typed.status.code(), Some(1), "{typed:?}");
     assert_eq!(h.recorded_argv(), None, "a typed `corgea npm` still stops");
+    for stray in ["", "yarn"] {
+        let out = h.cmd.env("CORGEA_SHIM", stray).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "CORGEA_SHIM={stray:?}: {out:?}");
+        assert_eq!(
+            h.recorded_argv(),
+            None,
+            "CORGEA_SHIM={stray:?} must not run npm"
+        );
+    }
 
     let out = h.cmd.env("CORGEA_SHIM", "npm").output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");

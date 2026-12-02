@@ -710,10 +710,13 @@ fn main() {
         // `config.toml` is a file the user can edit, so a bad one is theirs to
         // fix, not a Rust panic with a backtrace note.
         Err(e) => {
-            if let (Ok(shim), Some((manager, args))) = (
-                std::env::var("CORGEA_SHIM"),
-                cli.command.as_ref().and_then(install_wrap),
-            ) {
+            let shim = std::env::var("CORGEA_SHIM").unwrap_or_default();
+            let shimmed = cli
+                .command
+                .as_ref()
+                .and_then(install_wrap)
+                .filter(|(manager, _)| shims::is_shim_for(&shim, *manager));
+            if let (std::io::ErrorKind::InvalidData, Some((manager, args))) = (e.kind(), shimmed) {
                 eprintln!("warning: {e}\nrunning {shim} ungated until it is fixed");
                 std::process::exit(corgea::precheck::run_ungated(manager, &args.cmd));
             }
