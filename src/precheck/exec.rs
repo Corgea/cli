@@ -21,6 +21,11 @@ pub(super) fn exec_install_with_args(
 /// one manager with a conventional alias, so a missing `pip` retries `pip3`.
 /// The error names the binary and any fallback tried.
 pub(super) fn resolve_binary(binary: &str) -> Result<std::path::PathBuf, String> {
+    let shim = std::env::var("CORGEA_SHIM");
+    let binary = match shim.as_deref() {
+        Ok("pip3") if binary == "pip" => "pip3",
+        _ => binary,
+    };
     if let Ok(p) = which::which(binary) {
         return Ok(p);
     }

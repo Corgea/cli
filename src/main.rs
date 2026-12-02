@@ -13,6 +13,7 @@ mod mcp;
 mod project_naming;
 mod scan;
 mod setup_hooks;
+mod shims;
 mod skill;
 mod skip_scan;
 mod update_check;
@@ -427,6 +428,22 @@ enum Commands {
     Pip(InstallWrapArgs),
     /// Wrap `uv` commands: gate install targets on Corgea's vuln verdicts, then run uv.
     Uv(InstallWrapArgs),
+    /// Send plain npm, yarn, pnpm, pip, pip3 and uv in your shell through the install gate
+    Shims {
+        #[command(subcommand)]
+        command: ShimsCommands,
+        /// Shell to configure. Defaults to $SHELL.
+        #[arg(long, global = true, value_enum)]
+        shell: Option<shims::Shell>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ShimsCommands {
+    /// Define shell functions so plain `npm install x` runs `corgea npm install x`
+    Install,
+    /// Remove the shell functions `corgea shims install` added
+    Uninstall,
 }
 
 /// Shared flags for the install-wrapper subcommands (`corgea npm|pip`).
@@ -1186,6 +1203,19 @@ fn main() {
         }
         Some(Commands::Uv(args)) => {
             run_install_wrap_command(corgea::precheck::PackageManager::Uv, args, &corgea_config)
+        }
+        Some(Commands::Shims { command, shell }) => {
+            let result = match command {
+                ShimsCommands::Install => shims::install(*shell),
+                ShimsCommands::Uninstall => shims::uninstall(*shell),
+            };
+            match result {
+                Ok(message) => println!("{message}"),
+                Err(e) => {
+                    ::log::error!("{e}");
+                    std::process::exit(1);
+                }
+            }
         }
         None => {
             if let Some(message) = corgea::precheck::pip3_alias_message(&cli.args) {

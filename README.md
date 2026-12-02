@@ -209,6 +209,10 @@ unverifiable packages, resolution errors, and lookup failures then fail closed
 `CORGEA_INSTALL_GATE_FAIL_CLOSED=1`); it does not change where a token is sent. Wrapper flags (`--force`, `--json`) go between
 the manager and its command: `corgea npm --force install <pkg>`.
 
+To gate plain `npm install` without typing `corgea`, run `corgea shims install`
+(zsh, bash or fish; interactive shells only). `command npm` skips the gate once;
+`corgea shims uninstall` removes it.
+
 See [the CLI docs](https://docs.corgea.app/cli) for the full flag and exit-code reference.
 
 ## Development Setup

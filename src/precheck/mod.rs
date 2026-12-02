@@ -47,6 +47,14 @@ pub enum PackageManager {
 }
 
 impl PackageManager {
+    pub const ALL: &'static [PackageManager] = &[
+        PackageManager::Npm,
+        PackageManager::Yarn,
+        PackageManager::Pnpm,
+        PackageManager::Pip,
+        PackageManager::Uv,
+    ];
+
     pub fn binary_name(self) -> &'static str {
         match self {
             PackageManager::Npm => "npm",
@@ -1226,6 +1234,17 @@ fn run_verdict_pass(
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn all_lists_every_package_manager() {
+        use PackageManager::*;
+        let every = |m| match m {
+            Npm | Yarn | Pnpm | Pip | Uv => m,
+        };
+        for m in [Npm, Yarn, Pnpm, Pip, Uv] {
+            assert!(PackageManager::ALL.contains(&every(m)), "{m:?} missing");
+        }
+    }
 
     #[test]
     fn install_subcommand_recognition() {
