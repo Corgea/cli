@@ -400,8 +400,9 @@ struct PositionalSplit {
 /// Known install flags that take a separate value argument, per manager.
 /// Any other flag is treated as boolean, so its value parses — and gets
 /// verified or blocked — as a package spec. That errs toward checking: an
-/// unknown flag must never hide the target after it, and a wrongly kept
-/// value only blocks under fail-closed (`--flag=value` avoids it). The
+/// unknown flag must never hide the target after it. A wrongly kept URL or
+/// path value shows as skipped and blocks only under fail-closed; a bare
+/// word is looked up as a package. `--flag=value` avoids both. The
 /// same letter can differ by manager: npm's `-w <name>` takes a value,
 /// while pnpm's `-w` (workspace-root) and yarn's `-W` are boolean.
 pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
@@ -410,6 +411,7 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
             flag,
             "-w" | "--workspace"
                 | "--prefix"
+                | "-C"
                 | "--registry"
                 | "--tag"
                 | "--omit"
@@ -448,6 +450,16 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--virtual-store-dir"
                 | "--modules-dir"
                 | "--lockfile-dir"
+                | "-F"
+                | "--filter-prod"
+                | "--global-dir"
+                | "--cache-dir"
+                | "--state-dir"
+                | "--proxy"
+                | "--https-proxy"
+                | "--http-proxy"
+                | "--env-file"
+                | "--save-prefix"
         ),
         PackageManager::Yarn => matches!(
             flag,
@@ -460,6 +472,9 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--global-folder"
                 | "--link-folder"
                 | "--preferred-cache-folder"
+                | "--proxy"
+                | "--https-proxy"
+                | "--use-yarnrc"
                 // yarn-classic's monorepo dir redirect: missing it makes
                 // `yarn --cwd packages/app add x` classify the VALUE as the
                 // verb → ungated passthrough.
@@ -506,6 +521,13 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--optional"
                 | "--bounds"
                 | "--script"
+                | "-t"
+                | "--target"
+                | "--prefix"
+                | "-b"
+                | "--build-constraints"
+                | "--python-platform"
+                | "--python-version"
         ),
         PackageManager::Pip => matches!(
             flag,
@@ -544,6 +566,17 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "-C"
                 | "--global-option"
                 | "--hash"
+                | "--log-file"
+                | "--local-log"
+                | "--build-constraint"
+                | "--root-user-action"
+                | "-b"
+                | "--build-constraints"
+                | "--config-file"
+                | "--directory"
+                | "--project"
+                | "--overrides"
+                | "--python-platform"
         ),
     }
 }
@@ -1033,20 +1066,44 @@ mod tests {
     }
 
     #[test]
-    fn npm_known_valued_flags_skip_their_path_or_url_value() {
-        for (flag, value) in [
-            ("--registry", "https://registry.example.com/"),
-            ("--prefix", "/opt/node"),
-            ("--cache", "~/.npm-cache"),
-            ("--userconfig", "./.npmrc"),
-            ("--proxy", "http://proxy.local:3128"),
-            ("--https-proxy", "http://proxy.local:3128"),
-            ("--cafile", "/etc/ssl/ca.pem"),
-            ("--save-prefix", "~"),
+    fn known_valued_flags_skip_their_path_or_url_value() {
+        // Unknown flags are boolean, so a valued flag missing from
+        // `takes_value` turns its URL/path value into a target that blocks
+        // under fail-closed (and, for a bare `npm install -C <dir>`, hides
+        // the root redirect the gate refuses).
+        use PackageManager::*;
+        for (manager, flag, value) in [
+            (Npm, "--registry", "https://registry.example.com/"),
+            (Npm, "--prefix", "/opt/node"),
+            (Npm, "-C", "../other-project"),
+            (Npm, "--cache", "~/.npm-cache"),
+            (Npm, "--userconfig", "./.npmrc"),
+            (Npm, "--proxy", "http://proxy.local:3128"),
+            (Npm, "--https-proxy", "http://proxy.local:3128"),
+            (Npm, "--cafile", "/etc/ssl/ca.pem"),
+            (Npm, "--save-prefix", "~"),
+            (Pnpm, "-F", "./apps/web"),
+            (Pnpm, "--https-proxy", "http://proxy.local:3128"),
+            (Pnpm, "--global-dir", "~/.pnpm-global"),
+            (Yarn, "--proxy", "http://proxy.local:3128"),
+            (Yarn, "--use-yarnrc", "./.yarnrc"),
+            (Uv, "--target", "./vendor"),
+            (Uv, "-b", "./build-constraints.txt"),
         ] {
             let args = vec![flag.to_string(), value.to_string(), "lodash".to_string()];
-            let p = extract_node_positionals(PackageManager::Npm, &args);
-            assert_eq!(p.specs, vec!["lodash".to_string()], "flag {flag}");
+            let p = extract_node_positionals(manager, &args);
+            assert_eq!(p.specs, vec!["lodash".to_string()], "{manager:?} {flag}");
+        }
+        // pip's parser also serves `uv pip install`.
+        for (flag, value) in [
+            ("--log-file", "/tmp/pip.log"),
+            ("--build-constraint", "./bc.txt"),
+            ("--config-file", "./uv.toml"),
+            ("--overrides", "./overrides.txt"),
+        ] {
+            let args = vec![flag.to_string(), value.to_string(), "flask".to_string()];
+            let p = extract_pip_positionals(&args).unwrap();
+            assert_eq!(p.specs, vec!["flask".to_string()], "pip {flag}");
         }
     }
 
