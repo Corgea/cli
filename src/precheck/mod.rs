@@ -1238,15 +1238,12 @@ mod tests {
     #[test]
     fn all_lists_every_package_manager() {
         use PackageManager::*;
-        for manager in [Npm, Yarn, Pnpm, Pip, Uv] {
-            // Exhaustive on purpose: a new variant fails to compile here,
-            // which points to this list and to `ALL`.
-            match manager {
-                Npm | Yarn | Pnpm | Pip | Uv => assert!(
-                    PackageManager::ALL.contains(&manager),
-                    "{manager:?} is missing from PackageManager::ALL"
-                ),
-            }
+        // A new variant breaks this exhaustive match, which points here and to `ALL`.
+        let every = |m| match m {
+            Npm | Yarn | Pnpm | Pip | Uv => m,
+        };
+        for m in [Npm, Yarn, Pnpm, Pip, Uv] {
+            assert!(PackageManager::ALL.contains(&every(m)), "{m:?} missing");
         }
     }
 

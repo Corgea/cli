@@ -402,17 +402,15 @@ file so plain `npm`, `yarn`, `pnpm`, `pip`, `pip3` and `uv` run through the
 gate (`npm install x` runs `corgea npm -- install x`), even after `nvm use`,
 pyenv or corepack reorder PATH. Flags after `npm` belong to npm: bypass the
 gate with `corgea npm --force install x`, or skip it with `command npm`.
-`corgea shims uninstall` removes them. Interactive shells only: scripts, CI
-and `sudo` stay ungated. Windows is not supported.
+`corgea shims uninstall` removes them. Interactive shells only: scripts, CI,
+`sudo` and `python -m pip` stay ungated. Windows is not supported.
 
 #### Limitations
 
 The gate is a wrapper, not an enforcement boundary. By design it cannot catch:
 
 - **Direct invocation** — running the package manager itself (`pip`, `npm`,
-  `python -m pip`) skips the gate entirely. With `corgea shims install`,
-  plain `npm`/`pip` in an interactive shell are gated; `python -m pip`,
-  scripts and `sudo` still skip it.
+  `python -m pip`) skips the gate, unless `corgea shims install` gates it.
 - **Custom indexes/registries** — `--index-url`, `--registry`, and `.npmrc`/
   `pip.conf` overrides change where packages resolve from. The gate still
   verdicts each `name@version`, but it cannot vouch that a substituted

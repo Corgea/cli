@@ -1,7 +1,5 @@
-//! `corgea shims install|uninstall`: rc-file round trips, and the generated
-//! functions sourced into a real shell sending plain `npm`/`pip3` through the
-//! gate. HOME, ZDOTDIR and XDG_CONFIG_HOME are temp dirs, so no real rc file
-//! is touched; package managers and registries are fakes and local stubs.
+//! `corgea shims`: rc-file round trips, and plain `npm`/`pip3` gated in a real
+//! shell. HOME, ZDOTDIR and XDG_CONFIG_HOME are temp dirs; no real rc file.
 
 #![cfg(unix)]
 
