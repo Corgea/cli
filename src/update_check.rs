@@ -46,14 +46,14 @@ enum InstallMethod {
 
 /// Print an upgrade notice if a newer release is known, and refresh the
 /// cached answer in the background when it is due.
-pub fn notify_if_update_available(will_exec: bool) {
+pub fn notify_if_update_available(will_exec: bool, shimmed: bool) {
     let disabled = std::env::var(DISABLE_ENV_VAR).ok();
     let in_ci = std::env::var_os("CI").is_some();
     if !should_check(
         disabled.as_deref(),
         in_ci,
         std::io::stderr().is_terminal(),
-        std::env::var_os("CORGEA_SHIM").is_some(),
+        shimmed,
     ) {
         return;
     }

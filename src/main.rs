@@ -705,17 +705,14 @@ fn default_log_level(debug_flag: i8) -> &'static str {
 
 fn main() {
     let cli = Cli::parse();
+    let wrapped = cli.command.as_ref().and_then(install_wrap);
+    let shim = std::env::var("CORGEA_SHIM").unwrap_or_default();
+    let shimmed = wrapped.filter(|(manager, _)| shims::is_shim_for(&shim, *manager));
     let mut corgea_config = match Config::load() {
         Ok(config) => config,
         // `config.toml` is a file the user can edit, so a bad one is theirs to
         // fix, not a Rust panic with a backtrace note.
         Err(e) => {
-            let shim = std::env::var("CORGEA_SHIM").unwrap_or_default();
-            let shimmed = cli
-                .command
-                .as_ref()
-                .and_then(install_wrap)
-                .filter(|(manager, _)| shims::is_shim_for(&shim, *manager));
             if let (std::io::ErrorKind::InvalidData, Some((manager, args))) = (e.kind(), shimmed) {
                 eprintln!("warning: {e}\nrunning {shim} ungated until it is fixed");
                 std::process::exit(corgea::precheck::run_ungated(manager, &args.cmd));
@@ -725,7 +722,7 @@ fn main() {
         }
     };
     init_logging(&corgea_config);
-    update_check::notify_if_update_available(cli.command.as_ref().and_then(install_wrap).is_some());
+    update_check::notify_if_update_available(wrapped.is_some(), shimmed.is_some());
     fn verify_token_and_exit_when_fail(config: &Config) {
         if config.get_token().is_empty() {
             ::log::error!("No token set.\nPlease run 'corgea login' to authenticate.\nFor more info checkout our docs at Check out our docs at https://docs.corgea.app/install_cli#login-with-the-cli");
