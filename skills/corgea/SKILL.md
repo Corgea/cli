@@ -324,7 +324,7 @@ and `ci` (`-d`/`-D`/`-g` too) resolve via an isolated `bun <verb> --lockfile-onl
 dry-run, so they verify the named targets only; bare `yarn`/`pnpm` installs
 run unchecked after a stderr note
 (`note: bare '<pm> <sub>' is not gated …`). Whenever a dry-run fails or an
-npm flag redirects the project root (`--prefix`, `-g`, or bun's `--cwd`), the gate falls back
+npm flag redirects the project root (`--prefix`, `-g`, or bun's `--cwd`), or the project is a bun workspace, the gate falls back
 to named-only and prints
 `warning: transitive dependencies not checked (…); only named packages were verified.`
 — for pip/uv, entries of `-r requirements.txt` files are still parsed and
@@ -414,7 +414,7 @@ The gate is a wrapper, not an enforcement boundary. By design it cannot catch:
   bare-install note above); only their named targets are verified.
 - **Ungated uv/yarn subcommands** — `uv run` (project sync on first run,
   `--with` packages), `uv tool install`/`uv tool run`, and
-  `yarn global add` and `bun x` install packages without a gate; each prints an
+  `yarn global add`, `bun x` and `bun create` install packages without a gate; each prints an
   ungated note instead of passing silently (the standalone `bunx` is not wrapped).
 
 ## Common Workflows

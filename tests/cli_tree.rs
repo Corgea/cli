@@ -193,6 +193,22 @@ fn bun_add_blocks_a_malicious_transitive() {
 }
 
 #[test]
+fn bun_workspace_and_bunfig_registry_are_not_silent() {
+    // The lockfile pass copies only the root manifest, so members' deps would vanish.
+    let mut h = GateHarness::new()
+        .fake_tree_pm("bun", BUN_LOCK, 0)
+        .oldpkg_registry()
+        .with_project_file("package.json", r#"{"workspaces":["packages/*"]}"#)
+        .with_project_file("bunfig.toml", "[install]\nregistry = \"https://r.x/\"\n")
+        .build();
+    let out = h.cmd.args(["bun", "add", "oldpkg@1.0.0"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for needle in ["(bun workspaces are not resolved)", "bunfig.toml' sets"] {
+        assert!(stderr.contains(needle), "stderr: {stderr}");
+    }
+}
+
+#[test]
 fn uv_requirements_file_install_is_tree_gated() {
     // `uv pip install -r requirements.txt` names no targets — the gate must
     // still resolve the full set via `uv pip compile` and block on the

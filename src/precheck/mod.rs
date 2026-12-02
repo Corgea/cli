@@ -1,5 +1,5 @@
-//! Install wrappers: `corgea npm`, `corgea bun`, `corgea yarn`,
-//! `corgea pnpm`, `corgea pip`, `corgea uv`.
+//! Install wrappers: `corgea npm`, `corgea bun`, `corgea yarn`, `corgea pnpm`,
+//! `corgea pip`, `corgea uv`.
 //!
 //! Wraps an install command from a supported package manager, resolves what
 //! the package manager *would* install against the public registry, and
@@ -506,8 +506,8 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
         {
             eprintln!("note: 'yarn global add' is not gated; packages install unchecked");
         }
-        if manager == PackageManager::Bun && subcommand == "x" {
-            eprintln!("note: 'bun x' is not gated; packages run unchecked");
+        if manager == PackageManager::Bun && matches!(subcommand.as_str(), "x" | "create" | "c") {
+            eprintln!("note: 'bun {subcommand}' is not gated; packages run unchecked");
         }
         return passthrough_exec(manager.binary_name(), cmd, &opts);
     }
@@ -700,7 +700,9 @@ fn warn_registry_override(
     // would still be against the default advisory universe with no flag in
     // `rest` to catch. Warn on it so the redirect isn't silent.
     if matches!(manager, PackageManager::Npm | PackageManager::Bun) {
-        if let Some(path) = npmrc_registry_override_path(npm_root) {
+        let bunfig = (manager == PackageManager::Bun).then(bunfig_registry_override_path);
+        let paths = [npmrc_registry_override_path(npm_root), bunfig.flatten()];
+        for path in paths.into_iter().flatten() {
             eprintln!(
                 "warning: '{}' sets a custom registry; the gate resolves and verdicts against the default registry and cannot vouch the installed artifact matches.",
                 path.display()
@@ -734,6 +736,15 @@ fn npmrc_registry_override_path(npm_root: Option<&std::path::Path>) -> Option<st
             .map(|c| npmrc_has_registry_override(&c))
             .unwrap_or(false)
     })
+}
+
+/// The project `bunfig.toml`, when it sets `install.registry` or `install.scopes`.
+fn bunfig_registry_override_path() -> Option<std::path::PathBuf> {
+    let root = tree::npm_project_root().unwrap_or_default();
+    let path = root.join("bunfig.toml");
+    let doc: toml::Table = std::fs::read_to_string(&path).ok()?.parse().ok()?;
+    let install = doc.get("install")?.as_table()?;
+    (install.contains_key("registry") || install.contains_key("scopes")).then_some(path)
 }
 
 /// Does this `.npmrc` content select a custom registry? True when an
@@ -820,18 +831,17 @@ fn run_parsed_install(
     let tree_eligible = opts.verdict.is_some() && tree::covers_input(manager, &parsed);
     let bare_install = parsed.targets.is_empty() && parsed.requirements_files.is_empty();
 
-    // A BARE `npm install --prefix <other>` (or `bun install --cwd <other>`)
-    // installs another project's whole tree, but the gate can't safely resolve
-    // that redirected root from a copy of the CWD. Nothing named verifies it
-    // either, so it would install wholly unchecked — fail closed unless
-    // `--force`. (A NAMED install still verifies its targets and degrades the
-    // tree pass to a loud named-only warning.)
+    // A BARE `npm install --prefix <other>` (or bun's `--cwd`) installs another project's whole
+    // tree, but the gate can't safely resolve that redirected root from a copy
+    // of the CWD. Nothing named verifies it either, so it would install wholly
+    // unchecked — fail closed unless `--force`. (A NAMED install still verifies
+    // its targets and degrades the tree pass to a loud named-only warning.)
     if bare_install && opts.verdict.is_some() && !opts.force {
         if let Some(flag) = tree::root_redirect_flag(manager, rest) {
             return refuse_unverifiable(
                 &opts,
                 &format!(
-                    "a bare '{} install' that redirects the project root ('{flag}'): the would-install tree is unknown",
+                    "a bare '{} {subcommand_label}' that redirects the project root ('{flag}'): the would-install tree is unknown",
                     manager.binary_name()
                 ),
             );
@@ -887,6 +897,7 @@ fn run_parsed_install(
     let tree = if let Some(resolution) = tree_resolution {
         Some(run_tree_pass(
             manager,
+            rest,
             resolution,
             &mut outcomes,
             &parsed,
@@ -1098,6 +1109,7 @@ fn resolved_jobs(outcomes: &[TargetOutcome]) -> impl Iterator<Item = tree::TreeP
 /// Only called when `opts.verdict.is_some()`.
 fn run_tree_pass(
     manager: PackageManager,
+    rest: &[String],
     resolution: Result<Vec<tree::TreePackage>, String>,
     outcomes: &mut Vec<TargetOutcome>,
     parsed: &parse::ParsedInstall,
@@ -1145,9 +1157,11 @@ fn run_tree_pass(
         }
     }
 
-    // npm/bun leftovers that are direct deps of the project manifest are
+    // npm/bun leftovers that are direct deps of the project manifest (unless redirected) are
     // pre-existing, not transitive. pip carries `requested` instead.
-    let direct_deps = if matches!(manager, PackageManager::Npm | PackageManager::Bun) {
+    let direct_deps = if matches!(manager, PackageManager::Npm | PackageManager::Bun)
+        && tree::root_redirect_flag(manager, rest).is_none()
+    {
         tree::project_direct_deps()
     } else {
         Default::default()
@@ -1285,10 +1299,7 @@ mod tests {
 
         // bun's install verbs and the aliases `bun --help` lists for them.
         for verb in ["add", "a", "install", "i", "update", "up", "ci"] {
-            assert!(
-                PackageManager::Bun.is_install_subcommand(verb),
-                "bun `{verb}` must route through the gate"
-            );
+            assert!(PackageManager::Bun.is_install_subcommand(verb), "{verb}");
         }
         assert!(!PackageManager::Bun.is_install_subcommand("x"));
         assert!(!PackageManager::Bun.is_install_subcommand("run"));

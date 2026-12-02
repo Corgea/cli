@@ -35,9 +35,9 @@ pub struct TreePackage {
 /// Whether this manager's resolver has anything to resolve for the parsed
 /// install. pip's dry-run and uv's compile also read `-r` requirements
 /// files, so those make an install eligible even with no named targets.
-/// npm's and bun's lockfile resolution reads `package.json`, so a bare
-/// install is eligible whenever the project (found like npm finds it —
-/// nearest ancestor manifest) has one.
+/// npm's and bun's lockfile resolution reads `package.json`, so a bare install
+/// is eligible whenever the project (found like npm finds it — nearest
+/// ancestor manifest) has one.
 pub fn covers_input(manager: PackageManager, parsed: &super::parse::ParsedInstall) -> bool {
     !parsed.targets.is_empty()
         || (matches!(manager, PackageManager::Pip | PackageManager::Uv)
@@ -134,9 +134,7 @@ pub fn resolve_tree(
     match manager {
         PackageManager::Pip => resolve_pip_tree(manager.binary_name(), install_args, parsed),
         PackageManager::Npm => resolve_npm_tree(manager.binary_name(), install_args),
-        PackageManager::Bun => {
-            resolve_bun_tree(subcommand, install_args, !parsed.targets.is_empty())
-        }
+        PackageManager::Bun => resolve_bun_tree(subcommand, install_args, parsed),
         PackageManager::Uv => resolve_uv_tree(parsed),
         PackageManager::Yarn | PackageManager::Pnpm => {
             Err(format!("{} has no safe dry-run", manager.binary_name()))
@@ -566,9 +564,9 @@ fn copy_project_files(dest: &std::path::Path, files: &[&str]) -> Result<(), Stri
 /// text `bun.lock` it writes. A global install never reads the project, so
 /// it resolves the named specs in an empty one.
 fn resolve_bun_tree(
-    subcommand: &str,
+    sub: &str,
     install_args: &[String],
-    named: bool,
+    parsed: &super::parse::ParsedInstall,
 ) -> Result<Vec<TreePackage>, String> {
     // `--cwd` would point bun back at a real project and write its lockfile.
     if let Some(flag) = install_args.iter().find(|a| is_bun_cwd_flag(a)) {
@@ -577,7 +575,7 @@ fn resolve_bun_tree(
         ));
     }
     let global = install_args.iter().any(|a| is_bun_global_flag(a));
-    if global && !named {
+    if global && parsed.targets.is_empty() {
         return Err("a bare global bun install names no packages to resolve".to_string());
     }
     let bun = super::exec::resolve_binary("bun")?;
@@ -585,6 +583,8 @@ fn resolve_bun_tree(
     if global {
         std::fs::write(work.path().join("package.json"), "{}")
             .map_err(|e| format!("write package.json: {e}"))?;
+    } else if npm_project_root().is_some_and(|root| super::detect::in_npm_workspace(&root)) {
+        return Err("bun workspaces are not resolved".to_string());
     } else {
         copy_project_files(
             work.path(),
@@ -598,18 +598,14 @@ fn resolve_bun_tree(
         )?;
     }
     // `bun ci` is `bun install --frozen-lockfile`; resolve it as an install.
-    let verb = if subcommand == "ci" {
-        "install"
-    } else {
-        subcommand
-    };
-    // `--no-save` would stop bun writing the lockfile this pass reads.
+    let verb = if sub == "ci" { "install" } else { sub };
+    // `--no-save` / `--dry-run` would stop bun writing the lockfile this pass reads.
     let mut cmd = Command::new(&bun);
     cmd.arg(verb)
         .args(
-            install_args
-                .iter()
-                .filter(|a| !is_bun_global_flag(a) && *a != "--no-save"),
+            install_args.iter().filter(|a| {
+                !is_bun_global_flag(a) && !matches!(a.as_str(), "--no-save" | "--dry-run")
+            }),
         )
         .args([
             "--lockfile-only",
@@ -1150,5 +1146,14 @@ mod tests {
     #[test]
     fn npm_root_redirect_flag_plain_install_has_no_redirect() {
         assert!(npm_root_redirect_flag(&args(&["install", "lodash"])).is_none());
+    }
+
+    #[test]
+    fn bun_root_redirect_flags() {
+        let bun = |a: &[&str]| root_redirect_flag(PackageManager::Bun, &args(a));
+        for a in [&["--cwd", "x"][..], &["--cwd=x"], &["-g"], &["--global"]] {
+            assert_eq!(bun(a).as_deref(), Some(a[0]));
+        }
+        assert_eq!(bun(&["add", "pkg"]), None);
     }
 }
