@@ -50,6 +50,7 @@ pub fn corgea_isolated() -> (Command, TempDir) {
         .env_remove("GEMINI_CLI")
         .env_remove("PI_AGENT")
         .env_remove("CI")
+        .env_remove("CORGEA_SHIM")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("GITHUB_REPOSITORY")
         .env_remove("GITHUB_PR")

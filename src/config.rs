@@ -60,7 +60,7 @@ impl Config {
     }
 
     /// The settings a fresh install starts from, before anything is persisted.
-    fn defaults() -> Self {
+    pub fn defaults() -> Self {
         Self {
             url: "https://www.corgea.app".to_string(),
             debug: 0,

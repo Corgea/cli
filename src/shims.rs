@@ -49,6 +49,10 @@ fn shims() -> impl Iterator<Item = (&'static str, &'static str)> {
         .chain([("pip3", "pip")])
 }
 
+pub fn is_shim_for(command: &str, manager: PackageManager) -> bool {
+    shims().any(|(typed, sub)| typed == command && sub == manager.binary_name())
+}
+
 pub fn install(shell: Option<Shell>) -> Result<String, String> {
     let shell = resolve_shell(shell)?;
     let file = shim_file(shell)?;

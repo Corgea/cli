@@ -565,6 +565,20 @@ fn select_verdict_mode(
     }
 }
 
+fn install_wrap(
+    command: &Commands,
+) -> Option<(corgea::precheck::PackageManager, &InstallWrapArgs)> {
+    use corgea::precheck::PackageManager as M;
+    match command {
+        Commands::Npm(args) => Some((M::Npm, args)),
+        Commands::Yarn(args) => Some((M::Yarn, args)),
+        Commands::Pnpm(args) => Some((M::Pnpm, args)),
+        Commands::Pip(args) => Some((M::Pip, args)),
+        Commands::Uv(args) => Some((M::Uv, args)),
+        _ => None,
+    }
+}
+
 fn run_install_wrap_command(
     manager: corgea::precheck::PackageManager,
     args: &InstallWrapArgs,
@@ -691,17 +705,24 @@ fn default_log_level(debug_flag: i8) -> &'static str {
 
 fn main() {
     let cli = Cli::parse();
+    let wrapped = cli.command.as_ref().and_then(install_wrap);
+    let shim = std::env::var("CORGEA_SHIM").unwrap_or_default();
+    let shimmed = wrapped.filter(|(manager, _)| shims::is_shim_for(&shim, *manager));
     let mut corgea_config = match Config::load() {
         Ok(config) => config,
         // `config.toml` is a file the user can edit, so a bad one is theirs to
         // fix, not a Rust panic with a backtrace note.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData && shimmed.is_some() => {
+            eprintln!("warning: {e}\nUntil it is fixed, {shim} runs with default settings: installs get public checks unless CORGEA_TOKEN is set.");
+            Config::defaults()
+        }
         Err(e) => {
             eprintln!("Failed to load config: {}", e);
             std::process::exit(1);
         }
     };
     init_logging(&corgea_config);
-    update_check::notify_if_update_available();
+    update_check::notify_if_update_available(cfg!(unix) && wrapped.is_some(), shimmed.is_some());
     fn verify_token_and_exit_when_fail(config: &Config) {
         if config.get_token().is_empty() {
             ::log::error!("No token set.\nPlease run 'corgea login' to authenticate.\nFor more info checkout our docs at Check out our docs at https://docs.corgea.app/install_cli#login-with-the-cli");

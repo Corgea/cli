@@ -46,10 +46,15 @@ enum InstallMethod {
 
 /// Print an upgrade notice if a newer release is known, and refresh the
 /// cached answer in the background when it is due.
-pub fn notify_if_update_available() {
+pub fn notify_if_update_available(will_exec: bool, shimmed: bool) {
     let disabled = std::env::var(DISABLE_ENV_VAR).ok();
     let in_ci = std::env::var_os("CI").is_some();
-    if !should_check(disabled.as_deref(), in_ci, std::io::stderr().is_terminal()) {
+    if !should_check(
+        disabled.as_deref(),
+        in_ci,
+        std::io::stderr().is_terminal(),
+        shimmed,
+    ) {
         return;
     }
     let Some(cache_path) = cache_path() else {
@@ -64,7 +69,7 @@ pub fn notify_if_update_available() {
         }
     }
 
-    if is_due(cache.as_ref(), unix_now()) {
+    if !will_exec && is_due(cache.as_ref(), unix_now()) {
         let spawned = std::thread::Builder::new()
             .name("corgea-update-check".to_string())
             .spawn(move || refresh_cache(&cache_path, LATEST_RELEASE_API_URL, known_latest));
@@ -76,12 +81,17 @@ pub fn notify_if_update_available() {
     }
 }
 
-fn should_check(disabled: Option<&str>, in_ci: bool, stderr_is_terminal: bool) -> bool {
+fn should_check(
+    disabled: Option<&str>,
+    in_ci: bool,
+    stderr_is_terminal: bool,
+    shimmed: bool,
+) -> bool {
     let opted_out = disabled.is_some_and(|v| {
         let v = v.trim();
         !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
     });
-    !opted_out && !in_ci && stderr_is_terminal
+    !opted_out && !in_ci && stderr_is_terminal && !shimmed
 }
 
 fn cache_path() -> Option<PathBuf> {
@@ -291,14 +301,15 @@ mod tests {
 
     #[test]
     fn check_runs_only_on_an_interactive_non_ci_terminal() {
-        assert!(should_check(None, false, true));
-        assert!(!should_check(None, false, false));
-        assert!(!should_check(None, true, true));
-        assert!(!should_check(Some("1"), false, true));
-        assert!(!should_check(Some("true"), false, true));
-        assert!(should_check(Some("0"), false, true));
-        assert!(should_check(Some("false"), false, true));
-        assert!(should_check(Some(""), false, true));
+        assert!(should_check(None, false, true, false));
+        assert!(!should_check(None, false, false, false));
+        assert!(!should_check(None, true, true, false));
+        assert!(!should_check(Some("1"), false, true, false));
+        assert!(!should_check(Some("true"), false, true, false));
+        assert!(should_check(Some("0"), false, true, false));
+        assert!(should_check(Some("false"), false, true, false));
+        assert!(should_check(Some(""), false, true, false));
+        assert!(!should_check(None, false, true, true));
     }
 
     #[test]
