@@ -1085,11 +1085,9 @@ mod tests {
         assert_eq!(t[0].name, "pkg");
         assert!(matches!(t[0].kind, TargetKind::Npm(NpmSpec::Latest)));
 
-        // An npm alias spec classifies the same way it does for npm.
         let t = targets(&["alias@npm:debug@4.3.4"]);
         assert!(matches!(t[0].kind, TargetKind::Unverifiable { .. }));
 
-        // bun's value flags take a bare-word value that is never a target.
         for flag in ["--cwd", "-F", "--registry", "--omit"] {
             let t = targets(&[flag, "value", "pkg"]);
             let names: Vec<&str> = t.iter().map(|t| t.name.as_str()).collect();

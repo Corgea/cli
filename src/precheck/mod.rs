@@ -1,6 +1,3 @@
-//! Install wrappers: `corgea npm`, `corgea bun`, `corgea yarn`, `corgea pnpm`,
-//! `corgea pip`, `corgea uv`.
-//!
 //! Wraps an install command from a supported package manager, resolves what
 //! the package manager *would* install against the public registry, and
 //! either blocks the install or runs it transparently.
@@ -115,10 +112,6 @@ impl PackageManager {
         self.ecosystem().normalize_name(name)
     }
 
-    /// Whether this manager has a safe would-install-set resolver (pip
-    /// dry-run, npm/bun lockfile, uv compile). yarn/pnpm have none, so for them a
-    /// `NamedOnly` tree is inherent and expected — not a resolution failure
-    /// that should fail closed under authentication.
     pub fn has_tree_resolver(self) -> bool {
         matches!(
             self,
@@ -738,7 +731,6 @@ fn npmrc_registry_override_path(npm_root: Option<&std::path::Path>) -> Option<st
     })
 }
 
-/// The project `bunfig.toml`, when it sets `install.registry` or `install.scopes`.
 fn bunfig_registry_override_path() -> Option<std::path::PathBuf> {
     let root = tree::npm_project_root().unwrap_or_default();
     let path = root.join("bunfig.toml");
@@ -831,11 +823,6 @@ fn run_parsed_install(
     let tree_eligible = opts.verdict.is_some() && tree::covers_input(manager, &parsed);
     let bare_install = parsed.targets.is_empty() && parsed.requirements_files.is_empty();
 
-    // A BARE `npm install --prefix <other>` (or bun's `--cwd`) installs another project's whole
-    // tree, but the gate can't safely resolve that redirected root from a copy
-    // of the CWD. Nothing named verifies it either, so it would install wholly
-    // unchecked — fail closed unless `--force`. (A NAMED install still verifies
-    // its targets and degrades the tree pass to a loud named-only warning.)
     if bare_install && opts.verdict.is_some() && !opts.force {
         if let Some(flag) = tree::root_redirect_flag(manager, rest) {
             return refuse_unverifiable(
@@ -1157,8 +1144,6 @@ fn run_tree_pass(
         }
     }
 
-    // npm/bun leftovers that are direct deps of the project manifest (unless redirected) are
-    // pre-existing, not transitive. pip carries `requested` instead.
     let direct_deps = if matches!(manager, PackageManager::Npm | PackageManager::Bun)
         && tree::root_redirect_flag(manager, rest).is_none()
     {
@@ -1297,7 +1282,6 @@ mod tests {
         assert!(PackageManager::Pip.is_install_subcommand("install"));
         assert!(!PackageManager::Pip.is_install_subcommand("freeze"));
 
-        // bun's install verbs and the aliases `bun --help` lists for them.
         for verb in ["add", "a", "install", "i", "update", "up", "ci"] {
             assert!(PackageManager::Bun.is_install_subcommand(verb), "{verb}");
         }

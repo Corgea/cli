@@ -77,7 +77,6 @@ fn is_inside_npm_workspace(dir: &Path) -> bool {
     })
 }
 
-/// Whether `dir` declares a workspace or is a member of one.
 pub(super) fn in_npm_workspace(dir: &Path) -> bool {
     workspace_member_patterns(dir).is_some() || is_inside_npm_workspace(dir)
 }

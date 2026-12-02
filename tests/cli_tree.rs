@@ -161,8 +161,6 @@ fn transitive_vulnerable_blocks_install() {
 
 #[test]
 fn bun_add_blocks_a_malicious_transitive() {
-    // The named `oldpkg` is clean; only `evildep`, which bun's lockfile
-    // resolution pulls in under it, is known malicious.
     let mut checks = HashMap::new();
     checks.insert(
         key("npm", "evildep", "0.4.2"),
@@ -194,7 +192,6 @@ fn bun_add_blocks_a_malicious_transitive() {
 
 #[test]
 fn bun_workspace_and_bunfig_registry_are_not_silent() {
-    // The lockfile pass copies only the root manifest, so members' deps would vanish.
     let mut h = GateHarness::new()
         .fake_tree_pm("bun", BUN_LOCK, 0)
         .oldpkg_registry()

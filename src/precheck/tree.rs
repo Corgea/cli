@@ -6,7 +6,7 @@
 //! applies format-control directives found *inside* `-r` files after CLI
 //! parsing, so requirements files are pre-scanned and any `--no-binary` /
 //! `--only-binary` line refuses the dry-run (named-only fallback) instead.
-//! npm and bun: `--ignore-scripts` (npm/cli#2787).
+//! npm: `--ignore-scripts` guards npm/cli#2787.
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -35,9 +35,6 @@ pub struct TreePackage {
 /// Whether this manager's resolver has anything to resolve for the parsed
 /// install. pip's dry-run and uv's compile also read `-r` requirements
 /// files, so those make an install eligible even with no named targets.
-/// npm's and bun's lockfile resolution reads `package.json`, so a bare install
-/// is eligible whenever the project (found like npm finds it — nearest
-/// ancestor manifest) has one.
 pub fn covers_input(manager: PackageManager, parsed: &super::parse::ParsedInstall) -> bool {
     !parsed.targets.is_empty()
         || (matches!(manager, PackageManager::Pip | PackageManager::Uv)
@@ -101,8 +98,6 @@ pub(super) fn npm_root_redirect_flag(args: &[String]) -> Option<String> {
     None
 }
 
-/// The flag that points `manager` at another project root, if any: npm's
-/// (`npm_root_redirect_flag`), or bun's `--cwd` / `-g` / `--global`.
 pub(super) fn root_redirect_flag(manager: PackageManager, args: &[String]) -> Option<String> {
     match manager {
         PackageManager::Npm => npm_root_redirect_flag(args),
@@ -124,7 +119,6 @@ fn is_bun_global_flag(arg: &str) -> bool {
 
 /// `Err(reason)`: no safe dry-run for this manager, or the dry-run failed —
 /// the caller falls back to named-only and its warning carries `reason`.
-/// `subcommand` is the install verb the user ran (bun resolves with it).
 pub fn resolve_tree(
     manager: PackageManager,
     subcommand: &str,
@@ -543,8 +537,6 @@ fn resolve_npm_tree(binary: &str, install_args: &[String]) -> Result<Vec<TreePac
     parse_npm_lockfile(&lock)
 }
 
-/// Copy each of `files` present in the project npm/bun would operate on
-/// (nearest ancestor `package.json`, else the CWD) into `dest`.
 fn copy_project_files(dest: &std::path::Path, files: &[&str]) -> Result<(), String> {
     let root = npm_project_root();
     for file in files {
@@ -559,10 +551,6 @@ fn copy_project_files(dest: &std::path::Path, files: &[&str]) -> Result<(), Stri
     Ok(())
 }
 
-/// Resolve bun's would-install set like `resolve_npm_tree`: rerun the command
-/// with `--lockfile-only` in a throwaway copy of the project and read the
-/// text `bun.lock` it writes. A global install never reads the project, so
-/// it resolves the named specs in an empty one.
 fn resolve_bun_tree(
     sub: &str,
     install_args: &[String],
@@ -626,11 +614,8 @@ fn resolve_bun_tree(
     parse_bun_lockfile(&lock)
 }
 
-/// Parse a text `bun.lock`. Each `packages` value is an array led by
-/// `"<name>@<resolution>"`; the key is an install path (`debug/ms`) or an
-/// alias, so the name comes from the entry. A resolution holding `:`
-/// (`workspace:`, `file:`, `link:`, `github:`, git and other URLs) has no
-/// registry identity and is skipped; a registry tarball URL keeps its version.
+/// Each `packages` value is an array led by `"<name>@<resolution>"`; the key
+/// is an install path (`debug/ms`) or an alias, so the name comes from the entry.
 pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String> {
     let lock: serde_json::Value = serde_json::from_str(&strip_trailing_commas(text))
         .map_err(|e| format!("parse bun.lock: {e}"))?;
@@ -647,16 +632,7 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
             return Err(format!("unrecognized bun.lock entry '{key}'"));
         };
         let (name, resolution) = (&ident[..=at], &ident[at + 2..]);
-        // A registry tarball URL (`…/ms/-/ms-2.0.0.tgz`) still names a version.
-        let base = name.rsplit('/').next().unwrap_or(name);
-        let version = (resolution.split_once("/-/"))
-            .and_then(|(_, file)| {
-                file.strip_prefix(base)?
-                    .strip_prefix('-')?
-                    .strip_suffix(".tgz")
-            })
-            .unwrap_or(resolution);
-        if !version.contains(':') {
+        if let Some(version) = registry_version(name, resolution) {
             out.push(TreePackage {
                 name: name.to_string(),
                 version: version.to_string(),
@@ -667,8 +643,18 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
     Ok(out)
 }
 
-/// `bun.lock` is JSON plus trailing commas (bun writes no comments). Drop
-/// each comma that directly precedes a closing `}` or `]`, outside strings.
+fn registry_version<'a>(name: &str, resolution: &'a str) -> Option<&'a str> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let version = match resolution.split_once("/-/") {
+        Some((_, file)) => file
+            .strip_prefix(base)?
+            .strip_prefix('-')?
+            .strip_suffix(".tgz")?,
+        None => resolution,
+    };
+    (!version.contains(':')).then_some(version)
+}
+
 fn strip_trailing_commas(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let (mut in_string, mut escaped) = (false, false);
@@ -1004,10 +990,6 @@ mod tests {
         );
     }
 
-    // Shaped like a real `bun add --lockfile-only` bun.lock: trailing commas,
-    // a nested `debug/ms` key, an npm alias key, and entries with no
-    // registry identity (workspace, file, github, git URL), plus a registry
-    // tarball URL that keeps its version.
     const BUN_LOCK: &str = r#"{
       "lockfileVersion": 1,
       "workspaces": {
