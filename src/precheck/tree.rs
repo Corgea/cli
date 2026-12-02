@@ -139,6 +139,13 @@ fn is_bun_cwd_flag(arg: &str) -> bool {
     arg == "--cwd" || arg.starts_with("--cwd=")
 }
 
+fn is_bun_config_flag(arg: &str) -> bool {
+    ["-c", "--config"].iter().any(|f| {
+        arg.strip_prefix(f)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    })
+}
+
 fn is_bun_global_flag(arg: &str) -> bool {
     arg == "-g" || arg == "--global"
 }
@@ -663,13 +670,15 @@ fn resolve_bun_tree(
     install_args: &[String],
     parsed: &super::parse::ParsedInstall,
 ) -> Result<Vec<TreePackage>, String> {
-    // `--cwd` would point bun back at a real project and write its lockfile;
-    // `--config` would load a bunfig whose `[install.security]` scanner runs.
-    let outside =
-        |a: &&String| is_bun_cwd_flag(a) || a.starts_with("--config") || a.starts_with("-c");
-    if let Some(flag) = install_args.iter().find(outside) {
+    // `--cwd` would point bun back at a real project and write its lockfile.
+    if let Some(flag) = install_args.iter().find(|a| is_bun_cwd_flag(a)) {
         return Err(format!(
-            "'{flag}' points bun outside the resolver copy; lockfile resolution skipped"
+            "'{flag}' redirects bun's project root; lockfile resolution skipped"
+        ));
+    }
+    if let Some(flag) = install_args.iter().find(|a| is_bun_config_flag(a)) {
+        return Err(format!(
+            "'{flag}' would load a bunfig whose security scanner runs; lockfile resolution skipped"
         ));
     }
     let global = install_args.iter().any(|a| is_bun_global_flag(a));
@@ -762,6 +771,8 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
             {
                 continue;
             }
+            // An alias (`npm:debug@4.3.4`) is not a URL; keep it whole so it stays unverifiable.
+            None if resolution.starts_with("npm:") => resolution.to_string(),
             None => redact_userinfo(resolution),
         };
         out.push(TreePackage {
@@ -787,9 +798,7 @@ fn bunfig_without_scanner(text: &str) -> Result<String, String> {
 
 /// Drops `user:token@` from a URL so lockfile credentials never reach output.
 fn redact_userinfo(url: &str) -> String {
-    let Some(start) = url.find("://").map(|i| i + 3) else {
-        return url.to_string();
-    };
+    let start = url.find("://").map_or(0, |i| i + 3);
     let end = url[start..].find('/').map_or(url.len(), |i| start + i);
     let at = url[start..end].rfind('@').map_or(start, |i| start + i + 1);
     format!("{}{}", &url[..start], &url[at..])
@@ -1195,7 +1204,9 @@ mod tests {
           "priv": ["safe@1.2.3", "https://evil.example/", {}, "x"],
           "vend": ["ms@./vendor/ms-2.1.3.tgz", {}, "x"],
           "cred": ["p@git+https://x:ghp_s@github.com/o/r.git#a", {}, "x"],
+          "scp": ["q@oauth2:ghp_s@github.com:o/r.git", {}, "x"],
           "alias": ["alias@npm:debug@4.3.4", "", {}, "x"],
+          "scoped": ["sw@npm:@isaacs/string-width@5.1.1", "", {}, "x"],
           "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
         let mut got = parse_bun_lockfile(lock).expect("parse");
         got.sort_by(|a, b| a.version.cmp(&b.version));
@@ -1210,8 +1221,10 @@ mod tests {
                 ("1.2.3 from https://evil.example/", false),
                 ("1.3.0", true),
                 ("git+https://github.com/o/r.git#a", false),
+                ("github.com:o/r.git", false),
                 ("github:vercel/ms#7920885", false),
                 ("https://evil.example/ms/-/ms-9.9.9.tgz", false),
+                ("npm:@isaacs/string-width@5.1.1", false),
                 ("npm:debug@4.3.4", false),
             ]
         );
@@ -1335,11 +1348,14 @@ mod tests {
 
     #[test]
     fn bun_config_flag_skips_resolution() {
-        for flag in ["--config=b.toml", "-c=b.toml"] {
+        for flag in ["--config=b.toml", "-c=b.toml", "--config", "-c"] {
             let a = args(&[flag, "ms"]);
             let parsed = super::super::parse::parse_install_args(PackageManager::Bun, &a).unwrap();
             let err = resolve_bun_tree("add", &a, &parsed).expect_err("must not resolve");
             assert!(err.contains(flag), "got: {err}");
+        }
+        for other in ["-cpu=arm64", "--config-cache"] {
+            assert!(!is_bun_config_flag(other), "{other}");
         }
     }
 
