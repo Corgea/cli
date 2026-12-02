@@ -15,7 +15,7 @@ const WARN: &str =
 
 const POSIX_HELPER: &str = r#"function __corgea_shim {
   local c="$1" s="$2" exe={exe}; shift 2
-  [ -x "$exe" ] || exe=$(command -v corgea)
+  [ -x "$exe" ] || exe=$(command -v corgea) || :
   if [ -x "$exe" ]; then CORGEA_SHIM="$c" "$exe" "$s" -- "$@"; return; fi
   printf '{warn}' {exe} "$c" >&2
   command "$c" "$@"
@@ -145,13 +145,17 @@ fn read(file: &Path) -> Result<String, String> {
 fn write(file: &Path, content: &str) -> Result<(), String> {
     let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
     let tmp = target.with_extension("corgea-tmp");
+    let _ = std::fs::remove_file(&tmp);
     let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            f.set_permissions(meta.permissions())?;
+        }
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(&target) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-        }
         std::fs::rename(&tmp, &target)
     })();
     if written.is_err() {

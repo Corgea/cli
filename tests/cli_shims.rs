@@ -4,6 +4,7 @@ mod common;
 
 use common::{corgea_isolated, key, vulnerable_body, GateHarness, RESOLUTION_FAILS};
 use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -98,6 +99,9 @@ fn symlinked_rc_file_stays_a_symlink_through_install_and_uninstall() {
     let rc = home.path().join(".bashrc");
     std::fs::write(&target, "export FOO=1\n").unwrap();
     std::os::unix::fs::symlink(&target, &rc).unwrap();
+    let planted = home.path().join("planted");
+    std::fs::write(&planted, "keep\n").unwrap();
+    std::os::unix::fs::symlink(&planted, target.with_extension("corgea-tmp")).unwrap();
     let read = || std::fs::read_to_string(&target).unwrap();
     let is_symlink = || rc.symlink_metadata().unwrap().file_type().is_symlink();
     shims(home.path(), "bash", &["install"]);
@@ -105,6 +109,7 @@ fn symlinked_rc_file_stays_a_symlink_through_install_and_uninstall() {
     shims(home.path(), "bash", &["uninstall"]);
     assert!(is_symlink());
     assert_eq!(read(), "export FOO=1\n");
+    assert_eq!(std::fs::read_to_string(&planted).unwrap(), "keep\n");
 }
 
 #[test]
@@ -114,19 +119,16 @@ fn a_failed_install_leaves_the_rc_file_untouched() {
     std::fs::create_dir(&dotfiles).unwrap();
     std::fs::write(dotfiles.join("bashrc"), "export FOO=1\n").unwrap();
     std::os::unix::fs::symlink(dotfiles.join("bashrc"), home.path().join(".bashrc")).unwrap();
-    let set_readonly = |on| {
-        let mut perms = std::fs::metadata(&dotfiles).unwrap().permissions();
-        perms.set_readonly(on);
-        std::fs::set_permissions(&dotfiles, perms).unwrap();
-    };
-    set_readonly(true);
+    let chmod =
+        |mode| std::fs::set_permissions(&dotfiles, PermissionsExt::from_mode(mode)).unwrap();
+    chmod(0o555);
     let (mut cmd, _unused_home) = corgea_isolated();
     let out = cmd
         .env("HOME", home.path())
         .args(["shims", "install", "--shell", "bash"])
         .output()
         .unwrap();
-    set_readonly(false);
+    chmod(0o755);
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("cannot write"),
         "{out:?}"
@@ -220,7 +222,7 @@ fn shim_runs_a_quoted_corgea_path_and_warns_once_it_is_gone() {
     assert!(!stderr.contains("ungated"), "{stderr}");
 
     std::fs::remove_file(&exe).unwrap();
-    let out = run_in_shell(&h.cmd, &bash, &rc, "npm --version");
+    let out = run_in_shell(&h.cmd, &bash, &rc, "set -e; npm --version");
     assert_eq!(out.status.code(), Some(REAL_PM_EXIT), "{out:?}");
     assert_eq!(h.recorded_argv().as_deref(), Some("--version"));
     let stderr = String::from_utf8_lossy(&out.stderr);
