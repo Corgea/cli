@@ -410,7 +410,7 @@ gate with `corgea npm --force install x`, or skip it with `command npm`.
 The gate is a wrapper, not an enforcement boundary. By design it cannot catch:
 
 - **Direct invocation** — running the package manager itself (`pip`, `npm`,
-  `python -m pip`) skips the gate, unless `corgea shims install` gates it.
+  `python -m pip`) skips the gate; `corgea shims install` covers plain `npm`/`pip`.
 - **Custom indexes/registries** — `--index-url`, `--registry`, and `.npmrc`/
   `pip.conf` overrides change where packages resolve from. The gate still
   verdicts each `name@version`, but it cannot vouch that a substituted

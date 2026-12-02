@@ -1,4 +1,5 @@
 use corgea::precheck::PackageManager;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const START: &str = "# >>> corgea shims >>>";
@@ -58,7 +59,7 @@ pub fn install(shell: Option<Shell>) -> Result<String, String> {
         .ok_or("the corgea binary's path is not valid UTF-8")?;
     let functions = functions(shell, exe);
     let content = match shell {
-        Shell::Fish => functions,
+        Shell::Fish => format!("if status is-interactive\n{functions}end\n"),
         Shell::Zsh | Shell::Bash => {
             with_block(&read(&file)?, &format!("{START}\n{functions}{END}"))?
         }
@@ -142,7 +143,21 @@ fn read(file: &Path) -> Result<String, String> {
 }
 
 fn write(file: &Path, content: &str) -> Result<(), String> {
-    std::fs::write(file, content).map_err(|e| format!("cannot write {}: {e}", file.display()))
+    let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let tmp = target.with_extension("corgea-tmp");
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map_err(|e| format!("cannot write {}: {e}", file.display()))
 }
 
 fn functions(shell: Shell, exe: &str) -> String {
