@@ -23,10 +23,13 @@ pub struct ParsedInstall {
 }
 
 /// `pip install` / `uv pip install` argument list (everything after the
-/// verb). Carries the `--pre` flag through so prerelease resolution applies
-/// to both pip and uv pip install.
-pub fn parse_pip_install_args(args: &[String]) -> Result<ParsedInstall, String> {
-    let mut parsed = build_parsed_install(extract_pip_positionals(args)?, parse_pypi_spec);
+/// verb); `manager` is `Pip` or `Uv`. Carries the `--pre` flag through so
+/// prerelease resolution applies to both pip and uv pip install.
+pub fn parse_pip_install_args(
+    manager: PackageManager,
+    args: &[String],
+) -> Result<ParsedInstall, String> {
+    let mut parsed = build_parsed_install(extract_pip_positionals(manager, args)?, parse_pypi_spec);
     parsed.allow_prerelease = pip_allows_prerelease(args);
     Ok(parsed)
 }
@@ -95,7 +98,7 @@ pub fn parse_install_args(
     args: &[String],
 ) -> Result<ParsedInstall, String> {
     match manager {
-        PackageManager::Pip => parse_pip_install_args(args),
+        PackageManager::Pip => parse_pip_install_args(manager, args),
         PackageManager::Npm | PackageManager::Yarn | PackageManager::Pnpm => {
             let default_tag = npm_default_tag(args);
             Ok(build_parsed_install(
@@ -570,13 +573,6 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--local-log"
                 | "--build-constraint"
                 | "--root-user-action"
-                | "-b"
-                | "--build-constraints"
-                | "--config-file"
-                | "--directory"
-                | "--project"
-                | "--overrides"
-                | "--python-platform"
         ),
     }
 }
@@ -638,8 +634,11 @@ fn extract_node_positionals(manager: PackageManager, args: &[String]) -> Positio
 /// known flags that take a value (`-r FILE`, `-c FILE`, `-e PATH`,
 /// `--index-url URL`, `--target DIR`, ...). We special-case `-r/-c/-e`
 /// because they affect behaviour; other flags follow [`takes_value`] as
-/// for npm.
-fn extract_pip_positionals(args: &[String]) -> Result<PositionalSplit, String> {
+/// for npm. `uv pip install` (`manager == Uv`) also takes uv's valued flags.
+fn extract_pip_positionals(
+    manager: PackageManager,
+    args: &[String],
+) -> Result<PositionalSplit, String> {
     let mut out = PositionalSplit::default();
     let mut i = 0;
     while i < args.len() {
@@ -707,7 +706,9 @@ fn extract_pip_positionals(args: &[String]) -> Result<PositionalSplit, String> {
             continue;
         }
         if a.starts_with('-') {
-            if !a.contains('=') && takes_value(PackageManager::Pip, a) {
+            let valued = takes_value(PackageManager::Pip, a)
+                || (manager == PackageManager::Uv && takes_value(PackageManager::Uv, a));
+            if !a.contains('=') && valued {
                 i += 2;
                 continue;
             }
@@ -1060,7 +1061,7 @@ mod tests {
                 let p = extract_node_positionals(manager, &args);
                 assert_eq!(p.specs, vec![target.to_string()], "{manager:?} {target}");
             }
-            let p = extract_pip_positionals(&args).unwrap();
+            let p = extract_pip_positionals(PackageManager::Pip, &args).unwrap();
             assert_eq!(p.specs, vec![target.to_string()], "pip {target}");
         }
     }
@@ -1094,16 +1095,31 @@ mod tests {
             let p = extract_node_positionals(manager, &args);
             assert_eq!(p.specs, vec!["lodash".to_string()], "{manager:?} {flag}");
         }
-        // pip's parser also serves `uv pip install`.
         for (flag, value) in [
             ("--log-file", "/tmp/pip.log"),
             ("--build-constraint", "./bc.txt"),
-            ("--config-file", "./uv.toml"),
-            ("--overrides", "./overrides.txt"),
         ] {
             let args = vec![flag.to_string(), value.to_string(), "flask".to_string()];
-            let p = extract_pip_positionals(&args).unwrap();
+            let p = extract_pip_positionals(PackageManager::Pip, &args).unwrap();
             assert_eq!(p.specs, vec!["flask".to_string()], "pip {flag}");
+        }
+    }
+
+    #[test]
+    fn uv_pip_install_skips_uv_valued_flags() {
+        // `uv pip install` takes uv's valued flags on top of pip's.
+        for (flag, value) in [
+            ("--default-index", "https://idx.example/simple"),
+            ("--index", "https://idx.example/simple"),
+            ("-p", "/usr/bin/python3"),
+            ("--constraints", "./constraints.txt"),
+            ("-b", "./build-constraints.txt"),
+            ("--config-file", "./uv.toml"),
+        ] {
+            let args = vec![flag.to_string(), value.to_string(), "flask".to_string()];
+            let p = parse_pip_install_args(PackageManager::Uv, &args).unwrap();
+            let names: Vec<_> = p.targets.iter().map(|t| t.display.clone()).collect();
+            assert_eq!(names, vec!["flask".to_string()], "uv pip {flag}");
         }
     }
 
@@ -1594,7 +1610,7 @@ mod tests {
             "-e".to_string(),
             "./local".to_string(),
         ];
-        let p = extract_pip_positionals(&args).unwrap();
+        let p = extract_pip_positionals(PackageManager::Pip, &args).unwrap();
         assert_eq!(
             p.requirements_files,
             vec![PathBuf::from("reqs.txt"), PathBuf::from("other.txt")]
@@ -1620,7 +1636,7 @@ mod tests {
             "-cconstraints.txt".to_string(),
             "-e./local".to_string(),
         ];
-        let p = extract_pip_positionals(&args).unwrap();
+        let p = extract_pip_positionals(PackageManager::Pip, &args).unwrap();
         assert_eq!(p.requirements_files, vec![PathBuf::from("reqs.txt")]);
         assert!(p.specs.contains(&"-e ./local".to_string()));
         assert!(!p.specs.contains(&"-cconstraints.txt".to_string()));
@@ -1639,7 +1655,7 @@ mod tests {
             "build".to_string(),
             "requests".to_string(),
         ];
-        let p = extract_pip_positionals(&args).unwrap();
+        let p = extract_pip_positionals(PackageManager::Pip, &args).unwrap();
         assert_eq!(p.specs, vec!["requests".to_string()]);
     }
 
