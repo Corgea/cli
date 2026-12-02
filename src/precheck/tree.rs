@@ -135,8 +135,10 @@ pub(super) fn root_redirect_flag(manager: PackageManager, args: &[String]) -> Op
     }
 }
 
+// bun reads `--location global` as `--global`; the split form is not
+// resolved, so it degrades like `--cwd`.
 fn is_bun_cwd_flag(arg: &str) -> bool {
-    arg == "--cwd" || arg.starts_with("--cwd=")
+    arg == "--cwd" || arg.starts_with("--cwd=") || arg == "--location"
 }
 
 fn is_bun_config_flag(arg: &str) -> bool {
@@ -147,7 +149,7 @@ fn is_bun_config_flag(arg: &str) -> bool {
 }
 
 fn is_bun_global_flag(arg: &str) -> bool {
-    arg == "-g" || arg == "--global"
+    arg == "-g" || arg == "--global" || arg == "--location=global"
 }
 
 /// npm forces the shallow layout on every global install (arborist:
@@ -1368,7 +1370,13 @@ mod tests {
 
     #[test]
     fn bun_config_flag_skips_resolution() {
-        for flag in ["--config=b.toml", "-c=b.toml", "--config", "-c"] {
+        for flag in [
+            "--config=b.toml",
+            "-c=b.toml",
+            "--config",
+            "-c",
+            "--location",
+        ] {
             let a = args(&[flag, "ms"]);
             let parsed = super::super::parse::parse_install_args(PackageManager::Bun, &a).unwrap();
             let err = resolve_bun_tree("add", &a, &parsed).expect_err("must not resolve");
@@ -1382,7 +1390,9 @@ mod tests {
     #[test]
     fn bun_root_redirect_flags() {
         let bun = |a: &[&str]| root_redirect_flag(PackageManager::Bun, &args(a));
-        for a in [&["--cwd", "x"][..], &["--cwd=x"], &["-g"], &["--global"]] {
+        let redirects = [&["--cwd", "x"][..], &["--cwd=x"], &["-g"], &["--global"]];
+        let locations = [&["--location=global"][..], &["--location", "global"]];
+        for a in redirects.into_iter().chain(locations) {
             assert_eq!(bun(a).as_deref(), Some(a[0]));
         }
         assert_eq!(bun(&["add", "pkg"]), None);
