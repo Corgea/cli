@@ -214,6 +214,34 @@ fn bare_npm_install_root_redirect_refuses_without_force() {
 }
 
 #[test]
+fn bare_npm_install_global_refuses_without_force() {
+    // A bare `npm install -g` installs the CWD package globally; the global
+    // tree rewrite needs a named registry target, so nothing gets verified.
+    let mut h = GateHarness::new()
+        .fake_tree_pm("npm", NPM_LOCK, 0)
+        .oldpkg_registry()
+        .vuln_checks(HashMap::new())
+        .with_project_file("package.json", PACKAGE_JSON)
+        .build();
+    let out = h
+        .cmd
+        .args(["npm", "install", "-g"])
+        .output()
+        .expect("run corgea");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "bare global install must refuse"
+    );
+    assert_eq!(h.recorded_argv(), None, "npm must not run");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("redirects the project root"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn bare_yarn_with_no_args_prints_note_and_execs() {
     // `corgea yarn` with zero args IS `yarn install` — it must get the same
     // honest ungated note instead of a silent exec.

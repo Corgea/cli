@@ -323,9 +323,18 @@ and `ci` (`-d`/`-D`/`-g` too) resolve via an isolated `bun <verb> --lockfile-onl
 --ignore-scripts`; `bun add -g` resolves in an empty project. `yarn` and `pnpm` have no safe
 dry-run, so they verify the named targets only; bare `yarn`/`pnpm` installs
 run unchecked after a stderr note
-(`note: bare '<pm> <sub>' is not gated …`). Whenever a dry-run fails or an
-npm flag redirects the project root (`--prefix`, `-g`, or bun's `--cwd`), or the project is a bun workspace, the gate falls back
-to named-only and prints
+(`note: bare '<pm> <sub>' is not gated …`). A named, plainly global install
+(`npm install -g <pkg>`, `--global`, `--location=global`) resolves its tree
+in an empty temp project with npm's global (shallow) layout, since a global
+install ignores the CWD project. Its only other flags may be `--registry`,
+`--loglevel=`, `--ignore-scripts`, `--no-audit`, `--no-fund`, `--force`,
+`--silent`, `--quiet` and `--save-exact`. Any other flag, or a path, git or
+URL target, falls back to named-only. A bare `npm install -g`, like any bare
+install that redirects the project root (`--prefix`, `-C`), is refused before
+resolution because nothing named would be verified; `--force` runs it
+unchecked. Whenever a dry-run fails, an npm flag redirects a named install's
+project root (`--prefix`, `-C`), bun's `--cwd` is set, or the project is a bun
+workspace, the gate falls back to named-only and prints
 `warning: transitive dependencies not checked (…); only named packages were verified.`
 — for pip/uv, entries of `-r requirements.txt` files are still parsed and
 verified in that fallback. Verdict requests run in a bounded pool
@@ -397,19 +406,30 @@ top-level `fail_closed` boolean. Recency gate:
 by `CORGEA_RECENCY_GATE` and `CORGEA_RECENCY_THRESHOLD_DAYS`. Overrides for
 testing: `CORGEA_PYPI_REGISTRY`, `CORGEA_NPM_REGISTRY`, `CORGEA_VULN_API_URL`.
 
+#### Gate plain npm and pip (`corgea shims install|uninstall`)
+
+`corgea shims install [--shell zsh|bash|fish]` adds shell functions to your rc
+file so plain `npm`, `bun`, `yarn`, `pnpm`, `pip`, `pip3` and `uv` run through the
+gate (`npm install x` runs `corgea npm -- install x`), even after `nvm use`,
+pyenv or corepack reorder PATH. Flags after `npm` belong to npm: bypass the
+gate with `corgea npm --force install x`, or skip it with `command npm`.
+`corgea shims uninstall` removes them. Interactive shells only: scripts, CI,
+`sudo` and `python -m pip` stay ungated. Windows is not supported.
+
 #### Limitations
 
 The gate is a wrapper, not an enforcement boundary. By design it cannot catch:
 
 - **Direct invocation** — running the package manager itself (`pip`, `npm`,
-  `python -m pip`) skips the gate entirely.
+  `python -m pip`) skips the gate; `corgea shims install` covers plain `npm`/`pip`.
 - **Custom indexes/registries** — `--index-url`, `--registry`, and `.npmrc`/
   `pip.conf` overrides change where packages resolve from. The gate still
   verdicts each `name@version`, but it cannot vouch that a substituted
   registry serves the same artifact those advisories describe.
-- **Named-only fallback** — when a dry-run fails (old pip, broken resolution)
-  or `--prefix`/`-g` redirects npm's root, transitive dependencies install
-  unchecked behind the printed warning.
+- **Named-only fallback** — when a dry-run fails (old pip, broken resolution),
+  `--prefix`/`-C` redirects npm's root, or a `-g` install is not a named,
+  plainly global one (see above), transitive dependencies install unchecked
+  behind the printed warning.
 - **Ungated managers** — bare `yarn`/`pnpm` installs run unchecked (see the
   bare-install note above); only their named targets are verified.
 - **Ungated uv/yarn subcommands** — `uv run` (project sync on first run,
