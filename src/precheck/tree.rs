@@ -74,7 +74,10 @@ pub(super) fn npm_lockfile_in(dir: &std::path::Path) -> Option<std::path::PathBu
 /// The npm flag that redirects the project root (`--prefix`, `-C`, `-g`,
 /// `--global`), if present. The gate can't safely resolve or verify the
 /// redirected project from a throwaway copy of the CWD, so the callers fail
-/// closed (bare install / `npm ci`) or degrade to named-only.
+/// closed (bare install / `npm ci`) or degrade to named-only. The tree pass
+/// strips the global flags of a named, plainly global install before this
+/// check and resolves it in an empty project (`npm_global_install_args`),
+/// so only bare or not plainly global `-g` installs degrade here.
 ///
 /// `--location` is *not* an unconditional redirect: per npm v10/v11 only
 /// `--location=global` (equivalent to `-g`) changes the install root.
@@ -100,20 +103,59 @@ pub(super) fn npm_root_redirect_flag(args: &[String]) -> Option<String> {
     None
 }
 
-/// `args` without the flags that make an npm install global (`-g`,
-/// `--global`, `--global=true`, `--location=global`, `--location global`).
-/// `None` when none is present, or when another flag could undo it
-/// (`--no-global`, `--global=<v>`, `-g=<v>`, another `--location`); those
-/// keep `npm_root_redirect_flag`'s handling.
+/// The dry-run args for a named, plainly global npm install (`-g`,
+/// `--global`, `--global=true`, `--location=global`, `--location global`):
+/// `args` without those flags and without layout flags, pinned to the
+/// shallow layout that npm forces on every global install (arborist:
+/// `installStrategy: global ? 'shallow' : …`). The one rule for "global"
+/// that the tree pass and its origin labels share. `None` when no global
+/// flag is present, when `-g false` or another flag could undo it
+/// (`--no-global`, `--global=<v>`, `-g=<v>`, another `--location`), or when
+/// no package is named (a bare `npm install -g` installs the CWD package);
+/// those keep `npm_root_redirect_flag`'s handling.
 fn npm_global_install_args(args: &[String]) -> Option<Vec<String>> {
-    let mut rest = Vec::with_capacity(args.len());
+    // npm 7/8 know only `--global-style`; npm 9+ also take (and prefer)
+    // `--install-strategy`.
+    const SHALLOW: [&str; 2] = ["--install-strategy=shallow", "--global-style"];
+    let mut rest = Vec::with_capacity(args.len() + SHALLOW.len());
+    let mut global = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "-g" | "--global" | "--global=true" | "--location=global" => i += 1,
-            "--location" if args.get(i + 1).is_some_and(|v| v == "global") => i += 2,
-            other => {
-                rest.push(other.to_string());
+        let a = args[i].as_str();
+        let next = args.get(i + 1).map(String::as_str);
+        // npm reads a `true`/`false` right after a boolean flag as its value.
+        let bool_len = 1 + usize::from(matches!(next, Some("true" | "false")));
+        match a {
+            "-g" | "--global" if next == Some("false") => return None,
+            "-g" | "--global" => {
+                global = true;
+                i += bool_len;
+            }
+            "--global=true" | "--location=global" => {
+                global = true;
+                i += 1;
+            }
+            "--location" if next == Some("global") => {
+                global = true;
+                i += 2;
+            }
+            "--global-style"
+            | "--no-global-style"
+            | "--legacy-bundling"
+            | "--no-legacy-bundling" => i += bool_len,
+            "--install-strategy" => i += 2,
+            _ if matches!(
+                a.split_once('='),
+                Some((
+                    "--install-strategy" | "--global-style" | "--legacy-bundling",
+                    _
+                ))
+            ) =>
+            {
+                i += 1
+            }
+            _ => {
+                rest.push(a.to_string());
                 i += 1;
             }
         }
@@ -125,7 +167,13 @@ fn npm_global_install_args(args: &[String]) -> Option<Vec<String>> {
                 .iter()
                 .any(|p| a.starts_with(p))
     };
-    (rest.len() < args.len() && !rest.iter().any(undoes_global)).then_some(rest)
+    let names_a_package = super::parse::parse_install_args(PackageManager::Npm, &rest)
+        .is_ok_and(|parsed| !parsed.targets.is_empty());
+    if !global || !names_a_package || rest.iter().any(undoes_global) {
+        return None;
+    }
+    rest.extend(SHALLOW.map(String::from));
+    Some(rest)
 }
 
 /// `Err(reason)`: no safe dry-run for this manager, or the dry-run failed —
@@ -137,7 +185,7 @@ pub fn resolve_tree(
 ) -> Result<Vec<TreePackage>, String> {
     match manager {
         PackageManager::Pip => resolve_pip_tree(manager.binary_name(), install_args, parsed),
-        PackageManager::Npm => resolve_npm_tree(manager.binary_name(), install_args, parsed),
+        PackageManager::Npm => resolve_npm_tree(manager.binary_name(), install_args),
         PackageManager::Uv => resolve_uv_tree(parsed),
         PackageManager::Yarn | PackageManager::Pnpm => {
             Err(format!("{} has no safe dry-run", manager.binary_name()))
@@ -460,9 +508,9 @@ fn parse_pip_report(json: &str) -> Result<Vec<TreePackage>, String> {
 
 /// Direct dependency names declared by the project's `package.json` (the
 /// manifest `resolve_npm_tree` copies — nearest ancestor, like npm).
-/// Empty for a global install, which ignores the project, and when the
-/// manifest is absent or unparsable — origin labeling then degrades to
-/// `(transitive)`.
+/// Empty for a global install that `resolve_npm_tree` resolved without the
+/// project (`npm_global_install_args`), and when the manifest is absent or
+/// unparsable — origin labeling then degrades to `(transitive)`.
 pub fn project_direct_deps(install_args: &[String]) -> std::collections::HashSet<String> {
     if npm_global_install_args(install_args).is_some() {
         return Default::default();
@@ -497,18 +545,10 @@ fn direct_deps_from_manifest(json: &str) -> std::collections::HashSet<String> {
 ///
 /// `--ignore-scripts` because npm has run lifecycle scripts under
 /// `--package-lock-only` before (npm/cli#2787).
-fn resolve_npm_tree(
-    binary: &str,
-    install_args: &[String],
-    parsed: &super::parse::ParsedInstall,
-) -> Result<Vec<TreePackage>, String> {
+fn resolve_npm_tree(binary: &str, install_args: &[String]) -> Result<Vec<TreePackage>, String> {
     // A named global install ignores the CWD project (npm skips its `.npmrc`
-    // too), so it resolves without its global flags in an empty project. A
-    // bare `npm install -g` installs the CWD package itself, so it doesn't.
-    // shortcut: several named globals resolve as one project and may hoist
-    // to other versions than separate global installs; resolve each spec
-    // alone if that gap matters.
-    let global_args = npm_global_install_args(install_args).filter(|_| !parsed.targets.is_empty());
+    // too), so it resolves without its global flags in an empty project.
+    let global_args = npm_global_install_args(install_args);
     let args = global_args.as_deref().unwrap_or(install_args);
     // Flags that redirect npm's project root would defeat the throwaway-dir
     // isolation below (`--prefix` overrides `current_dir`, so the dry run
@@ -1016,7 +1056,12 @@ mod tests {
             a.extend(args(&["lodash", "--save-exact"]));
             assert_eq!(
                 npm_global_install_args(&a),
-                Some(args(&["lodash", "--save-exact"])),
+                Some(args(&[
+                    "lodash",
+                    "--save-exact",
+                    "--install-strategy=shallow",
+                    "--global-style"
+                ])),
                 "{flags:?}"
             );
         }
@@ -1033,14 +1078,65 @@ mod tests {
     }
 
     #[test]
+    fn npm_global_install_args_reads_a_following_boolean_like_npm() {
+        // npm reads `-g true` as global and `-g false` as a LOCAL install.
+        for flag in ["-g", "--global"] {
+            assert_eq!(
+                npm_global_install_args(&args(&[flag, "true", "lodash"])),
+                Some(args(&[
+                    "lodash",
+                    "--install-strategy=shallow",
+                    "--global-style"
+                ])),
+                "{flag} true"
+            );
+            assert_eq!(
+                npm_global_install_args(&args(&[flag, "false", "lodash"])),
+                None,
+                "{flag} false"
+            );
+            // Bare: no package named, so npm installs the CWD package.
+            for bare in [&[flag][..], &[flag, "true"]] {
+                assert_eq!(npm_global_install_args(&args(bare)), None, "{bare:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn npm_global_install_args_pins_the_shallow_layout() {
+        // A real global install lays out shallow whatever layout flags it
+        // gets (arborist), so the dry-run drops them and pins shallow.
+        let layouts: [&[&str]; 6] = [
+            &["--install-strategy", "nested"],
+            &["--install-strategy=hoisted"],
+            &["--legacy-bundling"],
+            &["--legacy-bundling", "true"],
+            &["--global-style=false"],
+            &["--no-global-style"],
+        ];
+        for flags in layouts {
+            let mut a = args(&["-g"]);
+            a.extend(args(flags));
+            a.push("lodash".to_string());
+            assert_eq!(
+                npm_global_install_args(&a),
+                Some(args(&[
+                    "lodash",
+                    "--install-strategy=shallow",
+                    "--global-style"
+                ])),
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
     fn npm_global_install_with_prefix_or_no_targets_still_degrades() {
-        let a = args(&["-g", "--prefix", "/x", "lodash"]);
-        let parsed = super::super::parse::parse_install_args(PackageManager::Npm, &a).unwrap();
-        let err = resolve_npm_tree("npm", &a, &parsed)
+        let err = resolve_npm_tree("npm", &args(&["-g", "--prefix", "/x", "lodash"]))
             .expect_err("a redirected global install must not resolve");
         assert!(err.contains("'--prefix'"), "got: {err}");
         // Bare `npm install -g` installs the CWD package, not an empty project.
-        let err = resolve_npm_tree("npm", &args(&["-g"]), &Default::default())
+        let err = resolve_npm_tree("npm", &args(&["-g"]))
             .expect_err("a bare global install must not resolve");
         assert!(err.contains("'-g'"), "got: {err}");
     }

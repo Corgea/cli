@@ -321,9 +321,13 @@ labeled by provenance (`(transitive)`, `(from requirements)`,
 (found like uv finds it — nearest ancestor). `yarn` and `pnpm` have no safe
 dry-run, so they verify the named targets only; bare `yarn`/`pnpm` installs
 run unchecked after a stderr note
-(`note: bare '<pm> <sub>' is not gated …`). `npm install -g <pkg>` resolves
-its tree in an empty temp project, since a global install ignores the CWD
-project. Whenever a dry-run fails or an npm flag redirects the project root
+(`note: bare '<pm> <sub>' is not gated …`). A named, plainly global install
+(`npm install -g <pkg>`, `--global`, `--location=global`) resolves its tree
+in an empty temp project with npm's global (shallow) layout, since a global
+install ignores the CWD project. Other `-g` forms (with `--no-global`, a
+non-global `--location`, `-g=<v>`, or `--prefix`/`-C`) fall back to
+named-only, and a bare `npm install -g` is refused. Whenever a dry-run fails
+or an npm flag redirects the project root
 (`--prefix`, `-C`), the gate falls back to named-only and prints
 `warning: transitive dependencies not checked (…); only named packages were verified.`
 — for pip/uv, entries of `-r requirements.txt` files are still parsed and
@@ -406,9 +410,10 @@ The gate is a wrapper, not an enforcement boundary. By design it cannot catch:
   `pip.conf` overrides change where packages resolve from. The gate still
   verdicts each `name@version`, but it cannot vouch that a substituted
   registry serves the same artifact those advisories describe.
-- **Named-only fallback** — when a dry-run fails (old pip, broken resolution)
-  or `--prefix`/`-C` redirects npm's root, transitive dependencies install
-  unchecked behind the printed warning.
+- **Named-only fallback** — when a dry-run fails (old pip, broken resolution),
+  `--prefix`/`-C` redirects npm's root, or a `-g` install is not a named,
+  plainly global one (see above), transitive dependencies install unchecked
+  behind the printed warning.
 - **Ungated managers** — bare `yarn`/`pnpm` installs run unchecked (see the
   bare-install note above); only their named targets are verified.
 - **Ungated uv/yarn subcommands** — `uv run` (project sync on first run,

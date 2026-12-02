@@ -462,7 +462,9 @@ fn npm_root_redirect_flag_degrades_to_named_only() {
 fn npm_global_install_checks_transitives_without_the_cwd_project() {
     // `npm install -g` ignores the CWD project: the dry-run drops `-g`, runs
     // in an empty project instead of the CWD manifest (`projdep`), and the
-    // CWD's direct dep `evildep` is not labeled pre-existing.
+    // CWD's direct dep `evildep` is not labeled pre-existing. A global
+    // install always lays out shallow, so the dry-run pins that layout over
+    // the user's `--legacy-bundling`.
     let project = TempDir::new().expect("project dir");
     std::fs::write(
         project.path().join("package.json"),
@@ -494,7 +496,7 @@ fn npm_global_install_checks_transitives_without_the_cwd_project() {
     let out = h
         .cmd
         .current_dir(project.path())
-        .args(["npm", "install", "-g", "oldpkg@1.0.0"])
+        .args(["npm", "install", "-g", "--legacy-bundling", "oldpkg@1.0.0"])
         .output()
         .expect("run corgea");
 
@@ -504,7 +506,7 @@ fn npm_global_install_checks_transitives_without_the_cwd_project() {
     let mut lines = seen.lines();
     assert_eq!(
         lines.next(),
-        Some("install oldpkg@1.0.0 --package-lock-only --ignore-scripts --no-audit --no-fund"),
+        Some("install oldpkg@1.0.0 --install-strategy=shallow --global-style --package-lock-only --ignore-scripts --no-audit --no-fund"),
         "dry-run argv: {seen}"
     );
     assert_eq!(lines.next(), Some("{}"), "dry-run manifest: {seen}");
