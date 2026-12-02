@@ -46,8 +46,9 @@ enum InstallMethod {
 }
 
 /// Print an upgrade notice if a newer release is known, and refresh the
-/// cached answer in the background when it is due.
-pub fn notify_if_update_available() {
+/// cached answer in the background when it is due. `refresh` is false for
+/// commands that exec another program, which would kill the refresh thread.
+pub fn notify_if_update_available(refresh: bool) {
     let disabled = std::env::var(DISABLE_ENV_VAR).ok();
     let in_ci = std::env::var_os("CI").is_some();
     if !should_check(
@@ -70,7 +71,7 @@ pub fn notify_if_update_available() {
         }
     }
 
-    if is_due(cache.as_ref(), unix_now()) {
+    if refresh && is_due(cache.as_ref(), unix_now()) {
         let spawned = std::thread::Builder::new()
             .name("corgea-update-check".to_string())
             .spawn(move || refresh_cache(&cache_path, LATEST_RELEASE_API_URL, known_latest));

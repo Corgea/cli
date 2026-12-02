@@ -200,7 +200,14 @@ fn shim_runs_a_quoted_corgea_path_and_warns_once_it_is_gone() {
 
 #[test]
 fn a_shimmed_call_with_a_broken_config_warns_once_and_runs_ungated() {
-    let mut h = GateHarness::new().fake_recorder("npm", 0).build();
+    let mut h = GateHarness::new()
+        .script_with_paths("npm", |_, marker| {
+            format!(
+                "#!/bin/sh\nprintf '%s shim=%s' \"$*\" \"$CORGEA_SHIM\" > '{}'\n",
+                marker.display()
+            )
+        })
+        .build();
     let home = TempDir::new().unwrap();
     std::fs::create_dir_all(home.path().join(".corgea")).unwrap();
     std::fs::write(
@@ -218,7 +225,11 @@ fn a_shimmed_call_with_a_broken_config_warns_once_and_runs_ungated() {
 
     let out = h.cmd.env("CORGEA_SHIM", "npm").output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(h.recorded_argv().as_deref(), Some("install left-pad"));
+    assert_eq!(
+        h.recorded_argv().as_deref(),
+        Some("install left-pad shim="),
+        "npm runs, and its children do not inherit CORGEA_SHIM"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(stderr.matches("config.toml").count(), 1, "{stderr}");
     assert!(stderr.contains("running npm ungated"), "{stderr}");

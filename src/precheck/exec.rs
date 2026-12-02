@@ -64,12 +64,14 @@ pub(super) fn exec_command_with_stdio(
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
 
     let mut command = Command::new(&resolved);
-    command.args(&os_args);
+    command.args(&os_args).env_remove("CORGEA_SHIM");
     if stdout_to_stderr {
         command.stdout(std::io::stderr());
     }
     // On Unix corgea becomes the package manager, so Ctrl-C reaches only it,
     // the shell waits for it to exit, and its exit status is the shell's.
+    // shortcut: Windows still waits on status(), so Ctrl-C reaches corgea
+    // too; revisit if the shims ship for Windows shells.
     #[cfg(unix)]
     let result = {
         use std::io::Write;

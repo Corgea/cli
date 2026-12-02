@@ -724,7 +724,7 @@ fn main() {
         }
     };
     init_logging(&corgea_config);
-    update_check::notify_if_update_available();
+    update_check::notify_if_update_available(cli.command.as_ref().and_then(install_wrap).is_none());
     fn verify_token_and_exit_when_fail(config: &Config) {
         if config.get_token().is_empty() {
             ::log::error!("No token set.\nPlease run 'corgea login' to authenticate.\nFor more info checkout our docs at Check out our docs at https://docs.corgea.app/install_cli#login-with-the-cli");
