@@ -663,10 +663,13 @@ fn resolve_bun_tree(
     install_args: &[String],
     parsed: &super::parse::ParsedInstall,
 ) -> Result<Vec<TreePackage>, String> {
-    // `--cwd` would point bun back at a real project and write its lockfile.
-    if let Some(flag) = install_args.iter().find(|a| is_bun_cwd_flag(a)) {
+    // `--cwd` would point bun back at a real project and write its lockfile;
+    // `--config` would load a bunfig whose `[install.security]` scanner runs.
+    let outside =
+        |a: &&String| is_bun_cwd_flag(a) || a.starts_with("--config") || a.starts_with("-c");
+    if let Some(flag) = install_args.iter().find(outside) {
         return Err(format!(
-            "'{flag}' redirects bun's project root; lockfile resolution skipped"
+            "'{flag}' points bun outside the resolver copy; lockfile resolution skipped"
         ));
     }
     let global = install_args.iter().any(|a| is_bun_global_flag(a));
@@ -784,7 +787,9 @@ fn bunfig_without_scanner(text: &str) -> Result<String, String> {
 
 /// Drops `user:token@` from a URL so lockfile credentials never reach output.
 fn redact_userinfo(url: &str) -> String {
-    let start = url.find("://").map_or(0, |i| i + 3);
+    let Some(start) = url.find("://").map(|i| i + 3) else {
+        return url.to_string();
+    };
     let end = url[start..].find('/').map_or(url.len(), |i| start + i);
     let at = url[start..end].rfind('@').map_or(start, |i| start + i + 1);
     format!("{}{}", &url[..start], &url[at..])
@@ -1190,6 +1195,7 @@ mod tests {
           "priv": ["safe@1.2.3", "https://evil.example/", {}, "x"],
           "vend": ["ms@./vendor/ms-2.1.3.tgz", {}, "x"],
           "cred": ["p@git+https://x:ghp_s@github.com/o/r.git#a", {}, "x"],
+          "alias": ["alias@npm:debug@4.3.4", "", {}, "x"],
           "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
         let mut got = parse_bun_lockfile(lock).expect("parse");
         got.sort_by(|a, b| a.version.cmp(&b.version));
@@ -1206,6 +1212,7 @@ mod tests {
                 ("git+https://github.com/o/r.git#a", false),
                 ("github:vercel/ms#7920885", false),
                 ("https://evil.example/ms/-/ms-9.9.9.tgz", false),
+                ("npm:debug@4.3.4", false),
             ]
         );
         let lock = r#"{"packages": {"x": ["💩@1.0.0", "", {}]}}"#;
@@ -1324,6 +1331,16 @@ mod tests {
     #[test]
     fn npm_root_redirect_flag_plain_install_has_no_redirect() {
         assert!(npm_root_redirect_flag(&args(&["install", "lodash"])).is_none());
+    }
+
+    #[test]
+    fn bun_config_flag_skips_resolution() {
+        for flag in ["--config=b.toml", "-c=b.toml"] {
+            let a = args(&[flag, "ms"]);
+            let parsed = super::super::parse::parse_install_args(PackageManager::Bun, &a).unwrap();
+            let err = resolve_bun_tree("add", &a, &parsed).expect_err("must not resolve");
+            assert!(err.contains(flag), "got: {err}");
+        }
     }
 
     #[test]
