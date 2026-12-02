@@ -775,11 +775,7 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
             }
             // An alias (`npm:debug@4.3.4`) is not a URL; keep it whole so it stays unverifiable.
             None if is_npm_alias(resolution) => resolution.to_string(),
-            // Other `npm:` rows keep their prefix after redaction, so none reads as a bare semver.
-            None => match resolution.strip_prefix("npm:") {
-                Some(rest) => format!("npm:{}", redact_userinfo(rest)),
-                None => redact_userinfo(resolution),
-            },
+            None => redact_userinfo(resolution),
         };
         out.push(TreePackage {
             name: name.to_string(),
@@ -802,12 +798,15 @@ fn bunfig_without_scanner(text: &str) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
-/// Drops `user:token@` from a URL so lockfile credentials never reach output.
+/// Replaces `user:token@` with `***@`, so lockfile credentials never reach
+/// output and a redacted value never reads as a bare, verifiable semver.
 fn redact_userinfo(url: &str) -> String {
     let start = url.find("://").map_or(0, |i| i + 3);
     let end = url[start..].find('/').map_or(url.len(), |i| start + i);
-    let at = url[start..end].rfind('@').map_or(start, |i| start + i + 1);
-    format!("{}{}", &url[..start], &url[at..])
+    match url[start..end].rfind('@') {
+        Some(at) => format!("{}***@{}", &url[..start], &url[start + at + 1..]),
+        None => url.to_string(),
+    }
 }
 
 /// `npm:<name>@<semver>` or `npm:@scope/<name>@<semver>`, with no room for `user:secret@`.
@@ -819,7 +818,8 @@ fn is_npm_alias(resolution: &str) -> bool {
         return false;
     };
     let bare = name.strip_prefix('@').unwrap_or(name);
-    !bare.is_empty() && !bare.contains(['@', ':']) && is_verifiable_version(version)
+    let name_char = |c: char| c.is_ascii_alphanumeric() || "-._~/".contains(c);
+    !bare.is_empty() && bare.chars().all(name_char) && is_verifiable_version(version)
 }
 
 pub(super) fn is_verifiable_version(version: &str) -> bool {
@@ -1225,8 +1225,9 @@ mod tests {
           "scp": ["q@oauth2:ghp_s@github.com:o/r.git", {}, "x"],
           "alias": ["alias@npm:debug@4.3.4", "", {}, "x"],
           "scoped": ["sw@npm:@isaacs/string-width@5.1.1", "", {}, "x"],
-          "npmcred": ["a@npm:oauth2:ghp_s@github.com:o/r.git", "", {}, "x"],
           "npmver": ["b@npm:x:ghp_s@1.2.3", "", {}, "x"],
+          "bare": ["c@oauth2:ghp_s@2.0.0", "", {}, "x"],
+          "pct": ["d@npm:oauth2%3Aghp_s@3.0.0", "", {}, "x"],
           "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
         let mut got = parse_bun_lockfile(lock).expect("parse");
         got.sort_by(|a, b| a.version.cmp(&b.version));
@@ -1237,17 +1238,18 @@ mod tests {
         assert_eq!(
             got,
             [
+                ("***@1.2.3", false),
+                ("***@2.0.0", false),
+                ("***@3.0.0", false),
+                ("***@github.com:o/r.git", false),
                 ("./vendor/ms-2.1.3.tgz", false),
                 ("1.2.3 from https://evil.example/", false),
                 ("1.3.0", true),
-                ("git+https://github.com/o/r.git#a", false),
-                ("github.com:o/r.git", false),
+                ("git+https://***@github.com/o/r.git#a", false),
                 ("github:vercel/ms#7920885", false),
                 ("https://evil.example/ms/-/ms-9.9.9.tgz", false),
-                ("npm:1.2.3", false),
                 ("npm:@isaacs/string-width@5.1.1", false),
                 ("npm:debug@4.3.4", false),
-                ("npm:github.com:o/r.git", false),
             ]
         );
         let lock = r#"{"packages": {"x": ["💩@1.0.0", "", {}]}}"#;
