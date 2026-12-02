@@ -112,6 +112,10 @@ impl PackageManager {
         self.ecosystem().normalize_name(name)
     }
 
+    /// Whether this manager has a safe would-install-set resolver (pip
+    /// dry-run, npm/bun lockfile, uv compile). yarn/pnpm have none, so for them a
+    /// `NamedOnly` tree is inherent and expected — not a resolution failure
+    /// that should fail closed under authentication.
     pub fn has_tree_resolver(self) -> bool {
         matches!(
             self,

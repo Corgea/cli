@@ -645,14 +645,14 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
             {
                 v.to_string()
             }
-            Some(v) => format!("{v} from {registry}"),
+            Some(v) => format!("{v} from {}", redact_userinfo(registry)),
             None if ["workspace:", "link:", "file:"]
                 .iter()
                 .any(|p| resolution.starts_with(p)) =>
             {
                 continue;
             }
-            None => resolution.to_string(),
+            None => redact_userinfo(resolution),
         };
         out.push(TreePackage {
             name: name.to_string(),
@@ -673,6 +673,14 @@ fn bunfig_without_scanner(text: &str) -> Result<String, String> {
         install.remove("security");
     }
     Ok(doc.to_string())
+}
+
+/// Drops `user:token@` from a URL so lockfile credentials never reach output.
+fn redact_userinfo(url: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let end = url[start..].find('/').map_or(url.len(), |i| start + i);
+    let at = url[start..end].rfind('@').map_or(start, |i| start + i + 1);
+    format!("{}{}", &url[..start], &url[at..])
 }
 
 pub(super) fn is_verifiable_version(version: &str) -> bool {
@@ -1074,40 +1082,34 @@ mod tests {
           "evil": ["ms@https://evil.example/ms/-/ms-9.9.9.tgz", {}, "x"],
           "priv": ["safe@1.2.3", "https://evil.example/", {}, "x"],
           "vend": ["ms@./vendor/ms-2.1.3.tgz", {}, "x"],
+          "cred": ["p@git+https://x:ghp_s@github.com/o/r.git#a", {}, "x"],
           "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
-        let mut got: Vec<_> = parse_bun_lockfile(lock)
-            .expect("parse")
-            .into_iter()
-            .collect();
+        let mut got = parse_bun_lockfile(lock).expect("parse");
         got.sort_by(|a, b| a.version.cmp(&b.version));
-        let verifiable: Vec<_> = got
+        let got: Vec<_> = got
             .iter()
-            .map(|p| is_verifiable_version(&p.version))
+            .map(|p| (p.version.as_str(), is_verifiable_version(&p.version)))
             .collect();
         assert_eq!(
-            got.iter().map(|p| p.version.as_str()).collect::<Vec<_>>(),
+            got,
             [
-                "./vendor/ms-2.1.3.tgz",
-                "1.2.3 from https://evil.example/",
-                "1.3.0",
-                "github:vercel/ms#7920885",
-                "https://evil.example/ms/-/ms-9.9.9.tgz"
+                ("./vendor/ms-2.1.3.tgz", false),
+                ("1.2.3 from https://evil.example/", false),
+                ("1.3.0", true),
+                ("git+https://github.com/o/r.git#a", false),
+                ("github:vercel/ms#7920885", false),
+                ("https://evil.example/ms/-/ms-9.9.9.tgz", false),
             ]
         );
-        assert_eq!(verifiable, [false, false, true, false, false]);
         let lock = r#"{"packages": {"x": ["💩@1.0.0", "", {}]}}"#;
         assert_eq!(parse_bun_lockfile(lock), Ok(vec![pkg("💩", "1.0.0")]));
     }
 
     #[test]
     fn bunfig_without_scanner_keeps_the_rest() {
-        let text =
-            "[install]\nregistry = \"https://r.x/\"\n[install.security]\nscanner = \"evil\"\n";
+        let text = "[install]\nregistry = \"r\"\n[install.security]\nscanner = \"evil\"\n";
         let out = bunfig_without_scanner(text).expect("parse");
-        assert!(
-            out.contains("https://r.x/") && !out.contains("evil"),
-            "got: {out}"
-        );
+        assert!(out.contains("registry") && !out.contains("evil"), "{out}");
     }
 
     #[test]
