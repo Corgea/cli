@@ -185,3 +185,29 @@ fn shim_warns_and_runs_ungated_when_corgea_is_gone() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("running npm ungated"), "{stderr}");
 }
+
+#[test]
+fn a_shimmed_call_with_a_broken_config_warns_once_and_runs_ungated() {
+    let mut h = GateHarness::new().fake_recorder("npm", 0).build();
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".corgea")).unwrap();
+    std::fs::write(
+        home.path().join(".corgea/config.toml"),
+        "not = valid = toml\n",
+    )
+    .unwrap();
+    h.cmd
+        .env("HOME", home.path())
+        .args(["npm", "--", "install", "left-pad"]);
+
+    let typed = h.cmd.output().unwrap();
+    assert_eq!(typed.status.code(), Some(1), "{typed:?}");
+    assert_eq!(h.recorded_argv(), None, "a typed `corgea npm` still stops");
+
+    let out = h.cmd.env("CORGEA_SHIM", "npm").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(h.recorded_argv().as_deref(), Some("install left-pad"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("config.toml").count(), 1, "{stderr}");
+    assert!(stderr.contains("running npm ungated"), "{stderr}");
+}

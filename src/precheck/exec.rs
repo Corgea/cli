@@ -70,17 +70,19 @@ pub(super) fn exec_command_with_stdio(
     if stdout_to_stderr {
         command.stdout(std::io::stderr());
     }
-    match command.status() {
-        Ok(status) => status.code().unwrap_or_else(|| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                if let Some(sig) = status.signal() {
-                    return 128 + sig;
-                }
-            }
-            1
-        }),
+    // On Unix corgea becomes the package manager, so Ctrl-C reaches only it,
+    // the shell waits for it to exit, and its exit status is the shell's.
+    #[cfg(unix)]
+    let result = {
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+        let _ = std::io::stdout().flush();
+        Err::<std::process::ExitStatus, _>(command.exec())
+    };
+    #[cfg(not(unix))]
+    let result = command.status();
+    match result {
+        Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
             // Name the resolved path: it may be the pip3 fallback, not `binary`.
             eprintln!("failed to exec {}: {}", resolved.display(), e);

@@ -11,7 +11,8 @@
 //!     surfaces under `CORGEA_DEBUG=1`. A failed lookup still stamps the
 //!     cache, so an unreachable GitHub costs one attempt per interval.
 //!   * The notice goes to stderr and only when stderr is a terminal outside
-//!     CI, so piped/JSON output and pipelines never see it.
+//!     CI, so piped/JSON output and pipelines never see it. A shimmed `npm`
+//!     or `pip` never shows it: the user did not type `corgea`.
 //!   * The request uses its own client, not `utils::api`'s shared one, so the
 //!     Corgea token and cookies never reach GitHub.
 
@@ -49,7 +50,12 @@ enum InstallMethod {
 pub fn notify_if_update_available() {
     let disabled = std::env::var(DISABLE_ENV_VAR).ok();
     let in_ci = std::env::var_os("CI").is_some();
-    if !should_check(disabled.as_deref(), in_ci, std::io::stderr().is_terminal()) {
+    if !should_check(
+        disabled.as_deref(),
+        in_ci,
+        std::io::stderr().is_terminal(),
+        std::env::var_os("CORGEA_SHIM").is_some(),
+    ) {
         return;
     }
     let Some(cache_path) = cache_path() else {
@@ -76,12 +82,17 @@ pub fn notify_if_update_available() {
     }
 }
 
-fn should_check(disabled: Option<&str>, in_ci: bool, stderr_is_terminal: bool) -> bool {
+fn should_check(
+    disabled: Option<&str>,
+    in_ci: bool,
+    stderr_is_terminal: bool,
+    shimmed: bool,
+) -> bool {
     let opted_out = disabled.is_some_and(|v| {
         let v = v.trim();
         !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
     });
-    !opted_out && !in_ci && stderr_is_terminal
+    !opted_out && !in_ci && stderr_is_terminal && !shimmed
 }
 
 fn cache_path() -> Option<PathBuf> {
@@ -291,14 +302,19 @@ mod tests {
 
     #[test]
     fn check_runs_only_on_an_interactive_non_ci_terminal() {
-        assert!(should_check(None, false, true));
-        assert!(!should_check(None, false, false));
-        assert!(!should_check(None, true, true));
-        assert!(!should_check(Some("1"), false, true));
-        assert!(!should_check(Some("true"), false, true));
-        assert!(should_check(Some("0"), false, true));
-        assert!(should_check(Some("false"), false, true));
-        assert!(should_check(Some(""), false, true));
+        assert!(should_check(None, false, true, false));
+        assert!(!should_check(None, false, false, false));
+        assert!(!should_check(None, true, true, false));
+        assert!(!should_check(Some("1"), false, true, false));
+        assert!(!should_check(Some("true"), false, true, false));
+        assert!(should_check(Some("0"), false, true, false));
+        assert!(should_check(Some("false"), false, true, false));
+        assert!(should_check(Some(""), false, true, false));
+    }
+
+    #[test]
+    fn a_shimmed_call_shows_no_notice() {
+        assert!(!should_check(None, false, true, true));
     }
 
     #[test]

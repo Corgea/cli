@@ -565,6 +565,20 @@ fn select_verdict_mode(
     }
 }
 
+fn install_wrap(
+    command: &Commands,
+) -> Option<(corgea::precheck::PackageManager, &InstallWrapArgs)> {
+    use corgea::precheck::PackageManager as M;
+    match command {
+        Commands::Npm(args) => Some((M::Npm, args)),
+        Commands::Yarn(args) => Some((M::Yarn, args)),
+        Commands::Pnpm(args) => Some((M::Pnpm, args)),
+        Commands::Pip(args) => Some((M::Pip, args)),
+        Commands::Uv(args) => Some((M::Uv, args)),
+        _ => None,
+    }
+}
+
 fn run_install_wrap_command(
     manager: corgea::precheck::PackageManager,
     args: &InstallWrapArgs,
@@ -696,6 +710,15 @@ fn main() {
         // `config.toml` is a file the user can edit, so a bad one is theirs to
         // fix, not a Rust panic with a backtrace note.
         Err(e) => {
+            // A bad config must not break a shimmed `npm`: run it ungated, as
+            // the shim does when corgea is missing.
+            if let (Ok(shim), Some((manager, args))) = (
+                std::env::var("CORGEA_SHIM"),
+                cli.command.as_ref().and_then(install_wrap),
+            ) {
+                eprintln!("warning: {e}\nrunning {shim} ungated until it is fixed");
+                std::process::exit(corgea::precheck::run_ungated(manager, &args.cmd));
+            }
             eprintln!("Failed to load config: {}", e);
             std::process::exit(1);
         }

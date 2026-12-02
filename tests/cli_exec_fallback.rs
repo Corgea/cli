@@ -109,3 +109,43 @@ fn npm_missing_binary_error_names_binary_without_fallback() {
         "npm has no fallback alias; stderr: {stderr}"
     );
 }
+
+#[test]
+fn ctrl_c_returns_only_after_the_package_manager_exits() {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    let scratch = tempfile::TempDir::new().unwrap();
+    let ready = scratch.path().join("ready");
+    let mut h = GateHarness::new()
+        .script_with_paths("npm", |_, marker| {
+            format!(
+                "#!/bin/sh\ntrap '/bin/sleep 1; : > {m}; exit 130' INT\n: > {r}\nwhile :; do /bin/sleep 0.05; done\n",
+                m = marker.display(),
+                r = ready.display(),
+            )
+        })
+        .build();
+    let mut child = h
+        .cmd
+        .args(["npm", "run", "dev"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "npm never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let group = format!("-{}", child.id());
+    assert!(std::process::Command::new("/bin/kill")
+        .args(["-INT", "--", &group])
+        .status()
+        .unwrap()
+        .success());
+    let status = child.wait().unwrap();
+    assert!(
+        h.recorded_argv().is_some(),
+        "corgea exited before npm finished"
+    );
+    assert_eq!(status.code(), Some(130), "{status:?}");
+}

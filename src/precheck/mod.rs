@@ -546,6 +546,11 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
     )
 }
 
+/// Run the package manager with `cmd` and no gate.
+pub fn run_ungated(manager: PackageManager, cmd: &[String]) -> i32 {
+    exec::exec_command(manager.binary_name(), cmd)
+}
+
 /// A non-install passthrough produces no Corgea report, so the wrapper's
 /// `--json` (consumed by the CLI parser) belongs to the package manager —
 /// forward it so e.g. `corgea npm --json view x` still gets npm's JSON
