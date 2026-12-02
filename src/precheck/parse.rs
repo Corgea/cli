@@ -1111,14 +1111,20 @@ mod tests {
 
     #[test]
     fn uv_pip_install_skips_uv_valued_flags() {
-        // `uv pip install` takes uv's valued flags on top of pip's.
+        // `uv pip install` takes uv's valued flags on top of pip's. (`uv add`
+        // and `uv pip sync` parse through `extract_node_positionals`, covered
+        // by `known_valued_flags_skip_their_path_or_url_value`.)
         for (flag, value) in [
             ("--default-index", "https://idx.example/simple"),
             ("--index", "https://idx.example/simple"),
             ("-p", "/usr/bin/python3"),
             ("--constraints", "./constraints.txt"),
             ("-b", "./build-constraints.txt"),
+            ("--build-constraints", "./build-constraints.txt"),
             ("--config-file", "./uv.toml"),
+            ("--target", "./vendor"),
+            ("--prefix", "./venv"),
+            ("--python-platform", "/x86_64-manylinux_2_28"),
         ] {
             let args = vec![flag.to_string(), value.to_string(), "flask".to_string()];
             let p = parse_pip_install_args(PackageManager::Uv, &args).unwrap();
