@@ -502,6 +502,13 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
         return run_npm_ci(subcommand, rest, opts);
     }
 
+    if manager == PackageManager::Npm && matches!(subcommand.as_str(), "exec" | "x") {
+        let json = opts.json;
+        return run_npm_exec(subcommand, rest, opts, || {
+            exec::exec_install_with_args(manager, subcommand, rest, json)
+        });
+    }
+
     if !manager.is_install_subcommand(subcommand) {
         // Non-install subcommand: transparent passthrough, args untouched —
         // but `yarn global add` installs from the registry, so disclose
@@ -545,10 +552,68 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
         manager,
         subcommand,
         rest,
+        rest,
         parsed,
         || exec::exec_install_with_args(manager, subcommand, rest, json),
         opts,
     )
+}
+
+/// Canonical entry for `corgea npx …`: gate what the `npm exec` behind npx
+/// would fetch, then run npx itself with `cmd` untouched.
+pub fn run_npx(cmd: &[String], opts: PrecheckOptions) -> i32 {
+    let rest = parse::npx_as_npm_exec(cmd);
+    let json = opts.json;
+    run_npm_exec("exec", &rest, opts, || {
+        exec::exec_command_with_stdio("npx", cmd, json)
+    })
+}
+
+/// Gate `npm exec`: npm fetches the `--package` specs, or else the command
+/// unless `node_modules/.bin` already has it. Those specs are checked as
+/// `npm install -g <specs>` would install them, transitive deps included. A
+/// global bin npm would run instead is still checked.
+fn run_npm_exec(
+    subcommand: &str,
+    rest: &[String],
+    opts: PrecheckOptions,
+    exec: impl FnOnce() -> i32,
+) -> i32 {
+    let targets = parse::parse_exec_args(rest);
+    let specs: Vec<String> = if !targets.packages.is_empty() {
+        targets.packages
+    } else if targets.call {
+        Vec::new()
+    } else {
+        let local_bin = |c: &String| {
+            !c.contains(['/', '\\']) && tree::find_up(&format!("node_modules/.bin/{c}")).is_some()
+        };
+        targets
+            .commands
+            .into_iter()
+            .filter(|c| !local_bin(c))
+            .collect()
+    };
+    let manager = PackageManager::Npm;
+    if specs.is_empty() {
+        return proceed_ungated(manager, subcommand, rest, false, &opts, exec);
+    }
+    let mut tree_args = vec!["-g".to_string()];
+    let mut options = rest.iter().take_while(|a| *a != "--");
+    while let Some(a) = options.next() {
+        if a == "--registry" {
+            tree_args.extend(options.next().map(|v| format!("--registry={v}")));
+        } else if a.starts_with("--registry=") {
+            tree_args.push(a.clone());
+        }
+    }
+    tree_args.extend(specs.iter().cloned());
+    let parsed = match parse::parse_install_args(manager, &specs) {
+        Ok(p) => p,
+        Err(e) => return refuse_guard(&opts, format!("failed to parse exec args: {e}"), 2),
+    };
+    warn_registry_override(manager, rest, None);
+    run_parsed_install(manager, subcommand, rest, &tree_args, parsed, exec, opts)
 }
 
 /// A non-install passthrough produces no Corgea report, so the wrapper's
@@ -841,10 +906,13 @@ fn tree_resolution_from_join(
 }
 
 /// Post-parse verification shared by the npm and pip install paths.
+/// `tree_args` are the install args the tree pass resolves; `rest` is what
+/// the user typed after the verb.
 fn run_parsed_install(
     manager: PackageManager,
     subcommand_label: &str,
     rest: &[String],
+    tree_args: &[String],
     parsed: parse::ParsedInstall,
     exec: impl FnOnce() -> i32,
     opts: PrecheckOptions,
@@ -904,7 +972,7 @@ fn run_parsed_install(
     }
     let (mut outcomes, tree_resolution) = std::thread::scope(|s| {
         let tree = tree_eligible
-            .then(|| s.spawn(|| tree::resolve_tree(manager, subcommand_label, rest, &parsed)));
+            .then(|| s.spawn(|| tree::resolve_tree(manager, subcommand_label, tree_args, &parsed)));
         let outcomes = verdict::verify_all(&parsed.targets, &opts, &now, parsed.allow_prerelease);
         (
             outcomes,
@@ -915,7 +983,7 @@ fn run_parsed_install(
     let tree = if let Some(resolution) = tree_resolution {
         Some(run_tree_pass(
             manager,
-            rest,
+            tree_args,
             resolution,
             &mut outcomes,
             &parsed,
@@ -1350,6 +1418,7 @@ mod tests {
         let code = run_parsed_install(
             PackageManager::Pip,
             "install",
+            &rest,
             &rest,
             parsed,
             || {

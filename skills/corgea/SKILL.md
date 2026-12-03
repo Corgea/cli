@@ -309,6 +309,15 @@ finds it — nearest ancestor) is gated too: the full lockfile-resolved tree is
 verdicted, so a vulnerable lockfile blocks. `npm ci` (and aliases) is gated
 from the project lockfile directly.
 
+`corgea npm exec` (`x`) and `corgea npx` gate what npm would fetch before it
+runs: the `--package`/`-p` specs, or else the command spec itself. Each is
+checked like `npm install -g <spec>`, transitive dependencies included, so a
+flagged package blocks before anything downloads or runs; a clean one runs
+npx with its arguments untouched. Nothing is checked when nothing is
+fetched: a command already in `node_modules/.bin`, or `--call`/`-c` with no
+`--package`. A globally installed bin is still checked. Git, URL and path
+specs are unverifiable and block when the gate fails closed.
+
 The vuln check covers the **full would-install set** where the manager has a
 safe resolver, not just the named targets: `pip` and `npm` resolve the
 complete tree (named + transitive) via a safe dry-run
@@ -409,7 +418,7 @@ testing: `CORGEA_PYPI_REGISTRY`, `CORGEA_NPM_REGISTRY`, `CORGEA_VULN_API_URL`.
 #### Gate plain npm and pip (`corgea shims install|uninstall`)
 
 `corgea shims install [--shell zsh|bash|fish]` adds shell functions to your rc
-file so plain `npm`, `bun`, `yarn`, `pnpm`, `pip`, `pip3` and `uv` run through the
+file so plain `npm`, `npx`, `bun`, `yarn`, `pnpm`, `pip`, `pip3` and `uv` run through the
 gate (`npm install x` runs `corgea npm -- install x`), even after `nvm use`,
 pyenv or corepack reorder PATH. Flags after `npm` belong to npm: bypass the
 gate with `corgea npm --force install x`, or skip it with `command npm`.

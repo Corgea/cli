@@ -1014,10 +1014,197 @@ pub(super) fn pypi_name_part(spec: &str) -> &str {
     spec[..cut].trim()
 }
 
+/// What `npm exec` would fetch, read from its argument list. `npx` argv is
+/// rewritten to this form first by [`npx_as_npm_exec`].
+#[derive(Debug, Default, PartialEq)]
+pub struct ExecTargets {
+    /// `--package` specs. With any, npm fetches them and the command is a bin.
+    pub packages: Vec<String>,
+    /// Tokens that may be the command, which npm fetches as a package when no
+    /// `--package` names one. An unknown flag may take the next token as its
+    /// value, so both readings are kept: an extra check is safe, a missed
+    /// command is not.
+    pub commands: Vec<String>,
+    /// `--call`: with no `--package`, runs a shell command and fetches nothing.
+    pub call: bool,
+}
+
+/// npm boolean flags common on `npm exec` / `npx`, which never take the next
+/// token. Here `-p` is npm's `--parseable`; npx's `-p` is rewritten first.
+fn is_exec_switch(key: &str) -> bool {
+    key.starts_with("no-")
+        || matches!(
+            key,
+            "yes"
+                | "y"
+                | "quiet"
+                | "q"
+                | "silent"
+                | "s"
+                | "verbose"
+                | "version"
+                | "v"
+                | "help"
+                | "h"
+                | "prefer-offline"
+                | "prefer-online"
+                | "offline"
+                | "ignore-scripts"
+                | "legacy-peer-deps"
+                | "force"
+                | "f"
+                | "foreground-scripts"
+                | "workspaces"
+                | "ws"
+                | "include-workspace-root"
+                | "json"
+                | "parseable"
+                | "p"
+                | "global"
+                | "g"
+                | "dry-run"
+                | "d"
+                | "dd"
+                | "ddd"
+        )
+}
+
+pub fn parse_exec_args(args: &[String]) -> ExecTargets {
+    let mut out = ExecTargets::default();
+    let mut positional = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = args.get(i + 1);
+        i += 1;
+        if a == "--" {
+            if !positional {
+                out.commands.extend(next.cloned());
+            }
+            break;
+        }
+        let Some(flag) = a.strip_prefix('-') else {
+            if !positional {
+                out.commands.push(a.to_string());
+                positional = true;
+            }
+            continue;
+        };
+        let (key, value) = match flag.trim_start_matches('-').split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (flag.trim_start_matches('-'), None),
+        };
+        match key {
+            "package" => {
+                out.packages
+                    .extend(value.map(str::to_string).or(next.cloned()));
+                i += usize::from(value.is_none());
+            }
+            "call" | "c" => {
+                out.call = true;
+                i += usize::from(value.is_none());
+            }
+            _ if value.is_some() || is_exec_switch(key) => {}
+            _ if takes_value(PackageManager::Npm, a) => i += 1,
+            _ => {
+                if let Some(next) = next.filter(|n| !positional && !n.starts_with('-')) {
+                    out.commands.push(next.clone());
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `npx` argv as the `npm exec` argv it runs. npx's `bin/npx-cli.js` maps
+/// `-p` to `--package` and `--shell` to `--script-shell`, and puts `--`
+/// before the first positional so every later token goes to the command.
+/// Like npx, a flag that is not a known switch takes the next token unless it
+/// starts with `-`.
+pub fn npx_as_npm_exec(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut i = 0;
+    while i < args.len() && args[i] != "--" {
+        let a = &args[i];
+        let Some(flag) = a.strip_prefix('-') else {
+            out.push("--".to_string());
+            break;
+        };
+        let (key, value) = match flag.trim_start_matches('-').split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (flag.trim_start_matches('-'), None),
+        };
+        let renamed = match key {
+            "p" => Some("--package"),
+            "shell" => Some("--script-shell"),
+            _ => None,
+        };
+        out.push(match (renamed, value) {
+            (Some(long), Some(value)) => format!("{long}={value}"),
+            (Some(long), None) => long.to_string(),
+            (None, _) => a.clone(),
+        });
+        i += 1;
+        let takes_next = renamed.is_some() || matches!(key, "package" | "call" | "c");
+        let next_is_value = args.get(i).is_some_and(|n| !n.starts_with('-'));
+        if value.is_none() && (takes_next || (!is_exec_switch(key) && next_is_value)) {
+            out.extend(args.get(i).cloned());
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&args[i..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn npx_argv_becomes_the_npm_exec_argv_npx_runs() {
+        for (npx, exec) in [
+            (
+                &["-y", "cowsay@1", "-p", "x"][..],
+                &["-y", "--", "cowsay@1", "-p", "x"][..],
+            ),
+            (
+                &["-p", "a", "-p=b", "bin"],
+                &["--package", "a", "--package=b", "--", "bin"],
+            ),
+            (
+                &["--shell", "sh", "-c", "run"],
+                &["--script-shell", "sh", "-c", "run"],
+            ),
+            (
+                &["--registry", "r", "tool"],
+                &["--registry", "r", "--", "tool"],
+            ),
+            (&["--", "tool", "-y"], &["--", "tool", "-y"]),
+            (&[], &[]),
+        ] {
+            assert_eq!(npx_as_npm_exec(&strings(npx)), strings(exec), "{npx:?}");
+        }
+    }
+
+    #[test]
+    fn exec_targets_name_what_npm_would_fetch() {
+        let targets = |args: &[&str]| parse_exec_args(&strings(args));
+        let t = targets(&["--yes", "--", "cowsay@1", "--package=x"]);
+        assert_eq!((t.packages.len(), t.commands), (0, strings(&["cowsay@1"])));
+        let t = targets(&["bin", "--package", "a", "--package=b", "arg"]);
+        assert_eq!(t.packages, strings(&["a", "b"]));
+        let t = targets(&["-p", "--registry", "r", "tool", "arg"]);
+        assert_eq!(t.commands, strings(&["tool"]), "-p is --parseable here");
+        assert!(targets(&["-c", "eslint ."]).call);
+        let t = targets(&["--unknown", "maybe-value", "--", "tool", "arg"]);
+        assert_eq!(t.commands, strings(&["maybe-value", "tool"]));
+    }
 
     #[test]
     fn extracts_npm_positionals_skipping_flags() {

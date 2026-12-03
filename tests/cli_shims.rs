@@ -169,6 +169,7 @@ fn assert_shims_gate(shell: &str) {
         .fake_tree_pm("bun", RESOLUTION_FAILS, REAL_PM_EXIT)
         .fake_tree_pm("pip3", RESOLUTION_FAILS, REAL_PM_EXIT)
         .fake_recorder("pip", OTHER_PIP_EXIT)
+        .fake_recorder("npx", REAL_PM_EXIT)
         .oldpkg_registry()
         .vuln_checks(checks)
         .in_project_dir()
@@ -182,6 +183,10 @@ fn assert_shims_gate(shell: &str) {
     let out = run("npm --force install oldpkg@1.0.0");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(h.recorded_argv(), None, "a blocked install never runs npm");
+
+    let out = run("npx oldpkg@1.0.0");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(h.recorded_argv(), None, "a blocked npx never runs");
 
     let out = run("bun add oldpkg@1.0.0");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
