@@ -200,13 +200,16 @@ fn bun_custom_registry_row_shows_its_version_and_redacted_source() {
     let lock = r#"{"lockfileVersion":1,"packages":{
   "oldpkg":["oldpkg@1.0.0","",{},"sha512-a"],
   "safe":["safe@1.2.3","https://u:tok@evil.example/",{},"sha512-c"],}}"#;
-    let mut h = GateHarness::new()
-        .fake_tree_pm("bun", lock, 0)
-        .oldpkg_registry()
-        .in_project_dir()
-        .build();
-    let out = h.cmd.args(["bun", "add", "oldpkg@1.0.0"]).output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let run = |args: &[&str]| {
+        let mut h = GateHarness::new()
+            .fake_tree_pm("bun", lock, 0)
+            .oldpkg_registry()
+            .in_project_dir()
+            .build();
+        let out = h.cmd.args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let stdout = run(&["bun", "add", "oldpkg@1.0.0"]);
     assert!(
         stdout.contains(
             "safe@1.2.3 (transitive)  could not be verified: \
@@ -215,6 +218,17 @@ fn bun_custom_registry_row_shows_its_version_and_redacted_source() {
         "stdout: {stdout}"
     );
     assert!(!stdout.contains("tok"), "stdout: {stdout}");
+
+    let stdout = run(&["bun", "--json", "add", "oldpkg@1.0.0"]);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("stdout must be JSON");
+    let safe = parsed["tree"]["transitive"]
+        .as_array()
+        .expect("transitive array")
+        .iter()
+        .find(|t| t["name"] == "safe")
+        .expect("safe row");
+    assert_eq!(safe["version"], "1.2.3");
+    assert_eq!(safe["source"], "https://***@evil.example/");
 }
 
 #[test]

@@ -610,6 +610,7 @@ pub(super) fn print_json(report: &PrecheckReport, opts: &PrecheckOptions) {
                 "transitive": transitive.iter().map(|o| json!({
                     "name": o.name,
                     "version": o.version,
+                    "source": o.source,
                     "origin": o.origin.json_name(),
                     "verdict": verdict_json(&o.verdict),
                 })).collect::<Vec<_>>(),
@@ -671,6 +672,7 @@ mod tests {
             transitive: vec![TreeOutcome {
                 name: "d".to_string(),
                 version: "1.0.0".to_string(),
+                source: None,
                 verdict: VerdictStatus::Unverifiable(
                     "vuln-api unavailable (HTTP 503: d)".to_string(),
                 ),

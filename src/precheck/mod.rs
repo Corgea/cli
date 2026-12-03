@@ -346,6 +346,8 @@ impl TreeOrigin {
 pub struct TreeOutcome {
     pub name: String,
     pub version: String,
+    /// `TreePackage::source`: where a bun row resolved from off the npm registry.
+    pub source: Option<String>,
     pub origin: TreeOrigin,
     pub verdict: VerdictStatus,
 }
@@ -1017,6 +1019,7 @@ fn run_locked_install(
         .map(|(pkg, verdict)| TreeOutcome {
             name: pkg.name,
             version: pkg.version,
+            source: pkg.source,
             origin: TreeOrigin::Locked,
             verdict,
         })

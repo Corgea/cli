@@ -170,11 +170,10 @@ pub(super) fn apply_verdicts(
     for (pkg, verdict) in results {
         // Named targets resolve against the npm registry, so a row from
         // another source is a different artifact even at the same version.
-        let exact = pkg
-            .source
-            .is_none()
-            .then(|| named.get(&(norm(&pkg.name), pkg.version.clone())))
-            .flatten();
+        let exact = match pkg.source {
+            None => named.get(&(norm(&pkg.name), pkg.version.clone())),
+            Some(_) => None,
+        };
         if let Some(indices) = exact {
             for &i in indices {
                 if let TargetOutcome::Resolved { verdict: v, .. } = &mut outcomes[i] {
@@ -218,6 +217,7 @@ pub(super) fn apply_verdicts(
             transitive.push(TreeOutcome {
                 name: pkg.name,
                 version: pkg.version,
+                source: pkg.source,
                 origin,
                 verdict,
             });
@@ -565,6 +565,7 @@ mod tests {
             transitive: vec![TreeOutcome {
                 name: "evildep".to_string(),
                 version: "0.4.2".to_string(),
+                source: None,
                 origin: TreeOrigin::Transitive,
                 verdict: VerdictStatus::Vulnerable(vec![]),
             }],
@@ -590,6 +591,7 @@ mod tests {
         let tree_vulnerable = |origin| TreeOutcome {
             name: "dep".to_string(),
             version: "1.0.0".to_string(),
+            source: None,
             verdict: VerdictStatus::Vulnerable(vec![vm("A-1", None)]),
             origin,
         };
@@ -641,6 +643,7 @@ mod tests {
                 transitive: vec![TreeOutcome {
                     name: "evildep".to_string(),
                     version: "0.4.2".to_string(),
+                    source: None,
                     origin: TreeOrigin::PreExisting,
                     verdict,
                 }],
@@ -673,6 +676,7 @@ mod tests {
             transitive: vec![TreeOutcome {
                 name: "stickydep".to_string(),
                 version: "1.0.0".to_string(),
+                source: None,
                 verdict: VerdictStatus::Vulnerable(vec![vm("A-2", None)]),
                 origin: TreeOrigin::PreExisting,
             }],
