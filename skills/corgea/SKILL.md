@@ -379,8 +379,10 @@ corgea pip list                       # non-install subcommands pass straight th
 `"none"` can only appear for library callers that disable verdicts)
 and a `tree` object: `null` when no tree pass ran; otherwise `mode` is
 `"full"` (transitive checked) or `"named-only"` (with a `reason`), plus
-`resolved_count` and a `transitive[]` array of `{name, version, origin,
-verdict}` for packages beyond the named targets. Vulnerable `verdict`
+`resolved_count` and a `transitive[]` array of `{name, version, source,
+origin, verdict}` for packages beyond the named targets (`source` is the
+redacted origin of a bun package not from the npm registry, else `null`).
+Vulnerable `verdict`
 objects carry a `remediation` field: the safe version covering every
 advisory, or `null` when any advisory has no known fix. Known-malicious
 packages report a distinct verdict `status` of `malicious` (matches carry a
