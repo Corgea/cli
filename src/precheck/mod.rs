@@ -690,6 +690,8 @@ fn is_boolean_flag(manager: PackageManager, flag: &str) -> bool {
                         | "--allow-python-downloads"
                         | "-n"
                         | "--no-cache"
+                        | "--no-cache-dir"
+                        | "--no-installer-metadata"
                         | "--offline"
                         | "--no-progress"
                         | "--no-config"
@@ -1824,6 +1826,8 @@ mod tests {
         assert_eq!(route(Uv, "--color always add x"), "add");
         assert_eq!(route(Uv, "--offline tree"), "tree");
         assert_eq!(route(Uv, "--no-color pip install x"), "pip");
+        assert_eq!(route(Uv, "--no-installer-metadata pip install x"), "pip");
+        assert_eq!(route(Uv, "--no-cache-dir pip install x"), "pip");
         assert_eq!(route(Uv, "--show-settings pip sync r.txt"), "pip");
     }
 }
