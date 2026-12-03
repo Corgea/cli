@@ -129,18 +129,27 @@ pub(super) fn root_redirect_flag(manager: PackageManager, args: &[String]) -> Op
         PackageManager::Npm => npm_root_redirect_flag(args),
         PackageManager::Bun => args
             .iter()
-            .find(|a| is_bun_cwd_flag(a) || is_bun_global_flag(a))
+            .find(|a| moves_bun_install_target(a) || is_bun_global_flag(a))
             .cloned(),
         _ => None,
     }
 }
 
-fn is_bun_cwd_flag(arg: &str) -> bool {
-    arg == "--cwd" || arg.starts_with("--cwd=")
+// `--cwd` moves bun to another project; bun reads `--location global` as
+// `--global`, and the split form's value is not resolved here.
+fn moves_bun_install_target(arg: &str) -> bool {
+    arg == "--cwd" || arg.starts_with("--cwd=") || arg == "--location"
+}
+
+fn is_bun_config_flag(arg: &str) -> bool {
+    ["-c", "--config"].iter().any(|f| {
+        arg.strip_prefix(f)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    })
 }
 
 fn is_bun_global_flag(arg: &str) -> bool {
-    arg == "-g" || arg == "--global"
+    arg == "-g" || arg == "--global" || arg == "--location=global"
 }
 
 /// npm forces the shallow layout on every global install (arborist:
@@ -663,10 +672,15 @@ fn resolve_bun_tree(
     install_args: &[String],
     parsed: &super::parse::ParsedInstall,
 ) -> Result<Vec<TreePackage>, String> {
-    // `--cwd` would point bun back at a real project and write its lockfile.
-    if let Some(flag) = install_args.iter().find(|a| is_bun_cwd_flag(a)) {
+    // These would point bun back at a real project or the global root and write its lockfile.
+    if let Some(flag) = install_args.iter().find(|a| moves_bun_install_target(a)) {
         return Err(format!(
-            "'{flag}' redirects bun's project root; lockfile resolution skipped"
+            "'{flag}' moves bun's install target; lockfile resolution skipped"
+        ));
+    }
+    if let Some(flag) = install_args.iter().find(|a| is_bun_config_flag(a)) {
+        return Err(format!(
+            "'{flag}' would load a bunfig whose security scanner runs; lockfile resolution skipped"
         ));
     }
     let global = install_args.iter().any(|a| is_bun_global_flag(a));
@@ -752,14 +766,15 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
             {
                 v.to_string()
             }
-            Some(v) => format!("{v} from {}", redact_userinfo(registry)),
+            Some(v) => format!("{v} from {}", redact_credentials(registry)),
             None if ["workspace:", "link:", "file:"]
                 .iter()
                 .any(|p| resolution.starts_with(p)) =>
             {
                 continue;
             }
-            None => redact_userinfo(resolution),
+            None if is_npm_alias(resolution) => resolution.to_string(),
+            None => redact_credentials(resolution),
         };
         out.push(TreePackage {
             name: name.to_string(),
@@ -782,11 +797,53 @@ fn bunfig_without_scanner(text: &str) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
-fn redact_userinfo(url: &str) -> String {
-    let start = url.find("://").map_or(0, |i| i + 3);
-    let end = url[start..].find('/').map_or(url.len(), |i| start + i);
-    let at = url[start..end].rfind('@').map_or(start, |i| start + i + 1);
-    format!("{}{}", &url[..start], &url[at..])
+/// Masks credentials so lockfile URLs never leak them to output: `user:token@`
+/// becomes `***@`, any query becomes `?***`, and a fragment survives only as a
+/// bare commit hash. Masked text never reads as a bare, verifiable semver.
+/// A URL's userinfo ends before its first `/`; any other string masks up to its
+/// last `@`. Neither looks past the first `?` or `#`.
+fn redact_credentials(url: &str) -> String {
+    let (body, tail) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
+    let scheme_char = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
+    let (start, end) = match body.find("://") {
+        Some(i) if body[..i].chars().all(scheme_char) => (
+            i + 3,
+            body[i + 3..].find('/').map_or(body.len(), |j| i + 3 + j),
+        ),
+        _ => (0, body.len()),
+    };
+    let body = match body[start..end].rfind('@') {
+        Some(at) => format!("{}***@{}", &body[..start], &body[start + at + 1..]),
+        None => body.to_string(),
+    };
+    let (query, fragment) = tail.split_at(tail.find('#').unwrap_or(tail.len()));
+    let query = if query.is_empty() { "" } else { "?***" };
+    let commit = |f: &str| (7..=40).contains(&f.len()) && f.chars().all(|c| c.is_ascii_hexdigit());
+    let fragment = match fragment.strip_prefix('#') {
+        Some(f) if !commit(f) => "#***",
+        _ => fragment,
+    };
+    format!("{body}{query}{fragment}")
+}
+
+/// `npm:<name>@<semver>` or `npm:@scope/<name>@<semver>`, with no room for `user:secret@`.
+fn is_npm_alias(resolution: &str) -> bool {
+    let Some((name, version)) = resolution
+        .strip_prefix("npm:")
+        .and_then(|rest| rest.rsplit_once('@'))
+    else {
+        return false;
+    };
+    let name_char = |c: char| c.is_ascii_alphanumeric() || "-._~".contains(c);
+    let (parts, rest) = match name.strip_prefix('@') {
+        Some(scoped) => (2, scoped),
+        None => (1, name),
+    };
+    rest.split('/').count() == parts
+        && rest
+            .split('/')
+            .all(|p| !p.is_empty() && p.chars().all(name_char))
+        && is_verifiable_version(version)
 }
 
 pub(super) fn is_verifiable_version(version: &str) -> bool {
@@ -1189,6 +1246,26 @@ mod tests {
           "priv": ["safe@1.2.3", "https://evil.example/", {}, "x"],
           "vend": ["ms@./vendor/ms-2.1.3.tgz", {}, "x"],
           "cred": ["p@git+https://x:ghp_s@github.com/o/r.git#a", {}, "x"],
+          "scp": ["q@oauth2:ghp_s@github.com:o/r.git", {}, "x"],
+          "alias": ["alias@npm:debug@4.3.4", "", {}, "x"],
+          "scoped": ["sw@npm:@isaacs/string-width@5.1.1", "", {}, "x"],
+          "npmver": ["b@npm:x:ghp_s@1.2.3", "", {}, "x"],
+          "bare": ["c@oauth2:ghp_s@2.0.0", "", {}, "x"],
+          "pct": ["d@npm:oauth2%3Aghp_s@3.0.0", "", {}, "x"],
+          "scopedcred": ["e@npm:@s/oauth2:ghp_s@4.0.0", "", {}, "x"],
+          "slash": ["f@npm:user:ghp_s/pkg@5.0.0", "", {}, "x"],
+          "late": ["g@oauth2:ghp_s@6.0.0#://x", "", {}, "x"],
+          "under": ["u@npm:string_decoder@1.1.1", "", {}, "x"],
+          "query": ["r@git+https://github.com/o/r.git?token=ghp_q&ref=main#a", {}, "x"],
+          "frag": ["s@https://h.example/p.tgz#auth=ghp_f", {}, "x"],
+          "privq": ["t@1.0.0", "https://r.example/?token=ghp_r", {}, "x"],
+          "keyless": ["k@https://h.example/p.tgz?ghp_k", {}, "x"],
+          "enc": ["l@https://h.example/q.tgz?token%3Dghp_e", {}, "x"],
+          "hashval": ["m@https://h.example/r.tgz?token=ab#ghp_h", {}, "x"],
+          "atq": ["n@https://h.example?token=x@ghp_a", {}, "x"],
+          "atq2": ["o@o/r.git?token=x@ghp_b", {}, "x"],
+          "noslash": ["h@npm:@foo@7.0.0", "", {}, "x"],
+          "unscopedslash": ["i@npm:foo/bar@8.0.0", "", {}, "x"],
           "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
         let mut got = parse_bun_lockfile(lock).expect("parse");
         got.sort_by(|a, b| a.version.cmp(&b.version));
@@ -1199,12 +1276,32 @@ mod tests {
         assert_eq!(
             got,
             [
+                ("***@1.2.3", false),
+                ("***@2.0.0", false),
+                ("***@3.0.0", false),
+                ("***@4.0.0", false),
+                ("***@5.0.0", false),
+                ("***@6.0.0#***", false),
+                ("***@7.0.0", false),
+                ("***@8.0.0", false),
+                ("***@github.com:o/r.git", false),
                 ("./vendor/ms-2.1.3.tgz", false),
+                ("1.0.0 from https://r.example/?***", false),
                 ("1.2.3 from https://evil.example/", false),
                 ("1.3.0", true),
-                ("git+https://github.com/o/r.git#a", false),
+                ("git+https://***@github.com/o/r.git#***", false),
+                ("git+https://github.com/o/r.git?***#***", false),
                 ("github:vercel/ms#7920885", false),
                 ("https://evil.example/ms/-/ms-9.9.9.tgz", false),
+                ("https://h.example/p.tgz#***", false),
+                ("https://h.example/p.tgz?***", false),
+                ("https://h.example/q.tgz?***", false),
+                ("https://h.example/r.tgz?***#***", false),
+                ("https://h.example?***", false),
+                ("npm:@isaacs/string-width@5.1.1", false),
+                ("npm:debug@4.3.4", false),
+                ("npm:string_decoder@1.1.1", false),
+                ("o/r.git?***", false),
             ]
         );
         let lock = r#"{"packages": {"x": ["💩@1.0.0", "", {}]}}"#;
@@ -1326,9 +1423,30 @@ mod tests {
     }
 
     #[test]
+    fn bun_config_flag_skips_resolution() {
+        for flag in [
+            "--config=b.toml",
+            "-c=b.toml",
+            "--config",
+            "-c",
+            "--location",
+        ] {
+            let a = args(&[flag, "ms"]);
+            let parsed = super::super::parse::parse_install_args(PackageManager::Bun, &a).unwrap();
+            let err = resolve_bun_tree("add", &a, &parsed).expect_err("must not resolve");
+            assert!(err.contains(flag), "got: {err}");
+        }
+        for other in ["-cpu=arm64", "--config-cache"] {
+            assert!(!is_bun_config_flag(other), "{other}");
+        }
+    }
+
+    #[test]
     fn bun_root_redirect_flags() {
         let bun = |a: &[&str]| root_redirect_flag(PackageManager::Bun, &args(a));
-        for a in [&["--cwd", "x"][..], &["--cwd=x"], &["-g"], &["--global"]] {
+        let redirects = [&["--cwd", "x"][..], &["--cwd=x"], &["-g"], &["--global"]];
+        let locations = [&["--location=global"][..], &["--location", "global"]];
+        for a in redirects.into_iter().chain(locations) {
             assert_eq!(bun(a).as_deref(), Some(a[0]));
         }
         assert_eq!(bun(&["add", "pkg"]), None);
