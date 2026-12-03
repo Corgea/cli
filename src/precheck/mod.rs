@@ -697,6 +697,7 @@ fn is_npm_boolean(manager: PackageManager, flag: &str) -> bool {
                 | "-P"
                 | "--save-prod"
                 | "-ws"
+                | "--ws"
                 | "--workspaces"
                 | "--include-workspace-root"
                 | "--if-present"
@@ -1764,5 +1765,6 @@ mod tests {
         assert_eq!(route(Npm, "--silent run install"), "run");
         assert_eq!(route(Npm, "--if-present run ci"), "run");
         assert_eq!(route(Npm, "-g install x"), "install");
+        assert_eq!(route(Npm, "--ws run ci"), "run");
     }
 }

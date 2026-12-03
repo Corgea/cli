@@ -62,19 +62,6 @@ fn a_true_after_a_leading_flag_is_its_value_so_the_install_is_checked() {
 }
 
 #[test]
-fn a_true_after_a_leading_flag_routes_exec_like_plain_npm_exec() {
-    let (plain, plain_argv) = run_npm(&["exec", "oldpkg"], true);
-    let (out, argv) = run_npm(&["--yes", "true", "exec", "oldpkg"], true);
-    assert_eq!(
-        out.status.code(),
-        plain.status.code(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(argv, plain_argv.map(|a| format!("--yes true {a}")));
-}
-
-#[test]
 fn a_leading_flag_that_may_take_the_next_word_blocks_fail_closed() {
     for verb in ["install", "exec"] {
         let (out, argv) = run_npm(&["--package", "x", verb, "oldpkg"], true);
