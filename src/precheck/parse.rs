@@ -1065,7 +1065,8 @@ pub fn parse_exec_args(args: &[String]) -> ExecTargets {
         let bool_word = |v: &str| matches!(v, "true" | "false");
         let positional = out.command.is_none();
         let string_flag = matches!(key, "c" | "call")
-            || key.ends_with("registry")
+            || key == "registry"
+            || key.ends_with(":registry")
             || takes_value(PackageManager::Npm, a.split('=').next().unwrap_or(a));
         match (key, value) {
             ("package", _) => {
@@ -1199,7 +1200,7 @@ mod tests {
             (&["--tag", "--package=evil", "x"], &["evil"], &["x"]),
             (&["---", "evil", "--package=ok"], &[], &["evil"]),
             (&["--audit", "evil", "--package=ok"], &["ok"], &["evil"]),
-            (&["--audit=evil"], &[], &["evil"]),
+            (&["--zzregistry=x", "--audit=evil"], &[], &["x", "evil"]),
             (
                 &[
                     "--loglevel=silent",

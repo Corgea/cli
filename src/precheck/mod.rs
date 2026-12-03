@@ -595,9 +595,8 @@ fn run_npm_exec(
         let Some((key, value)) = parse::flag_parts(a) else {
             continue;
         };
-        if key.ends_with("registry")
-            || matches!(key, "tag" | "before" | "userconfig" | "globalconfig")
-        {
+        let forwarded = "registry tag before userconfig globalconfig";
+        if key.ends_with(":registry") || forwarded.split(' ').any(|k| k == key) {
             let value = match value {
                 Some(v) => Some(v.to_string()),
                 None => options.next_if(|n| !n.starts_with('-')).cloned(),
