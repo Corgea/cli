@@ -624,7 +624,9 @@ enum Route {
 /// Find the verb behind any leading flags. The gate routes on the reading
 /// where flags `takes_value` knows take their value (`npm --loglevel silent
 /// install x` routes on `install`) and other flags take none. npm and pnpm
-/// read `true`/`false` after any bare flag as its value, and npm `null`. A flag the gate does
+/// read `true`/`false` after any bare flag as its value. The gate reads npm
+/// `null` that way too: `--yes null` is a value, and where npm disagrees
+/// (`--global null`) npm fails on the `null` command. A flag the gate does
 /// not know, or a known one before a dash token, forks the reading: npm hands
 /// path, url and array flags the next token even when it looks like a flag.
 /// If another reading names a gated verb, that verb would run unchecked: the
