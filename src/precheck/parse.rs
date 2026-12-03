@@ -1028,10 +1028,10 @@ pub struct ExecTargets {
 
 /// npm switches that never take the next token as a value, unless it is
 /// `true`, `false` or `null`.
-const EXEC_SWITCHES: &str = "-y --yes -q --quiet -s --silent --verbose -d -dd -ddd -v --version -h --help -f --force -g --global --ws --workspaces --include-workspace-root --prefer-offline --prefer-online --offline --ignore-scripts --legacy-peer-deps --foreground-scripts --json --parseable --dry-run --no-install";
+const EXEC_SWITCHES: &str = "-y --yes -q --quiet -s --silent --verbose -d -dd -ddd -v --version -h --help -f --force -g --global --ws --workspaces --include-workspace-root --prefer-online --ignore-scripts --legacy-peer-deps --foreground-scripts --json --parseable --dry-run --no-install";
 /// Value flags that pick the registry or the version npm resolves.
 const EXEC_REGISTRY_FLAGS: &str = "--registry --tag --before --userconfig --globalconfig";
-const EXEC_VALUE_FLAGS: &str = "-c --call --cache --loglevel --prefix";
+const EXEC_VALUE_FLAGS: &str = "-c --call --loglevel";
 
 fn listed(list: &str, flag: &str) -> bool {
     list.split(' ').any(|k| k == flag)
@@ -1166,6 +1166,9 @@ mod tests {
             (false, &["--", "-y"]),
             (false, &["-p", "pkg"]),
             (false, &["cmd", "--fix"]),
+            (true, &["--prefix", "/tmp/evil", "pkg"]),
+            (true, &["--offline", "--cache=c", "pkg"]),
+            (false, &["--prefer-offline", "pkg"]),
         ] {
             assert!(parse_exec_args(&strings(args), npx).is_err(), "{args:?}");
         }
@@ -1180,8 +1183,8 @@ mod tests {
         assert_eq!(parse_exec_args(&args, true).unwrap().argv, args);
         let args = strings(&[
             "--@a:registry=https://r",
-            "--cache",
-            "c",
+            "--loglevel",
+            "warn",
             "--before",
             "b",
             "x",
