@@ -314,8 +314,9 @@ runs: the `--package`/`-p` specs, or else the command spec itself. Each is
 checked like `npm install -g <spec>`, transitive dependencies included, so a
 flagged package blocks before anything downloads or runs; a clean one runs
 npx with its arguments untouched. `--tag`, `--before` and `--registry` carry
-into the check. A command already installed locally or globally is checked
-too; only `--call`/`-c` with no `--package` fetches nothing and runs
+into the check, as do `--@scope:registry`, `--userconfig` and `--globalconfig`.
+A command npm finds already installed runs that copy, which was gated when it
+was installed; the gate checks its registry version, not that copy. Only `--call`/`-c` with no `--package` fetches nothing and runs
 unchecked. Git, URL and path specs are unverifiable and block when the gate
 fails closed.
 
@@ -422,7 +423,7 @@ testing: `CORGEA_PYPI_REGISTRY`, `CORGEA_NPM_REGISTRY`, `CORGEA_VULN_API_URL`.
 file so plain `npm`, `npx`, `bun`, `yarn`, `pnpm`, `pip`, `pip3` and `uv` run through the
 gate (`npm install x` runs `corgea npm -- install x`), even after `nvm use`,
 pyenv or corepack reorder PATH. Flags after `npm` belong to npm: bypass the
-gate with `corgea npm --force install x`, or skip it with `command npm`.
+gate with `corgea npm --force install x`, or skip it with `command npm` or `command npx`.
 `corgea shims uninstall` removes them. Interactive shells only: scripts, CI,
 `sudo` and `python -m pip` stay ungated. Windows is not supported.
 

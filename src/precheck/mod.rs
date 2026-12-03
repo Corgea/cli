@@ -568,9 +568,9 @@ pub fn run_npx(cmd: &[String], opts: PrecheckOptions) -> i32 {
 }
 
 /// npm exec fetches the `--package` specs, or else the command, checked here
-/// as `npm install -g` would resolve them. An installed bin npm would run
-/// instead is checked too: matching npm's local-prefix and workspace lookup
-/// is not worth a bypass.
+/// as `npm install -g` would resolve them, with the flags that pick the
+/// registry or version. A bin npm finds already installed runs without a
+/// fetch; its registry version is checked, not the installed copy.
 fn run_npm_exec(
     subcommand: &str,
     rest: &[String],
@@ -594,11 +594,20 @@ fn run_npm_exec(
         .take_while(|a| !parse::is_dashdash(a))
         .peekable();
     while let Some(a) = options.next() {
-        if let Some((key @ ("registry" | "tag" | "before"), value)) = parse::flag_parts(a) {
+        let Some((key, value)) = parse::flag_parts(a) else {
+            continue;
+        };
+        let config_file = matches!(key, "userconfig" | "globalconfig");
+        if config_file || key.ends_with("registry") || matches!(key, "tag" | "before") {
             let value = match value {
                 Some(v) => Some(v.to_string()),
                 None => options.next_if(|n| !n.starts_with('-')).cloned(),
             };
+            // The tree pass runs in a temp dir, so a relative config path must not move.
+            let value = value.map(|v| match config_file {
+                true => std::path::absolute(&v).map_or(v, |p| p.display().to_string()),
+                false => v,
+            });
             tree_args.extend(value.map(|v| format!("--{key}={v}")));
         }
     }

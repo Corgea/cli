@@ -1042,41 +1042,8 @@ pub(super) fn flag_parts(arg: &str) -> Option<(&str, Option<&str>)> {
 /// npm boolean flags common on `npm exec` / `npx`, which never take the next
 /// token. Here `-p` is npm's `--parseable`; npx's `-p` is rewritten first.
 fn is_exec_switch(key: &str) -> bool {
-    key.starts_with("no-")
-        || matches!(
-            key,
-            "yes"
-                | "y"
-                | "quiet"
-                | "q"
-                | "silent"
-                | "s"
-                | "verbose"
-                | "version"
-                | "v"
-                | "help"
-                | "h"
-                | "prefer-offline"
-                | "prefer-online"
-                | "offline"
-                | "ignore-scripts"
-                | "legacy-peer-deps"
-                | "force"
-                | "f"
-                | "foreground-scripts"
-                | "workspaces"
-                | "ws"
-                | "include-workspace-root"
-                | "json"
-                | "parseable"
-                | "p"
-                | "global"
-                | "g"
-                | "dry-run"
-                | "d"
-                | "dd"
-                | "ddd"
-        )
+    const SWITCHES: &str = "yes y quiet q silent s verbose version v help h prefer-offline prefer-online offline ignore-scripts legacy-peer-deps force f foreground-scripts workspaces ws include-workspace-root json parseable p global g dry-run d dd ddd";
+    key.starts_with("no-") || SWITCHES.split(' ').any(|s| s == key)
 }
 
 pub fn parse_exec_args(args: &[String]) -> ExecTargets {
@@ -1159,7 +1126,7 @@ pub fn npx_as_npm_exec(args: &[String]) -> Vec<String> {
         let next_is_value = args.get(i).is_some_and(|n| !n.starts_with('-'));
         if value.is_none() && (takes_next || (!is_exec_switch(key) && next_is_value)) {
             out.extend(args.get(i).cloned());
-            i += 1;
+            i = (i + 1).min(args.len());
         }
     }
     out.extend_from_slice(&args[i..]);
@@ -1195,6 +1162,7 @@ mod tests {
                 &["--registry", "r", "--", "tool"],
             ),
             (&["--", "tool", "-y"], &["--", "tool", "-y"]),
+            (&["-y", "-p"], &["-y", "--package"]),
             (&[], &[]),
         ] {
             assert_eq!(npx_as_npm_exec(&strings(npx)), strings(exec), "{npx:?}");

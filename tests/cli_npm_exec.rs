@@ -137,3 +137,24 @@ fn a_call_without_package_fetches_nothing_and_runs_unchecked() {
     assert_eq!(h.recorded_argv().as_deref(), Some("exec -c oldpkg"));
     assert!(!dry_run.exists(), "nothing to fetch, no tree pass");
 }
+
+#[test]
+fn flags_that_pick_the_registry_reach_the_tree_pass() {
+    let (h, dry_run) = harness(HashMap::new());
+    let mut h = h.build();
+    let cwd = h.cmd.get_current_dir().unwrap().canonicalize().unwrap();
+    let args = [
+        "npx",
+        "--@acme:registry=https://r.example",
+        "--userconfig",
+        "rc",
+    ];
+    let out = h.cmd.args(args).arg("oldpkg@1.0.0").output().expect("run");
+    assert_eq!(out.status.code(), Some(NPX_EXIT), "{out:?}");
+    let seen = std::fs::read_to_string(&dry_run).expect("tree pass ran");
+    let want = format!(
+        "--@acme:registry=https://r.example --userconfig={}/rc oldpkg@1.0.0",
+        cwd.display()
+    );
+    assert!(seen.contains(&want), "{seen}");
+}
