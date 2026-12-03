@@ -648,7 +648,7 @@ fn find_subcommand(manager: PackageManager, cmd: &[String]) -> Route {
                 || (bool_values && matches!(next, Some("true" | "false"))))
         {
             2
-        } else if bare && next.is_some_and(|n| !n.starts_with('-')) {
+        } else if bare && !is_npm_boolean(manager, a) && next.is_some_and(|n| !n.starts_with('-')) {
             forks.push(i);
             2
         } else {
@@ -664,6 +664,55 @@ fn find_subcommand(manager: PackageManager, cmd: &[String]) -> Route {
     } else {
         Route::Verb(first + 1)
     }
+}
+
+/// npm flags typed Boolean, which never take the next word as a value (`npm -s
+/// run ci` runs the `ci` script). An entry here must never take a value, or the
+/// word after it could hide a gated verb; a missing entry only forks the route.
+fn is_npm_boolean(manager: PackageManager, flag: &str) -> bool {
+    manager == PackageManager::Npm
+        && matches!(
+            flag,
+            "-s" | "--silent"
+                | "-q"
+                | "--quiet"
+                | "-d"
+                | "--verbose"
+                | "-g"
+                | "--global"
+                | "-f"
+                | "--force"
+                | "-y"
+                | "--yes"
+                | "--no-yes"
+                | "-D"
+                | "--save-dev"
+                | "-S"
+                | "--save"
+                | "--no-save"
+                | "-E"
+                | "--save-exact"
+                | "-O"
+                | "--save-optional"
+                | "-P"
+                | "--save-prod"
+                | "-ws"
+                | "--workspaces"
+                | "--include-workspace-root"
+                | "--if-present"
+                | "--ignore-scripts"
+                | "--foreground-scripts"
+                | "--dry-run"
+                | "--offline"
+                | "--prefer-offline"
+                | "--prefer-online"
+                | "--legacy-peer-deps"
+                | "--strict-peer-deps"
+                | "--audit"
+                | "--no-audit"
+                | "--fund"
+                | "--no-fund"
+        )
 }
 
 /// npm's `ci` and its aliases. They install the lockfile as written, so
@@ -1709,5 +1758,11 @@ mod tests {
         // which installs nothing.
         assert_eq!(route(Npm, "--silent install lodash"), "install");
         assert_eq!(route(Bun, "--silent true pm bin"), "true");
+        // npm booleans never take the next word, so a script named like a
+        // gated verb still runs.
+        assert_eq!(route(Npm, "-s run ci"), "run");
+        assert_eq!(route(Npm, "--silent run install"), "run");
+        assert_eq!(route(Npm, "--if-present run ci"), "run");
+        assert_eq!(route(Npm, "-g install x"), "install");
     }
 }
