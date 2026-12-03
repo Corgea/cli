@@ -1765,7 +1765,7 @@ mod tests {
         );
         // Each unknown flag in a chain may take the word after it.
         assert_eq!(route(Npm, "--a x --b y install z"), "unverifiable --a x");
-        // This fork exists only on the reading where `--loglevel` takes `--b`.
+        // `--b` forks only on the reading where `--loglevel` does not take it.
         assert_eq!(
             route(Npm, "--loglevel --b install ci"),
             "unverifiable --loglevel --b"
