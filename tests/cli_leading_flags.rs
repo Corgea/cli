@@ -1,0 +1,121 @@
+//! Hermetic e2e tests for flags typed before the npm verb. npm reads `true` or
+//! `false` after any bare flag as that flag's value, and a flag the gate does
+//! not know may take the word after it (`--package x`). Neither may route an
+//! install or `exec` past the gate.
+//!
+//! Harness mirrors `cli_npm_ci.rs`: fake npm argv recorder on a private PATH,
+//! local registry stub, in-crate vuln-api stub.
+
+#![cfg(unix)]
+
+mod common;
+
+use common::{key, vulnerable_body, GateHarness, NPM_LOCK};
+use std::collections::HashMap;
+use std::process::Output;
+
+const FAIL_CLOSED_ENV: &str = "CORGEA_INSTALL_GATE_FAIL_CLOSED";
+
+/// Run `corgea npm <args>` against a fake npm and the oldpkg registry,
+/// failing closed when `fail_closed`. Returns the output and npm's argv.
+fn run_npm(args: &[&str], fail_closed: bool) -> (Output, Option<String>) {
+    let mut h = GateHarness::new()
+        .fake_recorder("npm", 0)
+        .oldpkg_registry()
+        .in_project_dir()
+        .build();
+    if fail_closed {
+        h.cmd.env(FAIL_CLOSED_ENV, "1");
+    }
+    let out = h.cmd.arg("npm").args(args).output().expect("run corgea");
+    (out, h.recorded_argv())
+}
+
+#[test]
+fn a_true_after_a_leading_flag_is_its_value_so_the_install_is_checked() {
+    let mut checks = HashMap::new();
+    checks.insert(
+        key("npm", "oldpkg", "1.0.0"),
+        vulnerable_body("npm", "oldpkg", "1.0.0", "CVE-2024-0001", None),
+    );
+    let mut h = GateHarness::new()
+        .fake_tree_pm("npm", NPM_LOCK, 0)
+        .oldpkg_registry()
+        .vuln_checks(checks)
+        .in_project_dir()
+        .build();
+    h.cmd.env(FAIL_CLOSED_ENV, "1");
+    let out = h
+        .cmd
+        .args(["npm", "--yes", "true", "install", "oldpkg@1.0.0"])
+        .output()
+        .expect("run corgea");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(h.recorded_argv(), None, "npm must not run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("CVE-2024-0001"), "stdout: {stdout}");
+}
+
+#[test]
+fn a_true_after_a_leading_flag_routes_exec_like_plain_npm_exec() {
+    let (plain, plain_argv) = run_npm(&["exec", "oldpkg"], true);
+    let (out, argv) = run_npm(&["--yes", "true", "exec", "oldpkg"], true);
+    assert_eq!(
+        out.status.code(),
+        plain.status.code(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(argv, plain_argv.map(|a| format!("--yes true {a}")));
+}
+
+#[test]
+fn a_leading_flag_that_may_take_the_next_word_blocks_fail_closed() {
+    for verb in ["install", "exec"] {
+        let (out, argv) = run_npm(&["--package", "x", verb, "oldpkg"], true);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{verb}: stderr: {stderr}");
+        assert_eq!(argv, None, "{verb}: npm must not run");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("--package x") && stdout.contains("NOT checked"),
+            "{verb}: stdout: {stdout}"
+        );
+        assert!(
+            stderr.contains(&format!("corgea npm --force --package x {verb} oldpkg")),
+            "{verb}: the bypass hint must keep the typed order: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_leading_flag_that_may_take_the_next_word_runs_unchanged_under_force() {
+    let (out, argv) = run_npm(&["--force", "--package", "x", "install", "oldpkg"], true);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(argv.as_deref(), Some("--package x install oldpkg"));
+    assert!(
+        stderr.contains("continuing under --force"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn a_leading_flag_that_may_take_the_next_word_warns_in_one_json_document_fail_open() {
+    let (out, argv) = run_npm(&["--json", "--package", "x", "install", "oldpkg"], false);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(argv.as_deref(), Some("--package x install oldpkg"));
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must be exactly one JSON document");
+    assert_eq!(report["results"][0]["status"], "skipped", "{report}");
+}

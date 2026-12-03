@@ -475,11 +475,12 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
         return passthrough_exec(manager.binary_name(), &[], &opts);
     }
 
-    // The install verb may follow global flags (`npm --silent install x`);
-    // route on the first non-flag token so flags-before-verb can't slip
-    // past the gate ungated.
-    let Some(verb_idx) = find_subcommand(manager, cmd) else {
-        return passthrough_exec(manager.binary_name(), cmd, &opts);
+    // The install verb may follow global flags (`npm --silent install x`),
+    // and flags before it must not slip it past the gate.
+    let verb_idx = match find_subcommand(manager, cmd) {
+        Route::FlagsOnly => return passthrough_exec(manager.binary_name(), cmd, &opts),
+        Route::Ambiguous(flag) => return run_ambiguous_route(manager, cmd, flag, opts),
+        Route::Verb(i) => i,
     };
     let subcommand = &cmd[verb_idx];
     let rest_vec: Vec<String> = cmd[..verb_idx]
@@ -495,12 +496,7 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
 
     // `npm ci` installs the lockfile exactly as written — gate it from the
     // project lockfile directly.
-    if manager == PackageManager::Npm
-        && matches!(
-            subcommand.as_str(),
-            "ci" | "ic" | "clean-install" | "install-clean" | "isntall-clean"
-        )
-    {
+    if manager == PackageManager::Npm && is_npm_ci(subcommand) {
         return run_npm_ci(subcommand, rest, opts);
     }
 
@@ -615,27 +611,110 @@ fn proceed_ungated(
     exec()
 }
 
-/// Index of the first non-flag token in `cmd` — the subcommand verb.
-/// Skips flag values with the same `takes_value` table as the arg parsers,
-/// so `npm --loglevel silent install x` routes on `install`, not `silent`.
-/// `None` ⇒ no subcommand at all (flags only, e.g. `npm --version`).
-fn find_subcommand(manager: PackageManager, cmd: &[String]) -> Option<usize> {
+/// Where the subcommand verb sits in `cmd`.
+enum Route {
+    /// No subcommand at all (`npm --version`).
+    FlagsOnly,
+    Verb(usize),
+    /// The bare flag at this index may take the next word as its value, and
+    /// read that way `cmd` names a different gated verb.
+    Ambiguous(usize),
+}
+
+/// Find the verb behind any leading flags. Flags that `takes_value` knows
+/// skip their value (`npm --loglevel silent install x` routes on `install`),
+/// and npm and pnpm read `true`/`false` after any bare flag as its value.
+/// Any other bare flag followed by a word forks the reading: the word is the
+/// verb, or it is the flag's value and the walk goes on after it. The gate
+/// routes on the first fork's word, so a later reading that names a gated
+/// verb would run that verb unchecked: the route is `Ambiguous`.
+fn find_subcommand(manager: PackageManager, cmd: &[String]) -> Route {
+    let bool_values = matches!(manager, PackageManager::Npm | PackageManager::Pnpm);
+    let mut forks = Vec::new();
     let mut i = 0;
-    while i < cmd.len() {
-        let a = &cmd[i];
+    // The verb when every fork's word is read as a value.
+    let end = loop {
+        let Some(a) = cmd.get(i) else { break None };
         if a == "--" {
-            return (i + 1 < cmd.len()).then_some(i + 1);
+            break (i + 1 < cmd.len()).then_some(i + 1);
         }
         if !a.starts_with('-') {
-            return Some(i);
+            break Some(i);
         }
-        i += if !a.contains('=') && parse::takes_value(manager, a) {
+        let next = cmd.get(i + 1).map(String::as_str);
+        let bare = !a.contains('=');
+        i += if bare
+            && (parse::takes_value(manager, a)
+                || (bool_values && matches!(next, Some("true" | "false"))))
+        {
+            2
+        } else if bare && next.is_some_and(|n| !n.starts_with('-')) {
+            forks.push(i);
             2
         } else {
             1
         };
+    };
+    let Some(&first) = forks.first() else {
+        return end.map_or(Route::FlagsOnly, Route::Verb);
+    };
+    let mut other_readings = forks[1..].iter().map(|f| f + 1).chain(end);
+    if other_readings.any(|v| is_gated_verb(manager, &cmd[v])) {
+        Route::Ambiguous(first)
+    } else {
+        Route::Verb(first + 1)
     }
-    None
+}
+
+/// npm's `ci` and its aliases. They install the lockfile as written, so
+/// `run_install` gates them apart from `is_install_subcommand`.
+fn is_npm_ci(sub: &str) -> bool {
+    matches!(
+        sub,
+        "ci" | "ic" | "clean-install" | "install-clean" | "isntall-clean"
+    )
+}
+
+/// Verbs that install or run registry packages: the install verbs, `npm ci`,
+/// and `npm exec`/`npm x`. `find_subcommand` never guesses past one.
+fn is_gated_verb(manager: PackageManager, sub: &str) -> bool {
+    manager.is_install_subcommand(sub)
+        || (manager == PackageManager::Npm && (is_npm_ci(sub) || matches!(sub, "exec" | "x")))
+}
+
+/// Report a `Route::Ambiguous` command as one unverifiable target: it blocks
+/// when the gate fails closed, and otherwise `cmd` runs unchanged.
+fn run_ambiguous_route(
+    manager: PackageManager,
+    cmd: &[String],
+    flag: usize,
+    opts: PrecheckOptions,
+) -> i32 {
+    let bin = manager.binary_name();
+    let (flag, value) = (&cmd[flag], &cmd[flag + 1]);
+    let shown = format!("{flag} {value}");
+    let target = InstallTarget {
+        name: shown.clone(),
+        display: shown,
+        kind: TargetKind::Unverifiable {
+            reason: format!(
+                "{bin} may read `{flag} {value}` as a flag and its value, so the command was NOT checked. Write it as {flag}={value} or put the flag after the subcommand"
+            ),
+        },
+    };
+    let report = PrecheckReport {
+        manager,
+        // No verb is known. This split keeps the echoed command and the
+        // `--force` hint in the order the user typed.
+        subcommand: cmd[0].clone(),
+        original_args: cmd[1..].to_vec(),
+        outcomes: verdict::verify_all(&[target], &opts, &Utc::now(), false),
+        tree: None,
+        bare_install: false,
+    };
+    report_and_exec(&report, &opts, || {
+        exec::exec_command_with_stdio(bin, cmd, opts.json)
+    })
 }
 
 /// `corgea <words…> <rest…>` — the suggested-command string used by the
@@ -1578,5 +1657,57 @@ mod tests {
             matches!(verdict, VerdictStatus::Unverifiable(r) if r != off_registry),
             "{verdict:?}"
         );
+    }
+
+    /// How the gate routes `<manager> <args>`: the verb it acts on, "flags
+    /// only", or "unverifiable <flag> <value>".
+    fn route(manager: PackageManager, args: &str) -> String {
+        let cmd: Vec<String> = args.split_whitespace().map(String::from).collect();
+        match find_subcommand(manager, &cmd) {
+            Route::Verb(i) => cmd[i].clone(),
+            Route::FlagsOnly => "flags only".to_string(),
+            Route::Ambiguous(f) => format!("unverifiable {} {}", cmd[f], cmd[f + 1]),
+        }
+    }
+
+    #[test]
+    fn npm_and_pnpm_read_true_or_false_after_a_bare_flag_as_its_value() {
+        use PackageManager::*;
+        assert_eq!(route(Npm, "--yes true install x"), "install");
+        assert_eq!(route(Npm, "--yes false install x"), "install");
+        assert_eq!(route(Npm, "--yes true exec x"), "exec");
+        assert_eq!(route(Npm, "--yes true"), "flags only");
+        assert_eq!(route(Pnpm, "--frozen-lockfile true add x"), "add");
+    }
+
+    #[test]
+    fn a_leading_flag_whose_value_could_hide_a_gated_verb_is_unverifiable() {
+        use PackageManager::*;
+        let unverifiable = "unverifiable --package x";
+        assert_eq!(route(Npm, "--package x install y"), unverifiable);
+        assert_eq!(route(Npm, "--package x exec y"), unverifiable);
+        assert_eq!(route(Npm, "--package x ci"), unverifiable);
+        assert_eq!(route(Bun, "--package x install y"), unverifiable);
+        assert_eq!(route(Pnpm, "--package x add y"), unverifiable);
+        // Each unknown flag in a chain may take the word after it.
+        assert_eq!(route(Npm, "--a x --b y install z"), "unverifiable --a x");
+        // bun does not read `true` as a bare flag's value.
+        assert_eq!(
+            route(Bun, "--silent true install x"),
+            "unverifiable --silent true"
+        );
+    }
+
+    #[test]
+    fn leading_flags_that_cannot_hide_a_gated_verb_route_as_before() {
+        use PackageManager::*;
+        assert_eq!(route(Npm, "--loglevel silent install x"), "install");
+        assert_eq!(route(Npm, "--version"), "flags only");
+        assert_eq!(route(Npm, "-- install x"), "install");
+        assert_eq!(route(Npm, "--package=x install y"), "install");
+        // Read as `--silent`'s value, `install` would make `lodash` the verb,
+        // which installs nothing.
+        assert_eq!(route(Npm, "--silent install lodash"), "install");
+        assert_eq!(route(Bun, "--silent true pm bin"), "true");
     }
 }

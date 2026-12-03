@@ -304,7 +304,10 @@ block (fail-closed) unless `--force`. In public mode those same specs are
 noted, not blocked (unless `install_gate_fail_closed` is on, see below), and
 everything else passes through with the package manager's own exit code. The install verb
 is found behind global flags (`npm --loglevel silent install x` is still
-gated). Bare `npm install` (zero specs, project `package.json` found like npm
+gated). A leading flag the gate does not know, followed by a word that
+could be its value and hide an install verb (`npm --package x install y`),
+makes the command unverifiable: write `--package=x` or put the flag after
+the verb. Bare `npm install` (zero specs, project `package.json` found like npm
 finds it — nearest ancestor) is gated too: the full lockfile-resolved tree is
 verdicted, so a vulnerable lockfile blocks. `npm ci` (and aliases) is gated
 from the project lockfile directly.
