@@ -648,7 +648,8 @@ fn find_subcommand(manager: PackageManager, cmd: &[String]) -> Route {
                 || (bool_values && matches!(next, Some("true" | "false"))))
         {
             2
-        } else if bare && !is_npm_boolean(manager, a) && next.is_some_and(|n| !n.starts_with('-')) {
+        } else if bare && !is_boolean_flag(manager, a) && next.is_some_and(|n| !n.starts_with('-'))
+        {
             forks.push(i);
             2
         } else {
@@ -666,54 +667,84 @@ fn find_subcommand(manager: PackageManager, cmd: &[String]) -> Route {
     }
 }
 
-/// npm flags typed Boolean, which never take the next word as a value (`npm -s
-/// run ci` runs the `ci` script). An entry here must never take a value, or the
-/// word after it could hide a gated verb; a missing entry only forks the route.
-fn is_npm_boolean(manager: PackageManager, flag: &str) -> bool {
-    manager == PackageManager::Npm
-        && matches!(
-            flag,
-            "-s" | "--silent"
-                | "-q"
-                | "--quiet"
-                | "-d"
-                | "--verbose"
-                | "-g"
-                | "--global"
-                | "-f"
-                | "--force"
-                | "-y"
-                | "--yes"
-                | "--no-yes"
-                | "-D"
-                | "--save-dev"
-                | "-S"
-                | "--save"
-                | "--no-save"
-                | "-E"
-                | "--save-exact"
-                | "-O"
-                | "--save-optional"
-                | "-P"
-                | "--save-prod"
-                | "-ws"
-                | "--ws"
-                | "--workspaces"
-                | "--include-workspace-root"
-                | "--if-present"
-                | "--ignore-scripts"
-                | "--foreground-scripts"
-                | "--dry-run"
-                | "--offline"
-                | "--prefer-offline"
-                | "--prefer-online"
-                | "--legacy-peer-deps"
-                | "--strict-peer-deps"
-                | "--audit"
-                | "--no-audit"
-                | "--fund"
-                | "--no-fund"
-        )
+/// Flags that never take the next word as a value (`npm -s run ci` runs the
+/// `ci` script). An entry here must never take a value, or the word after it
+/// could hide a gated verb; a missing entry only forks the route.
+fn is_boolean_flag(manager: PackageManager, flag: &str) -> bool {
+    match manager {
+        PackageManager::Npm => is_npm_boolean(flag),
+        // uv's clap parser counts repeated `-q`/`-v` (`-qq`, `-vv`).
+        PackageManager::Uv => {
+            let repeated = |c| flag.len() > 1 && flag[1..].chars().all(|x| x == c);
+            repeated('q')
+                || repeated('v')
+                || matches!(
+                    flag,
+                    "--quiet"
+                        | "--verbose"
+                        | "-n"
+                        | "--no-cache"
+                        | "--offline"
+                        | "--no-progress"
+                        | "--no-config"
+                        | "--system-certs"
+                        | "--native-tls"
+                        | "--preview"
+                        | "--no-preview"
+                        | "--isolated"
+                        | "--managed-python"
+                        | "--no-managed-python"
+                        | "--no-python-downloads"
+                )
+        }
+        _ => false,
+    }
+}
+
+fn is_npm_boolean(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-s" | "--silent"
+            | "-q"
+            | "--quiet"
+            | "-d"
+            | "--verbose"
+            | "-g"
+            | "--global"
+            | "-f"
+            | "--force"
+            | "-y"
+            | "--yes"
+            | "--no-yes"
+            | "-D"
+            | "--save-dev"
+            | "-S"
+            | "--save"
+            | "--no-save"
+            | "-E"
+            | "--save-exact"
+            | "-O"
+            | "--save-optional"
+            | "-P"
+            | "--save-prod"
+            | "-ws"
+            | "--ws"
+            | "--workspaces"
+            | "--include-workspace-root"
+            | "--if-present"
+            | "--ignore-scripts"
+            | "--foreground-scripts"
+            | "--dry-run"
+            | "--offline"
+            | "--prefer-offline"
+            | "--prefer-online"
+            | "--legacy-peer-deps"
+            | "--strict-peer-deps"
+            | "--audit"
+            | "--no-audit"
+            | "--fund"
+            | "--no-fund"
+    )
 }
 
 /// npm's `ci` and its aliases. They install the lockfile as written, so
@@ -726,10 +757,17 @@ fn is_npm_ci(sub: &str) -> bool {
 }
 
 /// Verbs that install or run registry packages: the install verbs, `npm ci`,
-/// and `npm exec`/`npm x`. `find_subcommand` never guesses past one.
+/// `npm exec`/`npm x`, and uv's gated verbs. `find_subcommand` never guesses
+/// past one.
 fn is_gated_verb(manager: PackageManager, sub: &str) -> bool {
-    manager.is_install_subcommand(sub)
-        || (manager == PackageManager::Npm && (is_npm_ci(sub) || matches!(sub, "exec" | "x")))
+    match manager {
+        PackageManager::Npm => {
+            manager.is_install_subcommand(sub) || is_npm_ci(sub) || matches!(sub, "exec" | "x")
+        }
+        // `pip` covers `uv pip install`/`sync`; `install` is uv pip's verb.
+        PackageManager::Uv => matches!(sub, "add" | "sync" | "pip" | "install" | "i"),
+        _ => manager.is_install_subcommand(sub),
+    }
 }
 
 /// Report a `Route::Ambiguous` command as one unverifiable target: it blocks
@@ -1739,6 +1777,14 @@ mod tests {
         assert_eq!(route(Npm, "--package x ci"), unverifiable);
         assert_eq!(route(Bun, "--package x install y"), unverifiable);
         assert_eq!(route(Pnpm, "--package x add y"), unverifiable);
+        assert_eq!(
+            route(Uv, "--python-preference only-system add y"),
+            "unverifiable --python-preference only-system"
+        );
+        assert_eq!(
+            route(Uv, "--python-preference only-system pip install y"),
+            "unverifiable --python-preference only-system"
+        );
         // Each unknown flag in a chain may take the word after it.
         assert_eq!(route(Npm, "--a x --b y install z"), "unverifiable --a x");
         // bun does not read `true` as a bare flag's value.
@@ -1766,5 +1812,10 @@ mod tests {
         assert_eq!(route(Npm, "--if-present run ci"), "run");
         assert_eq!(route(Npm, "-g install x"), "install");
         assert_eq!(route(Npm, "--ws run ci"), "run");
+        // uv booleans, repeated short ones included, never take a value.
+        assert_eq!(route(Uv, "--quiet pip install x"), "pip");
+        assert_eq!(route(Uv, "-qq add x"), "add");
+        assert_eq!(route(Uv, "--color always add x"), "add");
+        assert_eq!(route(Uv, "--offline tree"), "tree");
     }
 }

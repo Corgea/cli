@@ -106,3 +106,46 @@ fn a_leading_flag_that_may_take_the_next_word_warns_in_one_json_document_fail_op
         serde_json::from_slice(&out.stdout).expect("stdout must be exactly one JSON document");
     assert_eq!(report["results"][0]["status"], "skipped", "{report}");
 }
+
+/// uv rejects unknown flags, but a uv value flag the gate does not know
+/// (`--python-preference`) hides `add` or `pip install` the same way.
+#[test]
+fn a_uv_flag_that_may_take_the_next_word_blocks_fail_closed() {
+    for args in [
+        &["--python-preference", "only-system", "add", "oldpkg==1.0.0"][..],
+        &[
+            "--python-preference",
+            "only-system",
+            "pip",
+            "install",
+            "oldpkg==1.0.0",
+        ],
+        &[
+            "pip",
+            "--python-preference",
+            "only-system",
+            "install",
+            "oldpkg==1.0.0",
+        ],
+    ] {
+        let mut h = GateHarness::new()
+            .fake_recorder("uv", 0)
+            .oldpkg_registry()
+            .in_project_dir()
+            .build();
+        h.cmd.env(FAIL_CLOSED_ENV, "1");
+        let out = h.cmd.arg("uv").args(args).output().expect("run corgea");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?}: stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(h.recorded_argv(), None, "{args:?}: uv must not run");
+        assert!(
+            stdout.contains("--python-preference only-system") && stdout.contains("NOT checked"),
+            "{args:?}: stdout: {stdout}"
+        );
+    }
+}
