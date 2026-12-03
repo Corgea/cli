@@ -1755,9 +1755,9 @@ mod tests {
         assert_eq!(route(Npm, "--version"), "flags only");
         assert_eq!(route(Npm, "-- install x"), "install");
         assert_eq!(route(Npm, "--package=x install y"), "install");
-        // Read as `--silent`'s value, `install` would make `lodash` the verb,
+        // Read as `--unknown`'s value, `install` would make `lodash` the verb,
         // which installs nothing.
-        assert_eq!(route(Npm, "--silent install lodash"), "install");
+        assert_eq!(route(Npm, "--unknown install lodash"), "install");
         assert_eq!(route(Bun, "--silent true pm bin"), "true");
         // npm booleans never take the next word, so a script named like a
         // gated verb still runs.
