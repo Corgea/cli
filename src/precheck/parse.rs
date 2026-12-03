@@ -1030,7 +1030,7 @@ pub struct ExecTargets {
 /// `true`, `false` or `null`.
 const EXEC_SWITCHES: &str = "-y --yes -q --quiet -s --silent --verbose -d -dd -ddd -v --version -h --help -f --force -g --global --ws --workspaces --include-workspace-root --prefer-online --ignore-scripts --legacy-peer-deps --foreground-scripts --json --parseable --dry-run --no-install";
 /// Value flags that pick the registry or the version npm resolves.
-const EXEC_REGISTRY_FLAGS: &str = "--registry --tag --before --userconfig --globalconfig";
+const EXEC_REGISTRY_FLAGS: &str = "--registry --tag --before";
 const EXEC_VALUE_FLAGS: &str = "-c --call --loglevel";
 
 fn listed(list: &str, flag: &str) -> bool {
@@ -1169,6 +1169,8 @@ mod tests {
             (true, &["--prefix", "/tmp/evil", "pkg"]),
             (true, &["--offline", "--cache=c", "pkg"]),
             (false, &["--prefer-offline", "pkg"]),
+            (true, &["--userconfig", "rc", "pkg"]),
+            (false, &["--globalconfig=rc", "pkg"]),
         ] {
             assert!(parse_exec_args(&strings(args), npx).is_err(), "{args:?}");
         }

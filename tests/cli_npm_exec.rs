@@ -165,14 +165,4 @@ fn flags_that_pick_the_registry_reach_the_tree_pass() {
     assert_eq!(out.status.code(), Some(NPX_EXIT), "{out:?}");
     let seen = std::fs::read_to_string(&dry_run).expect("tree pass ran");
     assert!(seen.contains(&format!("{scoped} oldpkg@1.0.0")), "{seen}");
-
-    let (h, _) = harness(HashMap::new());
-    let mut h = h.build();
-    let args = ["npx", "--userconfig", "rc", "oldpkg@1.0.0"];
-    let out = h.cmd.args(args).output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("transitive dependencies not checked"),
-        "{stderr}"
-    );
 }
