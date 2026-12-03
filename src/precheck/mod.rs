@@ -682,6 +682,12 @@ fn is_boolean_flag(manager: PackageManager, flag: &str) -> bool {
                     flag,
                     "--quiet"
                         | "--verbose"
+                        | "--no-color"
+                        | "--show-settings"
+                        | "--no-system-certs"
+                        | "--no-native-tls"
+                        | "--no-offline"
+                        | "--allow-python-downloads"
                         | "-n"
                         | "--no-cache"
                         | "--offline"
@@ -786,7 +792,7 @@ fn run_ambiguous_route(
         display: shown,
         kind: TargetKind::Unverifiable {
             reason: format!(
-                "{bin} may read `{flag} {value}` as a flag and its value, so the command was NOT checked. Write it as {flag}={value} or put the flag after the subcommand"
+                "{bin} may read `{flag} {value}` as a flag and its value, so the command was NOT checked. If {flag} takes a value, write {flag}={value}; otherwise put the flag after the subcommand"
             ),
         },
     };
@@ -1817,5 +1823,7 @@ mod tests {
         assert_eq!(route(Uv, "-qq add x"), "add");
         assert_eq!(route(Uv, "--color always add x"), "add");
         assert_eq!(route(Uv, "--offline tree"), "tree");
+        assert_eq!(route(Uv, "--no-color pip install x"), "pip");
+        assert_eq!(route(Uv, "--show-settings pip sync r.txt"), "pip");
     }
 }
