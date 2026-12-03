@@ -1197,15 +1197,7 @@ fn run_tree_pass(
         .verdict
         .as_ref()
         .expect("tree pass requires verdict config");
-    let (jobs, unverifiable): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|p| p.source.is_none());
-    let mut results = verdict::verdict_pool(jobs, cfg, manager);
-    results.extend(unverifiable.into_iter().map(|p| {
-        let reason = format!(
-            "resolved from {}, not the npm registry",
-            p.source.as_deref().unwrap_or_default()
-        );
-        (p, VerdictStatus::Unverifiable(reason))
-    }));
+    let results = verdict::verdict_pool(jobs, cfg, manager);
     let transitive = verdict::apply_verdicts(manager, results, outcomes, &direct_deps);
     TreeReport::Full {
         resolved_count,
