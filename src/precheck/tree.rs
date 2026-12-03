@@ -767,12 +767,7 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
                 v.to_string()
             }
             Some(v) => format!("{v} from {}", redact_credentials(registry)),
-            None if ["workspace:", "link:", "file:"]
-                .iter()
-                .any(|p| resolution.starts_with(p)) =>
-            {
-                continue;
-            }
+            None if resolution.starts_with("workspace:") => continue,
             None if is_npm_alias(resolution) => resolution.to_string(),
             None => redact_credentials(resolution),
         };
@@ -1218,7 +1213,7 @@ mod tests {
     }"#;
 
     #[test]
-    fn parse_bun_lockfile_keeps_registry_packages_only() {
+    fn parse_bun_lockfile_skips_only_workspace_rows() {
         let mut pkgs = parse_bun_lockfile(BUN_LOCK).expect("parse bun.lock");
         pkgs.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
         assert_eq!(
@@ -1227,6 +1222,7 @@ mod tests {
                 pkg("@types/ms", "0.7.34"),
                 pkg("debug", "4.3.4"),
                 pkg("left-pad", "1.3.0"),
+                pkg("loc", "file:local"),
                 pkg("ms", "2.0.0"),
                 pkg("ms", "2.1.2"),
                 pkg("ms", "2.1.3"),
