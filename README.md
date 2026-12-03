@@ -191,6 +191,10 @@ corgea pip --force install <pkg>       # print findings but install anyway
 corgea pip list                        # non-install subcommands pass straight through
 ```
 
+`corgea npx <pkg>` and `corgea npm exec <pkg>` check the package npx would fetch, and its
+dependencies, before it downloads or runs. An argv npm could read another way, such as one
+with an unknown flag, is not checked: write it as `npx --package=<pkg> -- <cmd>`.
+
 `corgea pip install`, `corgea npm install`, and `corgea bun add` resolve the **full would-install
 set** (named + transitive) via a safe dry-run, so a vulnerable *transitive*
 dependency blocks too. Blocked findings steer to the fix: each advisory shows
@@ -209,8 +213,8 @@ unverifiable packages, resolution errors, and lookup failures then fail closed
 `CORGEA_INSTALL_GATE_FAIL_CLOSED=1`); it does not change where a token is sent. Wrapper flags (`--force`, `--json`) go between
 the manager and its command: `corgea npm --force install <pkg>`.
 
-To gate plain `npm install` without typing `corgea`, run `corgea shims install`
-(zsh, bash or fish; interactive shells only). `command npm` skips the gate once;
+To gate plain `npm install` and `npx` without typing `corgea`, run `corgea shims install`
+(zsh, bash or fish; interactive shells only). `command npm` or `command npx` skips the gate once;
 `corgea shims uninstall` removes it.
 
 See [the CLI docs](https://docs.corgea.app/cli) for the full flag and exit-code reference.

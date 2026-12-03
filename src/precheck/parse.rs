@@ -1014,10 +1014,194 @@ pub(super) fn pypi_name_part(spec: &str) -> &str {
     spec[..cut].trim()
 }
 
+/// What `npm exec` fetches for an argv `parse_exec_args` accepts.
+#[derive(Debug, Default, PartialEq)]
+pub struct ExecTargets {
+    /// The `--package` specs, or else the command.
+    pub specs: Vec<String>,
+    /// `--key=value` for each flag that picks the registry or the version.
+    pub registry_flags: Vec<String>,
+    /// The argv as `npm exec` reads it: npx's `-p` is `--package`, and `--`
+    /// precedes its command.
+    pub argv: Vec<String>,
+}
+
+/// npm switches that never take the next token as a value, unless it is
+/// `true`, `false` or `null`.
+const EXEC_SWITCHES: &str = "-y --yes -q --quiet -s --silent --verbose -d -dd -ddd -v --version -h --help -g --global --ws --workspaces --include-workspace-root --prefer-online --ignore-scripts --foreground-scripts --json --parseable --dry-run --no-install";
+/// Value flags that pick the registry or the version npm resolves.
+const EXEC_REGISTRY_FLAGS: &str = "--registry --tag --before";
+const EXEC_VALUE_FLAGS: &str = "-c --call --loglevel";
+
+fn listed(list: &str, flag: &str) -> bool {
+    list.split(' ').any(|k| k == flag)
+}
+
+/// Reads an argv that npm and npx read only one way, or names the first token
+/// outside it. Before the command: switches, `--`, and value flags whose value
+/// is neither empty nor dash-led, as `--k=v` or `--k v` (a scope registry only
+/// as `--@scope:registry=v`). npm exec reads flags after the command too.
+pub fn parse_exec_args(args: &[String], npx: bool) -> Result<ExecTargets, String> {
+    let mut out = ExecTargets::default();
+    let mut command = None;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if a == "--" || !a.starts_with('-') {
+            let at = i + usize::from(a == "--");
+            if let (None, Some(c)) = (&command, args.get(at)) {
+                if c.is_empty() || c.starts_with('-') || c.contains(char::is_whitespace) {
+                    return Err(c.clone());
+                }
+                command = Some(c.clone());
+            }
+            if npx || a == "--" {
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+            _ => (a.as_str(), None),
+        };
+        if inline.is_none() && listed(EXEC_SWITCHES, flag) {
+            match args.get(i).map(String::as_str) {
+                Some("true" | "false" | "null") => return Err(a.clone()),
+                _ => continue,
+            }
+        }
+        let package = flag == "--package" || (npx && flag == "-p");
+        let scope_registry = flag.starts_with("--@") && flag.ends_with(":registry");
+        let registry = (scope_registry && inline.is_some()) || listed(EXEC_REGISTRY_FLAGS, flag);
+        if !package && !registry && !listed(EXEC_VALUE_FLAGS, flag) {
+            return Err(a.clone());
+        }
+        let value = inline.unwrap_or_else(|| args.get(i).map_or("", String::as_str));
+        i += usize::from(inline.is_none());
+        let spaced = (package || value.trim() != value) && value.contains(char::is_whitespace);
+        if value.is_empty() || value.starts_with('-') || spaced {
+            return Err(a.clone());
+        }
+        if package {
+            out.specs.push(value.to_string());
+        }
+        if registry {
+            out.registry_flags.push(format!("{flag}={value}"));
+        }
+    }
+    if out.specs.is_empty() {
+        out.specs.extend(command);
+    }
+    out.argv = args.to_vec();
+    if npx {
+        for a in out.argv[..i].iter_mut().filter(|a| *a == "-p") {
+            *a = "--package".to_string();
+        }
+        if args.get(i).is_some_and(|a| a != "--") {
+            out.argv.insert(i, "--".to_string());
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn exec_grammar_reads_ordinary_usage_as_npm_does() {
+        for (npx, args, specs) in [
+            (true, &["pkg"][..], &["pkg"][..]),
+            (true, &["pkg@1.2.3", "arg", "--flag"], &["pkg@1.2.3"]),
+            (true, &["-y", "pkg"], &["pkg"]),
+            (true, &["-p", "a", "-p", "b", "cmd"], &["a", "b"]),
+            (true, &["--package=a", "cmd"], &["a"]),
+            (true, &["-c", "eslint ."], &[]),
+            (true, &["--registry=https://r", "pkg"], &["pkg"]),
+            (true, &["cmd", "--package=a"], &["cmd"]),
+            (false, &["--", "pkg"], &["pkg"]),
+            (false, &["--package=a", "--", "cmd"], &["a"]),
+            (false, &["cmd", "--package", "a", "arg"], &["a"]),
+            (
+                false,
+                &["--tag", "beta", "--yes", "pkg", "--", "--package=x"],
+                &["pkg"],
+            ),
+        ] {
+            let specs = Ok(strings(specs));
+            assert_eq!(
+                parse_exec_args(&strings(args), npx).map(|t| t.specs),
+                specs,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_grammar_rejects_any_argv_npm_could_read_another_way() {
+        for (npx, args) in [
+            (true, &["--tag", "-", "lodash@4.17.20"][..]),
+            (
+                false,
+                &["--no-browser", "--package=semver@1.0.0", "lodash@4.17.20"],
+            ),
+            (false, &["--yes", "null", "semver@5.7.1", "1.2.3"]),
+            (true, &["-y", "true", "pkg"]),
+            (true, &["--reg", "https://r", "pkg"]),
+            (true, &["--package=", "pkg"]),
+            (true, &["-", "pkg"]),
+            (true, &["---", "pkg"]),
+            (true, &["--yes=pkg"]),
+            (true, &["-c", "", "pkg"]),
+            (true, &["--@a:registry", "https://r", "pkg"]),
+            (true, &["--package"]),
+            (true, &[""]),
+            (false, &[" pkg"]),
+            (true, &["-p", "a\t", "cmd"]),
+            (false, &["--", "-y"]),
+            (false, &["-p", "pkg"]),
+            (false, &["cmd", "--fix"]),
+            (true, &["--prefix", "/tmp/evil", "pkg"]),
+            (true, &["--offline", "--cache=c", "pkg"]),
+            (false, &["--prefer-offline", "pkg"]),
+            (true, &["--userconfig", "rc", "pkg"]),
+            (false, &["--globalconfig=rc", "pkg"]),
+            (true, &["--legacy-peer-deps", "pkg"]),
+            (false, &["-f", "pkg"]),
+            (true, &["--force", "pkg"]),
+            (true, &["-p", "safe evil", "cmd"]),
+            (false, &["safe evil"]),
+        ] {
+            assert!(parse_exec_args(&strings(args), npx).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn exec_grammar_gives_the_npm_exec_argv_and_registry_flags() {
+        let npx = strings(&["-y", "-p", "a", "--tag", "t", "cmd", "-p"]);
+        let exec = strings(&["-y", "--package", "a", "--tag", "t", "--", "cmd", "-p"]);
+        assert_eq!(parse_exec_args(&npx, true).unwrap().argv, exec);
+        let args = strings(&["--", "cmd", "-y"]);
+        assert_eq!(parse_exec_args(&args, true).unwrap().argv, args);
+        let args = strings(&[
+            "--@a:registry=https://r",
+            "--loglevel",
+            "warn",
+            "--before",
+            "b",
+            "x",
+        ]);
+        assert_eq!(
+            parse_exec_args(&args, false).unwrap().registry_flags,
+            strings(&["--@a:registry=https://r", "--before=b"])
+        );
+    }
 
     #[test]
     fn extracts_npm_positionals_skipping_flags() {

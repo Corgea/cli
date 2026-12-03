@@ -309,6 +309,25 @@ finds it — nearest ancestor) is gated too: the full lockfile-resolved tree is
 verdicted, so a vulnerable lockfile blocks. `npm ci` (and aliases) is gated
 from the project lockfile directly.
 
+`corgea npm exec` (`x`) and `corgea npx` gate what npm would fetch before it
+runs: the `--package`/`-p` specs, or else the command spec itself. Each is
+checked like `npm install -g <spec>`, transitive dependencies included, so a
+flagged package blocks before anything downloads or runs; a clean one runs
+npx with its arguments untouched. `--tag`, `--before` and `--registry` carry
+into the check, as does `--@scope:registry=<url>`. A command npm finds already installed runs
+that copy without a fetch; the gate checks its registry version, not that
+copy. Only `--call`/`-c` with no `--package` fetches nothing and runs
+unchecked. Git, URL and path specs are unverifiable and block when the gate
+fails closed.
+
+The gate reads only spellings that npm reads one way. Before the command, and
+after it for npm exec, each token is `--`, a common switch such as `-y`, or
+`--package`, npx's `-p`, `-c`, `--call` or a registry, tag or log flag
+with a value that is not empty, dash-led or space-padded (a package spec or the
+command name holds no whitespace; a `-c` value may). Any other argv is
+unverifiable: unchecked, blocked when the gate fails closed, else run with a
+warning. Write it as `npx --package=<pkg> -- <cmd>` to have it checked.
+
 The vuln check covers the **full would-install set** where the manager has a
 safe resolver, not just the named targets: `pip` and `npm` resolve the
 complete tree (named + transitive) via a safe dry-run
@@ -411,10 +430,10 @@ testing: `CORGEA_PYPI_REGISTRY`, `CORGEA_NPM_REGISTRY`, `CORGEA_VULN_API_URL`.
 #### Gate plain npm and pip (`corgea shims install|uninstall`)
 
 `corgea shims install [--shell zsh|bash|fish]` adds shell functions to your rc
-file so plain `npm`, `bun`, `yarn`, `pnpm`, `pip`, `pip3` and `uv` run through the
+file so plain `npm`, `npx`, `bun`, `yarn`, `pnpm`, `pip`, `pip3` and `uv` run through the
 gate (`npm install x` runs `corgea npm -- install x`), even after `nvm use`,
 pyenv or corepack reorder PATH. Flags after `npm` belong to npm: bypass the
-gate with `corgea npm --force install x`, or skip it with `command npm`.
+gate with `corgea npm --force install x`, or skip it with `command npm` or `command npx`.
 `corgea shims uninstall` removes them. Interactive shells only: scripts, CI,
 `sudo` and `python -m pip` stay ungated. Windows is not supported.
 

@@ -42,15 +42,18 @@ pub enum Shell {
     Fish,
 }
 
-fn shims() -> impl Iterator<Item = (&'static str, &'static str)> {
+fn shims() -> impl Iterator<Item = (&'static str, &'static str, PackageManager)> {
     PackageManager::ALL
         .iter()
-        .map(|m| (m.binary_name(), m.binary_name()))
-        .chain([("pip3", "pip")])
+        .map(|&m| (m.binary_name(), m.binary_name(), m))
+        .chain([
+            ("pip3", "pip", PackageManager::Pip),
+            ("npx", "npx", PackageManager::Npm),
+        ])
 }
 
 pub fn is_shim_for(command: &str, manager: PackageManager) -> bool {
-    shims().any(|(typed, sub)| typed == command && sub == manager.binary_name())
+    shims().any(|(typed, _, m)| typed == command && m == manager)
 }
 
 pub fn install(shell: Option<Shell>) -> Result<String, String> {
@@ -74,7 +77,7 @@ pub fn install(shell: Option<Shell>) -> Result<String, String> {
     }
     write(&file, &content)?;
     let names = shims()
-        .map(|(command, _)| command)
+        .map(|(command, _, _)| command)
         .collect::<Vec<_>>()
         .join(", ");
     let mut message = format!("Added corgea shims for {names} to {}.", file.display());
@@ -176,7 +179,7 @@ fn functions(shell: Shell, exe: &str) -> String {
         ),
     };
     let mut text = HEADER.to_string() + &helper.replace("{warn}", WARN).replace("{exe}", &exe);
-    text.extend(shims().map(|(typed, subcommand)| line(typed, subcommand)));
+    text.extend(shims().map(|(typed, subcommand, _)| line(typed, subcommand)));
     text
 }
 
