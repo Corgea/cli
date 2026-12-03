@@ -63,20 +63,24 @@ fn a_true_after_a_leading_flag_is_its_value_so_the_install_is_checked() {
 
 #[test]
 fn a_leading_flag_that_may_take_the_next_word_blocks_fail_closed() {
-    for verb in ["install", "exec"] {
-        let (out, argv) = run_npm(&["--package", "x", verb, "oldpkg"], true);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{verb}: stderr: {stderr}");
-        assert_eq!(argv, None, "{verb}: npm must not run");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("--package x") && stdout.contains("NOT checked"),
-            "{verb}: stdout: {stdout}"
-        );
-        assert!(
-            stderr.contains(&format!("corgea npm --force --package x {verb} oldpkg")),
-            "{verb}: the bypass hint must keep the typed order: {stderr}"
-        );
+    // npm gives `--package` the next token even when it looks like a flag.
+    for value in ["x", "--registry"] {
+        for verb in ["install", "exec"] {
+            let args = ["--package", value, verb, "oldpkg"];
+            let (out, argv) = run_npm(&args, true);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+            assert_eq!(argv, None, "{args:?}: npm must not run");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains(&format!("--package {value}")) && stdout.contains("NOT checked"),
+                "{args:?}: stdout: {stdout}"
+            );
+            assert!(
+                stderr.contains(&format!("corgea npm --force {}", args.join(" "))),
+                "{args:?}: the bypass hint must keep the typed order: {stderr}"
+            );
+        }
     }
 }
 

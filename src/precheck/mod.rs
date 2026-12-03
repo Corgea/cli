@@ -616,144 +616,108 @@ enum Route {
     /// No subcommand at all (`npm --version`).
     FlagsOnly,
     Verb(usize),
-    /// The bare flag at this index may take the next word as its value, and
+    /// The bare flag at this index may take the next token as its value, and
     /// read that way `cmd` names a different gated verb.
     Ambiguous(usize),
 }
 
-/// Find the verb behind any leading flags. Flags that `takes_value` knows
-/// skip their value (`npm --loglevel silent install x` routes on `install`),
-/// and npm and pnpm read `true`/`false` after any bare flag as its value.
-/// Any other bare flag followed by a word forks the reading: the word is the
-/// verb, or it is the flag's value and the walk goes on after it. The gate
-/// routes on the first fork's word, so a later reading that names a gated
-/// verb would run that verb unchecked: the route is `Ambiguous`.
+/// Find the verb behind any leading flags. The gate routes on the reading
+/// where flags `takes_value` knows take their value (`npm --loglevel silent
+/// install x` routes on `install`) and other flags take none. npm and pnpm
+/// read `true`/`false` after any bare flag as its value. A flag the gate does
+/// not know, or a known one before a dash token, forks the reading: npm hands
+/// path, url and array flags the next token even when it looks like a flag.
+/// If another reading names a gated verb, that verb would run unchecked: the
+/// route is `Ambiguous`.
 fn find_subcommand(manager: PackageManager, cmd: &[String]) -> Route {
     let bool_values = matches!(manager, PackageManager::Npm | PackageManager::Pnpm);
-    let mut forks = Vec::new();
-    let mut i = 0;
-    // The verb when every fork's word is read as a value.
-    let end = loop {
-        let Some(a) = cmd.get(i) else { break None };
-        if a == "--" {
-            break (i + 1 < cmd.len()).then_some(i + 1);
-        }
-        if !a.starts_with('-') {
-            break Some(i);
-        }
+    // Where the walk goes from flag `i`: (the routed reading, the other one).
+    let step = |i: usize| -> (usize, usize) {
+        let a = &cmd[i];
         let next = cmd.get(i + 1).map(String::as_str);
-        let bare = !a.contains('=');
-        i += if bare
-            && (parse::takes_value(manager, a)
-                || (bool_values && matches!(next, Some("true" | "false"))))
-        {
-            2
-        } else if bare && !is_boolean_flag(manager, a) && next.is_some_and(|n| !n.starts_with('-'))
-        {
-            forks.push(i);
-            2
-        } else {
-            1
+        let Some(next) = next.filter(|_| !a.contains('=')) else {
+            return (i + 1, i + 1);
         };
+        if bool_values && matches!(next, "true" | "false") {
+            (i + 2, i + 2)
+        } else if parse::takes_value(manager, a) {
+            (i + 2, if next.starts_with('-') { i + 1 } else { i + 2 })
+        } else if is_boolean_flag(manager, a) {
+            (i + 1, i + 1)
+        } else {
+            (i + 1, i + 2)
+        }
     };
-    let Some(&first) = forks.first() else {
-        return end.map_or(Route::FlagsOnly, Route::Verb);
+    let verb_at = |i: usize| match cmd.get(i) {
+        None => Some(None),
+        Some(a) if a == "--" => Some((i + 1 < cmd.len()).then_some(i + 1)),
+        Some(a) if !a.starts_with('-') => Some(Some(i)),
+        Some(_) => None,
     };
-    let mut other_readings = forks[1..].iter().map(|f| f + 1).chain(end);
-    if other_readings.any(|v| is_gated_verb(manager, &cmd[v])) {
-        Route::Ambiguous(first)
-    } else {
-        Route::Verb(first + 1)
+    let (mut i, mut fork) = (0, None);
+    let routed = loop {
+        if let Some(v) = verb_at(i) {
+            break v;
+        }
+        let (routed, other) = step(i);
+        if routed != other && fork.is_none() {
+            fork = Some(i);
+        }
+        i = routed;
+    };
+    let Some(fork) = fork else {
+        return routed.map_or(Route::FlagsOnly, Route::Verb);
+    };
+    // Every reading, each position visited once.
+    let mut seen = vec![false; cmd.len() + 1];
+    let mut todo = vec![fork];
+    while let Some(i) = todo.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        match verb_at(i) {
+            Some(Some(v)) if Some(v) != routed && is_gated_verb(manager, &cmd[v]) => {
+                return Route::Ambiguous(fork);
+            }
+            Some(_) => {}
+            None => {
+                let (routed, other) = step(i);
+                todo.extend([routed, other]);
+            }
+        }
     }
+    routed.map_or(Route::FlagsOnly, Route::Verb)
 }
 
-/// Flags that never take the next word as a value (`npm -s run ci` runs the
-/// `ci` script). An entry here must never take a value, or the word after it
+/// Flags that never take the next token as a value (`npm -s run ci` runs the
+/// `ci` script). An entry here must never take a value, or the token after it
 /// could hide a gated verb; a missing entry only forks the route.
 fn is_boolean_flag(manager: PackageManager, flag: &str) -> bool {
-    match manager {
-        PackageManager::Npm => is_npm_boolean(flag),
+    let list = match manager {
+        PackageManager::Npm => NPM_BOOLEANS,
         // uv's clap parser counts repeated `-q`/`-v` (`-qq`, `-vv`).
-        PackageManager::Uv => {
-            let repeated = |c| flag.len() > 1 && flag[1..].chars().all(|x| x == c);
-            repeated('q')
-                || repeated('v')
-                || matches!(
-                    flag,
-                    "--quiet"
-                        | "--verbose"
-                        | "--no-color"
-                        | "--show-settings"
-                        | "--no-system-certs"
-                        | "--no-native-tls"
-                        | "--no-offline"
-                        | "--allow-python-downloads"
-                        | "-n"
-                        | "--no-cache"
-                        | "--no-cache-dir"
-                        | "--no-installer-metadata"
-                        | "--offline"
-                        | "--no-progress"
-                        | "--no-config"
-                        | "--system-certs"
-                        | "--native-tls"
-                        | "--preview"
-                        | "--no-preview"
-                        | "--isolated"
-                        | "--managed-python"
-                        | "--no-managed-python"
-                        | "--no-python-downloads"
-                )
+        PackageManager::Uv if flag.len() > 1 && flag[1..].chars().all(|c| c == 'q' || c == 'v') => {
+            return true;
         }
-        _ => false,
-    }
+        PackageManager::Uv => UV_BOOLEANS,
+        _ => return false,
+    };
+    list.split_whitespace().any(|f| f == flag)
 }
 
-fn is_npm_boolean(flag: &str) -> bool {
-    matches!(
-        flag,
-        "-s" | "--silent"
-            | "-q"
-            | "--quiet"
-            | "-d"
-            | "--verbose"
-            | "-g"
-            | "--global"
-            | "-f"
-            | "--force"
-            | "-y"
-            | "--yes"
-            | "--no-yes"
-            | "-D"
-            | "--save-dev"
-            | "-S"
-            | "--save"
-            | "--no-save"
-            | "-E"
-            | "--save-exact"
-            | "-O"
-            | "--save-optional"
-            | "-P"
-            | "--save-prod"
-            | "-ws"
-            | "--ws"
-            | "--workspaces"
-            | "--include-workspace-root"
-            | "--if-present"
-            | "--ignore-scripts"
-            | "--foreground-scripts"
-            | "--dry-run"
-            | "--offline"
-            | "--prefer-offline"
-            | "--prefer-online"
-            | "--legacy-peer-deps"
-            | "--strict-peer-deps"
-            | "--audit"
-            | "--no-audit"
-            | "--fund"
-            | "--no-fund"
-    )
-}
+const NPM_BOOLEANS: &str = "-s --silent -q --quiet -d --verbose -g --global -f --force -y --yes \
+    --no-yes -D --save-dev -S --save --no-save -E --save-exact -O \
+    --save-optional -P --save-prod -ws --ws --workspaces \
+    --include-workspace-root --if-present --ignore-scripts \
+    --foreground-scripts --dry-run --offline --prefer-offline \
+    --prefer-online --legacy-peer-deps --strict-peer-deps --audit \
+    --no-audit --fund --no-fund";
+
+const UV_BOOLEANS: &str = "--quiet --verbose --no-color --show-settings --no-system-certs \
+    --no-native-tls --no-offline --allow-python-downloads -n --no-cache \
+    --no-cache-dir --no-installer-metadata --offline --no-progress \
+    --no-config --system-certs --native-tls --preview --no-preview \
+    --isolated --managed-python --no-managed-python --no-python-downloads";
 
 /// npm's `ci` and its aliases. They install the lockfile as written, so
 /// `run_install` gates them apart from `is_install_subcommand`.
@@ -1793,6 +1757,12 @@ mod tests {
             route(Uv, "--python-preference only-system pip install y"),
             "unverifiable --python-preference only-system"
         );
+        // npm gives a path/url/array flag the next token even when it looks
+        // like a flag; a known value flag may then take the verb.
+        assert_eq!(
+            route(Npm, "--package --registry install x"),
+            "unverifiable --package --registry"
+        );
         // Each unknown flag in a chain may take the word after it.
         assert_eq!(route(Npm, "--a x --b y install z"), "unverifiable --a x");
         // bun does not read `true` as a bare flag's value.
@@ -1826,6 +1796,9 @@ mod tests {
         assert_eq!(route(Uv, "--color always add x"), "add");
         assert_eq!(route(Uv, "--offline tree"), "tree");
         assert_eq!(route(Uv, "--no-color pip install x"), "pip");
+        // Every reading lands on the same verb.
+        assert_eq!(route(Npm, "--unknown -g install x"), "install");
+        assert_eq!(route(Uv, "--python-preference --quiet add x"), "add");
         assert_eq!(route(Uv, "--no-installer-metadata pip install x"), "pip");
         assert_eq!(route(Uv, "--no-cache-dir pip install x"), "pip");
         assert_eq!(route(Uv, "--show-settings pip sync r.txt"), "pip");
