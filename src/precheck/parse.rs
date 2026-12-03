@@ -1049,7 +1049,7 @@ pub fn parse_exec_args(args: &[String], npx: bool) -> Result<ExecTargets, String
         if a == "--" || !a.starts_with('-') {
             let at = i + usize::from(a == "--");
             if let (None, Some(c)) = (&command, args.get(at)) {
-                if c.is_empty() || c.starts_with('-') || c.trim() != c {
+                if c.is_empty() || c.starts_with('-') || c.contains(char::is_whitespace) {
                     return Err(c.clone());
                 }
                 command = Some(c.clone());
@@ -1079,7 +1079,8 @@ pub fn parse_exec_args(args: &[String], npx: bool) -> Result<ExecTargets, String
         }
         let value = inline.unwrap_or_else(|| args.get(i).map_or("", String::as_str));
         i += usize::from(inline.is_none());
-        if value.is_empty() || value.starts_with('-') || value.trim() != value {
+        let spaced = (package || value.trim() != value) && value.contains(char::is_whitespace);
+        if value.is_empty() || value.starts_with('-') || spaced {
             return Err(a.clone());
         }
         if package {
@@ -1174,6 +1175,8 @@ mod tests {
             (true, &["--legacy-peer-deps", "pkg"]),
             (false, &["-f", "pkg"]),
             (true, &["--force", "pkg"]),
+            (true, &["-p", "safe evil", "cmd"]),
+            (false, &["safe evil"]),
         ] {
             assert!(parse_exec_args(&strings(args), npx).is_err(), "{args:?}");
         }

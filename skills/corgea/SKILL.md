@@ -323,7 +323,8 @@ fails closed.
 The gate reads only spellings that npm reads one way. Before the command, and
 after it for npm exec, each token is `--`, a common switch such as `-y`, or
 `--package`, npx's `-p`, `-c`, `--call` or a registry, tag or log flag
-with a value that is not empty, dash-led or space-padded. Any other argv is
+with a value that is not empty, dash-led or space-padded (a package spec or the
+command name holds no whitespace; a `-c` value may). Any other argv is
 unverifiable: unchecked, blocked when the gate fails closed, else run with a
 warning. Write it as `npx --package=<pkg> -- <cmd>` to have it checked.
 
