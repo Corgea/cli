@@ -510,3 +510,4 @@ corgea scan --out-format sarif --out-file report.sarif --sbom bom.json  # SARIF 
 - **"token invalid" or authentication errors**: The user needs to authenticate with Corgea. Ask them to run `corgea login` (browser OAuth) or `corgea login <API_TOKEN>` to set up credentials. For single-tenant instances, use `corgea login --url https://<instance>.corgea.app <TOKEN>`. Tokens can also be set via the `CORGEA_API_TOKEN` environment variable.
 - **Third-party scanner not found**: `semgrep` or `snyk` must be installed and on `PATH`.
 - **Upload failures**: The CLI retries 3 times per file. Check file paths and permissions.
+- **`corgea scan` upload stops partway with "Failed to send request"**: The archive goes up in 50 MB chunks and each has 150 seconds to arrive, which a slow connection or VPN can miss. Set `CORGEA_UPLOAD_CHUNK_SIZE_MB` to a whole number from 1 to 50 (for example `CORGEA_UPLOAD_CHUNK_SIZE_MB=10 corgea scan`) to send smaller chunks.

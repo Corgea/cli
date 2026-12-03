@@ -19,7 +19,13 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-const CHUNK_SIZE: usize = 50 * 1024 * 1024; // 50 MB
+const BYTES_PER_MB: usize = 1024 * 1024;
+/// Largest archive chunk one request carries, and the default.
+const MAX_UPLOAD_CHUNK_MB: usize = 50;
+/// Lowers the archive chunk size, in whole MB. Each chunk has to arrive within
+/// `REQUEST_TIMEOUT`, so on a slow link a 50 MB chunk times out on every
+/// attempt where a smaller one gets through.
+const UPLOAD_CHUNK_SIZE_ENV: &str = "CORGEA_UPLOAD_CHUNK_SIZE_MB";
 const API_BASE: &str = "/api/v1";
 const DIRTY_TRUE: &str = "true";
 const DIRTY_FALSE: &str = "false";
@@ -272,8 +278,8 @@ pub fn is_transient_error(status: StatusCode) -> bool {
 ///   again, because every write the CLI sends creates something.
 ///   `POST /start-scan` mints a transfer, `POST /scan-upload` takes a whole
 ///   report, and the archive `PATCH` that fills the last of `Upload-Length` is
-///   the one that answers with `scan_id` — on an archive under `CHUNK_SIZE`,
-///   the only chunk. Re-sending one of those does not finish the first scan,
+///   the one that answers with `scan_id` — on an archive no larger than one
+///   chunk, the only chunk. Re-sending one of those does not finish the first scan,
 ///   it starts a second.
 fn should_retry(status: StatusCode, method: &Method) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || (is_gateway_error(status) && method.is_safe())
@@ -593,12 +599,49 @@ pub fn uploaded_scan_configs(scan_type: Option<&str>) -> Option<String> {
     Some(scan_configs.join(","))
 }
 
+/// Bytes per archive chunk, from the value of `CORGEA_UPLOAD_CHUNK_SIZE_MB`.
+///
+/// The value can only lower the size: the default is also the ceiling, since a
+/// larger request is not known to pass the proxies in front of the API. A
+/// value outside 1..=50 is reported and the default used, so a typo does not
+/// fail the scan.
+fn upload_chunk_size(configured_mb: Option<&str>) -> usize {
+    let default = MAX_UPLOAD_CHUNK_MB * BYTES_PER_MB;
+    let Some(value) = configured_mb else {
+        return default;
+    };
+    match value.trim().parse::<usize>() {
+        Ok(mb) if (1..=MAX_UPLOAD_CHUNK_MB).contains(&mb) => {
+            debug(&format!("Uploading the scan archive in {mb} MB chunks"));
+            mb * BYTES_PER_MB
+        }
+        _ => {
+            log::warn!(
+                "Ignoring {UPLOAD_CHUNK_SIZE_ENV}='{value}': expected a whole number of MB from 1 to {MAX_UPLOAD_CHUNK_MB}. Using {MAX_UPLOAD_CHUNK_MB} MB."
+            );
+            default
+        }
+    }
+}
+
 pub fn upload_zip(
     file_path: &str,
     url: &str,
     project_name: &str,
     repo_info: Option<utils::generic::RepoInfo>,
     options: UploadOptions,
+) -> Result<UploadZipResult, Box<dyn std::error::Error>> {
+    let chunk_size = upload_chunk_size(std::env::var(UPLOAD_CHUNK_SIZE_ENV).ok().as_deref());
+    upload_zip_in_chunks(file_path, url, project_name, repo_info, options, chunk_size)
+}
+
+fn upload_zip_in_chunks(
+    file_path: &str,
+    url: &str,
+    project_name: &str,
+    repo_info: Option<utils::generic::RepoInfo>,
+    options: UploadOptions,
+    chunk_size: usize,
 ) -> Result<UploadZipResult, Box<dyn std::error::Error>> {
     let UploadOptions {
         scan_configs,
@@ -707,7 +750,7 @@ pub fn upload_zip(
         ),
     };
     let mut file = File::open(file_path)?;
-    let mut buffer = vec![0; CHUNK_SIZE];
+    let mut buffer = vec![0; chunk_size];
     let mut offset: u64 = 0;
 
     loop {
@@ -719,7 +762,7 @@ pub fn upload_zip(
         let chunk = &buffer[..bytes_read];
         // The scan is registered on the chunk that completes the archive, and
         // that is the only request whose fields the server reads. Sending the
-        // manifest with every chunk would re-upload it once per 50 MB for a
+        // manifest with every chunk would re-upload it once per chunk for a
         // server that discards all but the last copy.
         let final_chunk = offset + bytes_read as u64 >= file_size;
 
@@ -907,7 +950,7 @@ pub fn upload_zip(
         utils::terminal::show_progress_bar(offset as f32 / file_size as f32);
         offset += bytes_read as u64;
 
-        if bytes_read < CHUNK_SIZE {
+        if final_chunk {
             utils::terminal::show_progress_bar(1.0);
             if corgea::output_format::decorations_enabled() {
                 println!();
@@ -4095,6 +4138,105 @@ mod tests {
         );
     }
 
+    /// Answers `POST /start-scan` with a transfer and every chunk `PATCH` with
+    /// a scan id. Returns the base URL and the `Upload-Offset` of each chunk.
+    fn spawn_upload_stub() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Write;
+        let offsets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&offsets);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let request = corgea::vuln_api_stub::read_http_request(&mut stream);
+                let request = String::from_utf8_lossy(&request);
+                let body = if request.starts_with("PATCH") {
+                    let offset = corgea::vuln_api_stub::header_value(&request, "upload-offset");
+                    seen.lock().unwrap().push(offset.unwrap_or_default());
+                    r#"{"scan_id":"scan-1"}"#
+                } else {
+                    r#"{"transfer_id":"transfer-1"}"#
+                };
+                let response = corgea::vuln_api_stub::http_response("200 OK", "", body);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (base, offsets)
+    }
+
+    fn upload_archive_of(bytes: usize, chunk_size: usize) -> (String, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("archive.zip");
+        std::fs::write(&archive, vec![7u8; bytes]).expect("write archive");
+        let (base, offsets) = spawn_upload_stub();
+
+        let result = upload_zip_in_chunks(
+            archive.to_str().unwrap(),
+            &base,
+            "proj",
+            None,
+            UploadOptions {
+                scan_configs: None,
+                policy: None,
+                metadata: None,
+                incremental: Err(FullScanReason::new(
+                    crate::incremental::FullScanCause::DisabledByFlag,
+                    "test",
+                )),
+                disable_incremental: true,
+                include_paths: Vec::new(),
+                file_manifest: None,
+                partial_files: None,
+            },
+            chunk_size,
+        )
+        .expect("upload");
+
+        let offsets = offsets.lock().unwrap().clone();
+        (result.scan_id, offsets)
+    }
+
+    #[test]
+    fn upload_chunk_size_defaults_to_50_mb() {
+        assert_eq!(upload_chunk_size(None), 50 * 1024 * 1024);
+    }
+
+    #[test]
+    fn upload_chunk_size_takes_a_smaller_size_in_mb() {
+        assert_eq!(upload_chunk_size(Some("5")), 5 * 1024 * 1024);
+        assert_eq!(upload_chunk_size(Some(" 50 ")), 50 * 1024 * 1024);
+    }
+
+    #[test]
+    fn upload_chunk_size_falls_back_on_a_value_it_cannot_use() {
+        for value in ["0", "51", "-1", "2.5", "5MB", ""] {
+            assert_eq!(
+                upload_chunk_size(Some(value)),
+                50 * 1024 * 1024,
+                "value {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_zip_sends_the_archive_in_chunks_of_the_given_size() {
+        let (scan_id, offsets) = upload_archive_of(2500, 1024);
+
+        assert_eq!(scan_id, "scan-1");
+        assert_eq!(offsets, ["0", "1024", "2048"]);
+    }
+
+    #[test]
+    fn upload_zip_finishes_on_an_archive_that_is_a_whole_number_of_chunks() {
+        // The last chunk is full here, so "shorter than a chunk" never marks
+        // the end; the scan id it answers with must still be returned.
+        let (scan_id, offsets) = upload_archive_of(2048, 1024);
+
+        assert_eq!(scan_id, "scan-1");
+        assert_eq!(offsets, ["0", "1024"]);
+    }
+
     #[test]
     fn send_leaves_a_post_at_one_attempt_on_a_gateway_error() {
         let (base, hits) = spawn_gateway_stub(usize::MAX);
@@ -4113,8 +4255,8 @@ mod tests {
     fn send_leaves_a_patch_at_one_attempt_on_a_gateway_error() {
         // The archive chunk names the byte range it fills, so a replay would
         // not double the bytes -- but the chunk that fills the last of them is
-        // also the one that answers with `scan_id`, and on an archive under
-        // `CHUNK_SIZE` that is the only chunk. Replaying it risks the second
+        // also the one that answers with `scan_id`, and on an archive no larger than
+        // one chunk that is the only chunk. Replaying it risks the second
         // scan this whole policy exists to prevent.
         let (base, hits) = spawn_gateway_stub(usize::MAX);
 
