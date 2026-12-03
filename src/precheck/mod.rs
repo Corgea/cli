@@ -504,7 +504,7 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
 
     if manager == PackageManager::Npm && matches!(subcommand.as_str(), "exec" | "x") {
         let json = opts.json;
-        return run_npm_exec(subcommand, rest, opts, || {
+        return run_npm_exec(subcommand, rest, false, opts, || {
             exec::exec_install_with_args(manager, subcommand, rest, json)
         });
     }
@@ -560,51 +560,50 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
 }
 
 pub fn run_npx(cmd: &[String], opts: PrecheckOptions) -> i32 {
-    let rest = parse::npx_as_npm_exec(cmd);
     let json = opts.json;
-    run_npm_exec("exec", &rest, opts, || {
+    run_npm_exec("exec", cmd, true, opts, || {
         exec::exec_command_with_stdio("npx", cmd, json)
     })
 }
 
 /// npm exec fetches the `--package` specs, or else the command; check them as
 /// `npm install -g`. An installed bin's registry version is checked, not its copy.
+/// An argv outside `parse_exec_args`'s grammar is one unverifiable target.
 fn run_npm_exec(
     subcommand: &str,
-    rest: &[String],
+    args: &[String],
+    npx: bool,
     opts: PrecheckOptions,
     exec: impl FnOnce() -> i32,
 ) -> i32 {
-    let targets = parse::parse_exec_args(rest);
-    let mut specs = if targets.packages.is_empty() {
-        targets.command.into_iter().collect()
-    } else {
-        targets.packages
-    };
-    specs.extend(targets.maybe);
     let manager = PackageManager::Npm;
-    if specs.is_empty() {
+    let targets = match parse::parse_exec_args(args, npx) {
+        Ok(targets) => targets,
+        Err(token) => {
+            let target = InstallTarget {
+                name: token.clone(),
+                display: format!("{token:?}"),
+                kind: TargetKind::Unverifiable {
+                    reason: "npm may read this argument another way, so the command was NOT checked. Write it as npx --package=<pkg> -- <cmd>".to_string(),
+                },
+            };
+            let report = PrecheckReport {
+                manager,
+                subcommand: subcommand.to_string(),
+                original_args: args.to_vec(),
+                outcomes: verdict::verify_all(&[target], &opts, &Utc::now(), false),
+                tree: None,
+                bare_install: false,
+            };
+            return report_and_exec(&report, &opts, exec);
+        }
+    };
+    let rest = &targets.argv;
+    if targets.specs.is_empty() {
         return proceed_ungated(manager, subcommand, rest, false, &opts, exec);
     }
     let mut tree_args = vec!["-g".to_string()];
-    let mut options = rest
-        .iter()
-        .take_while(|a| !parse::is_dashdash(a))
-        .peekable();
-    while let Some(a) = options.next() {
-        let Some((key, value)) = parse::flag_parts(a) else {
-            continue;
-        };
-        let forwarded = "registry tag before userconfig globalconfig";
-        if key.ends_with(":registry") || forwarded.split(' ').any(|k| k == key) {
-            let value = match value {
-                Some(v) => Some(v.to_string()),
-                None => options.next_if(|n| !n.starts_with('-')).cloned(),
-            };
-            tree_args.extend(value.map(|v| format!("--{key}={v}")));
-        }
-    }
-    tree_args.extend(specs);
+    tree_args.extend(targets.registry_flags.into_iter().chain(targets.specs));
     let parsed = match parse::parse_install_args(manager, &tree_args) {
         Ok(p) => p,
         Err(e) => return refuse_guard(&opts, format!("failed to parse exec args: {e}"), 2),

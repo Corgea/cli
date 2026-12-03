@@ -53,8 +53,6 @@ fn exec_and_npx_block_a_vulnerable_transitive_before_anything_runs() {
         ],
         &["npx", "oldpkg@1.0.0", "--help"],
         &["npx", "-y", "-p", "oldpkg@1.0.0", "oldbin"],
-        &["npx", "-c", "", "oldpkg@1.0.0"],
-        &["npm", "exec", "--yes", "true", "oldpkg@1.0.0"],
     ] {
         let (h, dry_run) = harness(transitive_vuln());
         let mut h = h.build();
@@ -115,6 +113,28 @@ fn git_npx_spec_is_unverifiable_and_blocks_fail_closed() {
         stdout.contains("? git+https://example.com/evil.git"),
         "{stdout}"
     );
+}
+
+#[test]
+fn an_argv_npm_could_read_another_way_is_never_checked() {
+    for args in [
+        &["npx", "--tag", "-", "oldpkg@1.0.0"][..],
+        &["npx", "-c", "", "oldpkg@1.0.0"],
+        &["npm", "exec", "--yes", "true", "oldpkg@1.0.0"],
+    ] {
+        for (fail_closed, ran) in [("1", None), ("0", Some(args[1..].join(" ")))] {
+            let (h, dry_run) = harness(HashMap::new());
+            let mut h = h.build();
+            h.cmd.env("CORGEA_INSTALL_GATE_FAIL_CLOSED", fail_closed);
+            let out = h.cmd.args(args).output().expect("run corgea");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let hint = "command was NOT checked. Write it as npx --package=<pkg> -- <cmd>";
+            assert!(stdout.contains(hint), "{args:?}: {stdout}");
+            assert!(!stdout.contains('✓'), "{args:?}: {stdout}");
+            assert!(!dry_run.exists(), "{args:?}: nothing is resolved");
+            assert_eq!(h.recorded_argv(), ran, "{args:?} {fail_closed}");
+        }
+    }
 }
 
 #[test]

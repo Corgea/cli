@@ -314,12 +314,20 @@ runs: the `--package`/`-p` specs, or else the command spec itself. Each is
 checked like `npm install -g <spec>`, transitive dependencies included, so a
 flagged package blocks before anything downloads or runs; a clean one runs
 npx with its arguments untouched. `--tag`, `--before` and `--registry` carry
-into the check, as does `--@scope:registry`; `--userconfig` or `--globalconfig`
+into the check, as does `--@scope:registry=<url>`; `--userconfig` or `--globalconfig`
 limits it to the named packages. A command npm finds already installed runs
 that copy without a fetch; the gate checks its registry version, not that
 copy. Only `--call`/`-c` with no `--package` fetches nothing and runs
 unchecked. Git, URL and path specs are unverifiable and block when the gate
 fails closed.
+
+The gate reads only spellings that npm reads one way. Before the command, and
+after it for npm exec, each token is `--`, a common switch such as `-y`, or
+`--package`, npx's `-p`, `-c`, `--call` or a registry, tag, cache or log flag
+with a value that is neither empty nor dash-led. Any other argv is
+unverifiable. The gate checks nothing in it, blocks it when the gate fails
+closed, and otherwise runs it with a warning. Write it as
+`npx --package=<pkg> -- <cmd>` to have it checked.
 
 The vuln check covers the **full would-install set** where the manager has a
 safe resolver, not just the named targets: `pip` and `npm` resolve the
