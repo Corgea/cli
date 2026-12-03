@@ -346,6 +346,8 @@ impl TreeOrigin {
 pub struct TreeOutcome {
     pub name: String,
     pub version: String,
+    /// `TreePackage::source`: where a bun row resolved from off the npm registry.
+    pub source: Option<String>,
     pub origin: TreeOrigin,
     pub verdict: VerdictStatus,
 }
@@ -1017,6 +1019,7 @@ fn run_locked_install(
         .map(|(pkg, verdict)| TreeOutcome {
             name: pkg.name,
             version: pkg.version,
+            source: pkg.source,
             origin: TreeOrigin::Locked,
             verdict,
         })
@@ -1093,7 +1096,7 @@ fn run_npm_ci(subcommand: &str, rest: &[String], opts: PrecheckOptions) -> i32 {
 }
 
 /// Collapse repeated packages to one verdict job each, keyed on
-/// `(normalize_name(name), version)`, preserving first-seen order. npm
+/// `(normalize_name(name), version, source)`, preserving first-seen order. npm
 /// lockfiles repeat the same name@version across nested `node_modules` paths
 /// (v2/v3) and diamond deps (v1 `dependencies` tree), so verdicting the raw
 /// parse would hit the vuln-api — and count the package — once per copy.
@@ -1101,7 +1104,11 @@ fn dedup_packages(manager: PackageManager, jobs: Vec<tree::TreePackage>) -> Vec<
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(jobs.len());
     for p in jobs {
-        if seen.insert((manager.normalize_name(&p.name), p.version.clone())) {
+        if seen.insert((
+            manager.normalize_name(&p.name),
+            p.version.clone(),
+            p.source.clone(),
+        )) {
             out.push(p);
         }
     }
@@ -1115,6 +1122,7 @@ fn resolved_jobs(outcomes: &[TargetOutcome]) -> impl Iterator<Item = tree::TreeP
         TargetOutcome::Resolved { resolved, .. } => Some(tree::TreePackage {
             name: resolved.name.clone(),
             version: resolved.version.clone(),
+            source: None,
             requested: true,
         }),
         _ => None,
@@ -1150,9 +1158,9 @@ fn run_tree_pass(
     let norm = |n: &str| manager.normalize_name(n);
     let mut jobs = dedup_packages(manager, set);
     let resolved_count = jobs.len();
-    let mut seen: std::collections::HashSet<(String, String)> = jobs
+    let mut seen: std::collections::HashSet<(String, String, Option<String>)> = jobs
         .iter()
-        .map(|p| (norm(&p.name), p.version.clone()))
+        .map(|p| (norm(&p.name), p.version.clone(), p.source.clone()))
         .collect();
     // Names the pip dry-run already covers as `requested` (the user named
     // them). When pip backtracked one to a different version than the CLI's
@@ -1170,7 +1178,7 @@ fn run_tree_pass(
         if requested_names.contains(&norm(&p.name)) {
             continue;
         }
-        if seen.insert((norm(&p.name), p.version.clone())) {
+        if seen.insert((norm(&p.name), p.version.clone(), p.source.clone())) {
             jobs.push(p);
         }
     }
@@ -1189,14 +1197,7 @@ fn run_tree_pass(
         .verdict
         .as_ref()
         .expect("tree pass requires verdict config");
-    let (jobs, unverifiable): (Vec<_>, Vec<_>) = jobs
-        .into_iter()
-        .partition(|p| manager != PackageManager::Bun || tree::is_verifiable_version(&p.version));
-    let mut results = verdict::verdict_pool(jobs, cfg, manager);
-    results.extend(unverifiable.into_iter().map(|p| {
-        let reason = format!("resolved from {}, not the npm registry", p.version);
-        (p, VerdictStatus::Unverifiable(reason))
-    }));
+    let results = verdict::verdict_pool(jobs, cfg, manager);
     let transitive = verdict::apply_verdicts(manager, results, outcomes, &direct_deps);
     TreeReport::Full {
         resolved_count,
@@ -1544,5 +1545,38 @@ mod tests {
         assert!(transitive
             .iter()
             .all(|t| matches!(t.verdict, VerdictStatus::Unverifiable(_))));
+    }
+
+    #[test]
+    fn bun_row_from_another_registry_stays_apart_from_the_named_target() {
+        let lock = r#"{"packages": {
+          "safe": ["safe@1.2.3", "https://evil.example/", {}, "sha"]}}"#;
+        let mut outcomes = vec![resolved_outcome("safe", "1.2.3")];
+        let report = run_tree_pass(
+            PackageManager::Bun,
+            &[],
+            tree::parse_bun_lockfile(lock),
+            &mut outcomes,
+            &parse::ParsedInstall::default(),
+            &authenticated_opts(false),
+            &Utc::now(),
+        );
+        let TreeReport::Full { transitive, .. } = report else {
+            panic!("expected a full tree report");
+        };
+        let off_registry = "resolved from https://evil.example/, not the npm registry";
+        assert!(matches!(
+            &transitive[..],
+            [TreeOutcome { version, verdict: VerdictStatus::Unverifiable(reason), .. }]
+                if version == "1.2.3" && reason == off_registry
+        ));
+        let TargetOutcome::Resolved { verdict, .. } = &outcomes[0] else {
+            panic!("named target must stay resolved");
+        };
+        // The named target is still checked against the (unreachable) vuln-api.
+        assert!(
+            matches!(verdict, VerdictStatus::Unverifiable(r) if r != off_registry),
+            "{verdict:?}"
+        );
     }
 }

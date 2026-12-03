@@ -26,6 +26,9 @@ const TREE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct TreePackage {
     pub name: String,
     pub version: String,
+    /// Where a bun row resolved from when that is not the npm registry, with
+    /// credentials redacted. `Some` means the vuln-api cannot vouch for it.
+    pub source: Option<String>,
     /// pip report `"requested"`: the user named this package (CLI arg or
     /// requirements file). Always false for npm — its lockfile has no
     /// equivalent flag.
@@ -513,6 +516,7 @@ fn parse_compiled_requirements(
             requested: requested.contains(&crate::vuln_api::Ecosystem::Pypi.normalize_name(&name)),
             name,
             version: version.trim().to_string(),
+            source: None,
         });
     }
     if pkgs.is_empty() {
@@ -542,6 +546,7 @@ fn parse_pip_report(json: &str) -> Result<Vec<TreePackage>, String> {
             Ok(TreePackage {
                 name: field("name")?,
                 version: field("version")?,
+                source: None,
                 requested: item
                     .get("requested")
                     .and_then(|v| v.as_bool())
@@ -759,21 +764,27 @@ pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String>
         };
         let (name, resolution) = (&ident[..at], &ident[at + 1..]);
         let registry = entry.get(1).and_then(|v| v.as_str()).unwrap_or_default();
-        let version = match registry_version(name, resolution) {
+        let (version, source) = match registry_version(name, resolution) {
             Some(v)
                 if registry.is_empty()
                     || registry.trim_end_matches('/') == "https://registry.npmjs.org" =>
             {
-                v.to_string()
+                (v.to_string(), None)
             }
-            Some(v) => format!("{v} from {}", redact_credentials(registry)),
+            Some(v) => (v.to_string(), Some(redact_credentials(registry))),
             None if resolution.starts_with("workspace:") => continue,
-            None if is_npm_alias(resolution) => resolution.to_string(),
-            None => redact_credentials(resolution),
+            None if is_npm_alias(resolution) => {
+                (resolution.to_string(), Some(resolution.to_string()))
+            }
+            None => {
+                let redacted = redact_credentials(resolution);
+                (redacted.clone(), Some(redacted))
+            }
         };
         out.push(TreePackage {
             name: name.to_string(),
             version,
+            source,
             requested: false,
         });
     }
@@ -841,7 +852,7 @@ fn is_npm_alias(resolution: &str) -> bool {
         && is_verifiable_version(version)
 }
 
-pub(super) fn is_verifiable_version(version: &str) -> bool {
+fn is_verifiable_version(version: &str) -> bool {
     semver::Version::parse(version).is_ok()
 }
 
@@ -910,6 +921,7 @@ pub(super) fn parse_npm_lockfile(json: &str) -> Result<Vec<TreePackage>, String>
                 Some(TreePackage {
                     name,
                     version: version.to_string(),
+                    source: None,
                     requested: false,
                 })
             })
@@ -954,6 +966,7 @@ fn collect_v1_dependencies(
             out.push(TreePackage {
                 name: name.clone(),
                 version: version.to_string(),
+                source: None,
                 requested: false,
             });
         }
@@ -1065,11 +1078,13 @@ mod tests {
                 TreePackage {
                     name: "oldpkg".to_string(),
                     version: "1.0.0".to_string(),
+                    source: None,
                     requested: true,
                 },
                 TreePackage {
                     name: "evildep".to_string(),
                     version: "0.4.2".to_string(),
+                    source: None,
                     requested: false,
                 },
             ]
@@ -1121,6 +1136,7 @@ mod tests {
         TreePackage {
             name: name.to_string(),
             version: version.to_string(),
+            source: None,
             requested: false,
         }
     }
@@ -1222,7 +1238,10 @@ mod tests {
                 pkg("@types/ms", "0.7.34"),
                 pkg("debug", "4.3.4"),
                 pkg("left-pad", "1.3.0"),
-                pkg("loc", "file:local"),
+                TreePackage {
+                    source: Some("file:local".to_string()),
+                    ..pkg("loc", "file:local")
+                },
                 pkg("ms", "2.0.0"),
                 pkg("ms", "2.1.2"),
                 pkg("ms", "2.1.3"),
@@ -1267,37 +1286,61 @@ mod tests {
         got.sort_by(|a, b| a.version.cmp(&b.version));
         let got: Vec<_> = got
             .iter()
-            .map(|p| (p.version.as_str(), is_verifiable_version(&p.version)))
+            .map(|p| (p.version.as_str(), p.source.as_deref()))
             .collect();
         assert_eq!(
             got,
             [
-                ("***@1.2.3", false),
-                ("***@2.0.0", false),
-                ("***@3.0.0", false),
-                ("***@4.0.0", false),
-                ("***@5.0.0", false),
-                ("***@6.0.0#***", false),
-                ("***@7.0.0", false),
-                ("***@8.0.0", false),
-                ("***@github.com:o/r.git", false),
-                ("./vendor/ms-2.1.3.tgz", false),
-                ("1.0.0 from https://r.example/?***", false),
-                ("1.2.3 from https://evil.example/", false),
-                ("1.3.0", true),
-                ("git+https://***@github.com/o/r.git#***", false),
-                ("git+https://github.com/o/r.git?***#***", false),
-                ("github:vercel/ms#7920885", false),
-                ("https://evil.example/ms/-/ms-9.9.9.tgz", false),
-                ("https://h.example/p.tgz#***", false),
-                ("https://h.example/p.tgz?***", false),
-                ("https://h.example/q.tgz?***", false),
-                ("https://h.example/r.tgz?***#***", false),
-                ("https://h.example?***", false),
-                ("npm:@isaacs/string-width@5.1.1", false),
-                ("npm:debug@4.3.4", false),
-                ("npm:string_decoder@1.1.1", false),
-                ("o/r.git?***", false),
+                ("***@1.2.3", Some("***@1.2.3")),
+                ("***@2.0.0", Some("***@2.0.0")),
+                ("***@3.0.0", Some("***@3.0.0")),
+                ("***@4.0.0", Some("***@4.0.0")),
+                ("***@5.0.0", Some("***@5.0.0")),
+                ("***@6.0.0#***", Some("***@6.0.0#***")),
+                ("***@7.0.0", Some("***@7.0.0")),
+                ("***@8.0.0", Some("***@8.0.0")),
+                ("***@github.com:o/r.git", Some("***@github.com:o/r.git")),
+                ("./vendor/ms-2.1.3.tgz", Some("./vendor/ms-2.1.3.tgz")),
+                ("1.0.0", Some("https://r.example/?***")),
+                ("1.2.3", Some("https://evil.example/")),
+                ("1.3.0", None),
+                (
+                    "git+https://***@github.com/o/r.git#***",
+                    Some("git+https://***@github.com/o/r.git#***")
+                ),
+                (
+                    "git+https://github.com/o/r.git?***#***",
+                    Some("git+https://github.com/o/r.git?***#***")
+                ),
+                ("github:vercel/ms#7920885", Some("github:vercel/ms#7920885")),
+                (
+                    "https://evil.example/ms/-/ms-9.9.9.tgz",
+                    Some("https://evil.example/ms/-/ms-9.9.9.tgz")
+                ),
+                (
+                    "https://h.example/p.tgz#***",
+                    Some("https://h.example/p.tgz#***")
+                ),
+                (
+                    "https://h.example/p.tgz?***",
+                    Some("https://h.example/p.tgz?***")
+                ),
+                (
+                    "https://h.example/q.tgz?***",
+                    Some("https://h.example/q.tgz?***")
+                ),
+                (
+                    "https://h.example/r.tgz?***#***",
+                    Some("https://h.example/r.tgz?***#***")
+                ),
+                ("https://h.example?***", Some("https://h.example?***")),
+                (
+                    "npm:@isaacs/string-width@5.1.1",
+                    Some("npm:@isaacs/string-width@5.1.1")
+                ),
+                ("npm:debug@4.3.4", Some("npm:debug@4.3.4")),
+                ("npm:string_decoder@1.1.1", Some("npm:string_decoder@1.1.1")),
+                ("o/r.git?***", Some("o/r.git?***")),
             ]
         );
         let lock = r#"{"packages": {"x": ["💩@1.0.0", "", {}]}}"#;

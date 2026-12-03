@@ -247,6 +247,7 @@ fn parse_uv_lock(content: &str) -> Result<UvLockSet, String> {
         set.packages.push(tree::TreePackage {
             name: p.name,
             version,
+            source: None,
             requested: false,
         });
     }
