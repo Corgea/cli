@@ -142,19 +142,23 @@ fn a_call_without_package_fetches_nothing_and_runs_unchecked() {
 fn flags_that_pick_the_registry_reach_the_tree_pass() {
     let (h, dry_run) = harness(HashMap::new());
     let mut h = h.build();
-    let cwd = h.cmd.get_current_dir().unwrap().canonicalize().unwrap();
-    let args = [
-        "npx",
-        "--@acme:registry=https://r.example",
-        "--userconfig",
-        "rc",
-    ];
-    let out = h.cmd.args(args).arg("oldpkg@1.0.0").output().expect("run");
+    let scoped = "--@acme:registry=https://r.example";
+    let out = h
+        .cmd
+        .args(["npx", scoped, "oldpkg@1.0.0"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(NPX_EXIT), "{out:?}");
     let seen = std::fs::read_to_string(&dry_run).expect("tree pass ran");
-    let want = format!(
-        "--@acme:registry=https://r.example --userconfig={}/rc oldpkg@1.0.0",
-        cwd.display()
+    assert!(seen.contains(&format!("{scoped} oldpkg@1.0.0")), "{seen}");
+
+    let (h, _) = harness(HashMap::new());
+    let mut h = h.build();
+    let args = ["npx", "--userconfig", "rc", "oldpkg@1.0.0"];
+    let out = h.cmd.args(args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("transitive dependencies not checked"),
+        "{stderr}"
     );
-    assert!(seen.contains(&want), "{seen}");
 }

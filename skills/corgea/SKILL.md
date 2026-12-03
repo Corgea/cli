@@ -314,9 +314,10 @@ runs: the `--package`/`-p` specs, or else the command spec itself. Each is
 checked like `npm install -g <spec>`, transitive dependencies included, so a
 flagged package blocks before anything downloads or runs; a clean one runs
 npx with its arguments untouched. `--tag`, `--before` and `--registry` carry
-into the check, as do `--@scope:registry`, `--userconfig` and `--globalconfig`.
-A command npm finds already installed runs that copy, which was gated when it
-was installed; the gate checks its registry version, not that copy. Only `--call`/`-c` with no `--package` fetches nothing and runs
+into the check, as does `--@scope:registry`; `--userconfig` or `--globalconfig`
+limits it to the named packages. A command npm finds already installed runs
+that copy without a fetch; the gate checks its registry version, not that
+copy. Only `--call`/`-c` with no `--package` fetches nothing and runs
 unchecked. Git, URL and path specs are unverifiable and block when the gate
 fails closed.
 

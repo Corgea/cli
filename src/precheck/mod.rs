@@ -597,17 +597,13 @@ fn run_npm_exec(
         let Some((key, value)) = parse::flag_parts(a) else {
             continue;
         };
-        let config_file = matches!(key, "userconfig" | "globalconfig");
-        if config_file || key.ends_with("registry") || matches!(key, "tag" | "before") {
+        if key.ends_with("registry")
+            || matches!(key, "tag" | "before" | "userconfig" | "globalconfig")
+        {
             let value = match value {
                 Some(v) => Some(v.to_string()),
                 None => options.next_if(|n| !n.starts_with('-')).cloned(),
             };
-            // The tree pass runs in a temp dir, so a relative config path must not move.
-            let value = value.map(|v| match config_file {
-                true => std::path::absolute(&v).map_or(v, |p| p.display().to_string()),
-                false => v,
-            });
             tree_args.extend(value.map(|v| format!("--{key}={v}")));
         }
     }

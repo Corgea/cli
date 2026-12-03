@@ -196,7 +196,7 @@ fn npm_global_install_args(args: &[String]) -> Option<Vec<String>> {
             "--registry" if next.is_some_and(|v| !v.starts_with('-')) => 2,
             _ if a.split_once('=').is_some_and(|(k, _)| {
                 let scope_registry = k.starts_with("--@") && k.ends_with(":registry");
-                let keys = "--registry --loglevel --tag --before --userconfig --globalconfig";
+                let keys = "--registry --loglevel --tag --before";
                 scope_registry || keys.split(' ').any(|key| key == k)
             }) =>
             {

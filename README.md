@@ -213,7 +213,7 @@ unverifiable packages, resolution errors, and lookup failures then fail closed
 the manager and its command: `corgea npm --force install <pkg>`.
 
 To gate plain `npm install` and `npx` without typing `corgea`, run `corgea shims install`
-(zsh, bash or fish; interactive shells only). `command npm` skips the gate once;
+(zsh, bash or fish; interactive shells only). `command npm` or `command npx` skips the gate once;
 `corgea shims uninstall` removes it.
 
 See [the CLI docs](https://docs.corgea.app/cli) for the full flag and exit-code reference.
