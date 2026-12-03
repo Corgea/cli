@@ -31,34 +31,34 @@ fn run_npm(args: &[&str], fail_closed: bool) -> (Output, Option<String>) {
     (out, h.recorded_argv())
 }
 
+/// npm reads `true`/`false` after any bare flag, and `null` after a flag typed
+/// `[null, Boolean]` (`--yes`, `--workspaces`), as that flag's value.
 #[test]
 fn a_true_after_a_leading_flag_is_its_value_so_the_install_is_checked() {
-    let mut checks = HashMap::new();
-    checks.insert(
-        key("npm", "oldpkg", "1.0.0"),
-        vulnerable_body("npm", "oldpkg", "1.0.0", "CVE-2024-0001", None),
-    );
-    let mut h = GateHarness::new()
-        .fake_tree_pm("npm", NPM_LOCK, 0)
-        .oldpkg_registry()
-        .vuln_checks(checks)
-        .in_project_dir()
-        .build();
-    h.cmd.env(FAIL_CLOSED_ENV, "1");
-    let out = h
-        .cmd
-        .args(["npm", "--yes", "true", "install", "oldpkg@1.0.0"])
-        .output()
-        .expect("run corgea");
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(h.recorded_argv(), None, "npm must not run");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("CVE-2024-0001"), "stdout: {stdout}");
+    for value in ["true", "null"] {
+        let mut checks = HashMap::new();
+        checks.insert(
+            key("npm", "oldpkg", "1.0.0"),
+            vulnerable_body("npm", "oldpkg", "1.0.0", "CVE-2024-0001", None),
+        );
+        let mut h = GateHarness::new()
+            .fake_tree_pm("npm", NPM_LOCK, 0)
+            .oldpkg_registry()
+            .vuln_checks(checks)
+            .in_project_dir()
+            .build();
+        h.cmd.env(FAIL_CLOSED_ENV, "1");
+        let args = ["npm", "--yes", value, "install", "oldpkg@1.0.0"];
+        let out = h.cmd.args(args).output().expect("run corgea");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+        assert_eq!(h.recorded_argv(), None, "{args:?}: npm must not run");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("CVE-2024-0001"),
+            "{args:?}: stdout: {stdout}"
+        );
+    }
 }
 
 #[test]

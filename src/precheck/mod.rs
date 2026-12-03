@@ -624,7 +624,7 @@ enum Route {
 /// Find the verb behind any leading flags. The gate routes on the reading
 /// where flags `takes_value` knows take their value (`npm --loglevel silent
 /// install x` routes on `install`) and other flags take none. npm and pnpm
-/// read `true`/`false` after any bare flag as its value. A flag the gate does
+/// read `true`/`false` after any bare flag as its value, and npm `null`. A flag the gate does
 /// not know, or a known one before a dash token, forks the reading: npm hands
 /// path, url and array flags the next token even when it looks like a flag.
 /// If another reading names a gated verb, that verb would run unchecked: the
@@ -638,7 +638,9 @@ fn find_subcommand(manager: PackageManager, cmd: &[String]) -> Route {
         let Some(next) = next.filter(|_| !a.contains('=')) else {
             return (i + 1, i + 1);
         };
-        if bool_values && matches!(next, "true" | "false") {
+        // npm also reads `null` after a `[null, Boolean]` flag (`--yes null`).
+        let npm_null = manager == PackageManager::Npm && next == "null";
+        if bool_values && matches!(next, "true" | "false") || npm_null {
             (i + 2, i + 2)
         } else if parse::takes_value(manager, a) {
             (i + 2, if next.starts_with('-') { i + 1 } else { i + 2 })
@@ -1735,6 +1737,7 @@ mod tests {
         use PackageManager::*;
         assert_eq!(route(Npm, "--yes true install x"), "install");
         assert_eq!(route(Npm, "--yes false install x"), "install");
+        assert_eq!(route(Npm, "--workspaces null install x"), "install");
         assert_eq!(route(Npm, "--yes true exec x"), "exec");
         assert_eq!(route(Npm, "--yes true"), "flags only");
         assert_eq!(route(Pnpm, "--frozen-lockfile true add x"), "add");
