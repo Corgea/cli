@@ -1765,6 +1765,7 @@ mod tests {
         );
         // Each unknown flag in a chain may take the word after it.
         assert_eq!(route(Npm, "--a x --b y install z"), "unverifiable --a x");
+        assert_eq!(route(Npm, "--a x --b install ci"), "unverifiable --a x");
         // bun does not read `true` as a bare flag's value.
         assert_eq!(
             route(Bun, "--silent true install x"),
