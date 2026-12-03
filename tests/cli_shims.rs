@@ -166,6 +166,7 @@ fn assert_shims_gate(shell: &str) {
     }
     let mut h = GateHarness::new()
         .fake_tree_pm("npm", RESOLUTION_FAILS, REAL_PM_EXIT)
+        .fake_tree_pm("bun", RESOLUTION_FAILS, REAL_PM_EXIT)
         .fake_tree_pm("pip3", RESOLUTION_FAILS, REAL_PM_EXIT)
         .fake_recorder("pip", OTHER_PIP_EXIT)
         .oldpkg_registry()
@@ -182,6 +183,11 @@ fn assert_shims_gate(shell: &str) {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(h.recorded_argv(), None, "a blocked install never runs npm");
 
+    let out = run("bun add oldpkg@1.0.0");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(format!("{out:?}").contains("CVE-2024-0007"), "{out:?}");
+    assert_eq!(h.recorded_argv(), None, "a blocked install never runs bun");
+
     let out = run("pip3 install oldpkg==1.0.0");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(h.recorded_argv(), None, "a blocked install never runs pip3");
@@ -196,6 +202,10 @@ fn assert_shims_gate(shell: &str) {
     let out = run("npm --version");
     assert_eq!(out.status.code(), Some(REAL_PM_EXIT), "{out:?}");
     assert_eq!(h.recorded_argv().as_deref(), Some("--version"));
+
+    let out = run("bun outdated");
+    assert_eq!(out.status.code(), Some(REAL_PM_EXIT), "{out:?}");
+    assert_eq!(h.recorded_argv().as_deref(), Some("outdated"));
 }
 
 #[test]

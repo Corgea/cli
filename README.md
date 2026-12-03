@@ -179,7 +179,7 @@ Prefix a package-manager install with `corgea` to vet every package it would
 install — named **and transitive** — against Corgea's vulnerability API *before*
 anything lands on disk. Known-vulnerable or malicious versions block the install;
 a clean set runs the underlying command untouched. Works with `pip`, `npm`,
-`yarn`, `pnpm`, and `uv`.
+`bun`, `yarn`, `pnpm`, and `uv`.
 
 No token required — baseline public CVE checks run out of the box. Try it:
 
@@ -191,7 +191,7 @@ corgea pip --force install <pkg>       # print findings but install anyway
 corgea pip list                        # non-install subcommands pass straight through
 ```
 
-`corgea pip install` and `corgea npm install` resolve the **full would-install
+`corgea pip install`, `corgea npm install`, and `corgea bun add` resolve the **full would-install
 set** (named + transitive) via a safe dry-run, so a vulnerable *transitive*
 dependency blocks too. Blocked findings steer to the fix: each advisory shows
 `fixed in <version>`, and the gate prints the safe version to install instead.

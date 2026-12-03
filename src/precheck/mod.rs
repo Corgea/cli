@@ -1,6 +1,3 @@
-//! Install wrappers: `corgea npm`, `corgea yarn`, `corgea pnpm`,
-//! `corgea pip`, `corgea uv`.
-//!
 //! Wraps an install command from a supported package manager, resolves what
 //! the package manager *would* install against the public registry, and
 //! either blocks the install or runs it transparently.
@@ -40,6 +37,7 @@ use chrono::Utc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageManager {
     Npm,
+    Bun,
     Yarn,
     Pnpm,
     Pip,
@@ -49,6 +47,7 @@ pub enum PackageManager {
 impl PackageManager {
     pub const ALL: &'static [PackageManager] = &[
         PackageManager::Npm,
+        PackageManager::Bun,
         PackageManager::Yarn,
         PackageManager::Pnpm,
         PackageManager::Pip,
@@ -58,6 +57,7 @@ impl PackageManager {
     pub fn binary_name(self) -> &'static str {
         match self {
             PackageManager::Npm => "npm",
+            PackageManager::Bun => "bun",
             PackageManager::Yarn => "yarn",
             PackageManager::Pnpm => "pnpm",
             PackageManager::Pip => "pip",
@@ -89,6 +89,9 @@ impl PackageManager {
                     | "isntall"
                     | "add"
             ),
+            PackageManager::Bun => {
+                matches!(sub, "add" | "a" | "install" | "i" | "update" | "up" | "ci")
+            }
             PackageManager::Yarn => matches!(sub, "add" | "install"),
             PackageManager::Pnpm => matches!(sub, "add" | "install" | "i"),
             PackageManager::Pip => matches!(sub, "install"),
@@ -99,9 +102,10 @@ impl PackageManager {
     /// vuln-api ecosystem for this manager's registry.
     pub fn ecosystem(self) -> crate::vuln_api::Ecosystem {
         match self {
-            PackageManager::Npm | PackageManager::Yarn | PackageManager::Pnpm => {
-                crate::vuln_api::Ecosystem::Npm
-            }
+            PackageManager::Npm
+            | PackageManager::Bun
+            | PackageManager::Yarn
+            | PackageManager::Pnpm => crate::vuln_api::Ecosystem::Npm,
             PackageManager::Pip | PackageManager::Uv => crate::vuln_api::Ecosystem::Pypi,
         }
     }
@@ -118,13 +122,13 @@ impl PackageManager {
     }
 
     /// Whether this manager has a safe would-install-set resolver (pip
-    /// dry-run, npm lockfile, uv compile). yarn/pnpm have none, so for them a
+    /// dry-run, npm/bun lockfile, uv compile). yarn/pnpm have none, so for them a
     /// `NamedOnly` tree is inherent and expected — not a resolution failure
     /// that should fail closed under authentication.
     pub fn has_tree_resolver(self) -> bool {
         matches!(
             self,
-            PackageManager::Npm | PackageManager::Pip | PackageManager::Uv
+            PackageManager::Npm | PackageManager::Bun | PackageManager::Pip | PackageManager::Uv
         )
     }
 }
@@ -508,6 +512,9 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
         {
             eprintln!("note: 'yarn global add' is not gated; packages install unchecked");
         }
+        if manager == PackageManager::Bun && matches!(subcommand.as_str(), "x" | "create" | "c") {
+            eprintln!("note: 'bun {subcommand}' is not gated; packages run unchecked");
+        }
         return passthrough_exec(manager.binary_name(), cmd, &opts);
     }
 
@@ -669,7 +676,9 @@ fn warn_registry_override(
     npm_root: Option<&std::path::Path>,
 ) {
     let flags: &[&str] = match manager {
-        PackageManager::Npm | PackageManager::Yarn | PackageManager::Pnpm => &["--registry"],
+        PackageManager::Npm | PackageManager::Bun | PackageManager::Yarn | PackageManager::Pnpm => {
+            &["--registry"]
+        }
         PackageManager::Pip | PackageManager::Uv => &[
             "-i",
             "--index-url",
@@ -686,7 +695,7 @@ fn warn_registry_override(
             .any(|f| a.as_str() == *f || a.starts_with(&format!("{f}=")))
     }) {
         eprintln!(
-            "warning: '{flag}' points {} at a custom registry/index; the gate resolves and verdicts against the default registry and cannot vouch the installed artifact matches.",
+            "warning: '{flag}' points {} at a custom registry/index; the gate verdicts each resolved version against the public advisory set and cannot vouch the installed artifact matches.",
             manager.binary_name()
         );
     }
@@ -696,10 +705,12 @@ fn warn_registry_override(
     // the `.npmrc` into its temp dir so resolution honours it, so the verdict
     // would still be against the default advisory universe with no flag in
     // `rest` to catch. Warn on it so the redirect isn't silent.
-    if manager == PackageManager::Npm {
-        if let Some(path) = npmrc_registry_override_path(npm_root) {
+    if matches!(manager, PackageManager::Npm | PackageManager::Bun) {
+        let bunfig = (manager == PackageManager::Bun).then(bunfig_registry_override_path);
+        let paths = [npmrc_registry_override_path(npm_root), bunfig.flatten()];
+        for path in paths.into_iter().flatten() {
             eprintln!(
-                "warning: '{}' sets a custom registry; the gate resolves and verdicts against the default registry and cannot vouch the installed artifact matches.",
+                "warning: '{}' sets a custom registry; the gate verdicts each resolved version against the public advisory set and cannot vouch the installed artifact matches.",
                 path.display()
             );
         }
@@ -730,6 +741,32 @@ fn npmrc_registry_override_path(npm_root: Option<&std::path::Path>) -> Option<st
         std::fs::read_to_string(path)
             .map(|c| npmrc_has_registry_override(&c))
             .unwrap_or(false)
+    })
+}
+
+fn bunfig_registry_override_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let candidates = [
+        Some(
+            tree::npm_project_root()
+                .unwrap_or_default()
+                .join("bunfig.toml"),
+        ),
+        home.map(|h| h.join(".bunfig.toml")),
+        xdg.map(|x| x.join("bun").join("bunfig.toml")),
+    ];
+    candidates.into_iter().flatten().find(|path| {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(doc) = text.parse::<toml::Table>() else {
+            return true;
+        };
+        let install = doc.get("install").and_then(|v| v.as_table());
+        install.is_some_and(|i| i.contains_key("registry") || i.contains_key("scopes"))
     })
 }
 
@@ -817,17 +854,13 @@ fn run_parsed_install(
     let tree_eligible = opts.verdict.is_some() && tree::covers_input(manager, &parsed);
     let bare_install = parsed.targets.is_empty() && parsed.requirements_files.is_empty();
 
-    // A BARE `npm install --prefix <other>` installs another project's whole
-    // tree, but the gate can't safely resolve that redirected root from a copy
-    // of the CWD. Nothing named verifies it either, so it would install wholly
-    // unchecked — fail closed unless `--force`. (A NAMED install still verifies
-    // its targets and degrades the tree pass to a loud named-only warning.)
-    if manager == PackageManager::Npm && bare_install && opts.verdict.is_some() && !opts.force {
-        if let Some(flag) = tree::npm_root_redirect_flag(rest) {
+    if bare_install && opts.verdict.is_some() && !opts.force {
+        if let Some(flag) = tree::root_redirect_flag(manager, rest) {
             return refuse_unverifiable(
                 &opts,
                 &format!(
-                    "a bare 'npm install' that redirects the project root ('{flag}'): the would-install tree is unknown"
+                    "a bare '{} {subcommand_label}' that redirects the project root ('{flag}'): the would-install tree is unknown",
+                    manager.binary_name()
                 ),
             );
         }
@@ -870,7 +903,8 @@ fn run_parsed_install(
         eprintln!("resolving the would-install dependency tree…");
     }
     let (mut outcomes, tree_resolution) = std::thread::scope(|s| {
-        let tree = tree_eligible.then(|| s.spawn(|| tree::resolve_tree(manager, rest, &parsed)));
+        let tree = tree_eligible
+            .then(|| s.spawn(|| tree::resolve_tree(manager, subcommand_label, rest, &parsed)));
         let outcomes = verdict::verify_all(&parsed.targets, &opts, &now, parsed.allow_prerelease);
         (
             outcomes,
@@ -1141,9 +1175,11 @@ fn run_tree_pass(
         }
     }
 
-    // npm leftovers that are direct deps of the project manifest are
+    // npm/bun leftovers that are direct deps of the project manifest are
     // pre-existing, not transitive. pip carries `requested` instead.
-    let direct_deps = if manager == PackageManager::Npm {
+    let direct_deps = if matches!(manager, PackageManager::Npm | PackageManager::Bun)
+        && tree::root_redirect_flag(manager, install_args).is_none()
+    {
         tree::project_direct_deps(install_args)
     } else {
         Default::default()
@@ -1153,7 +1189,14 @@ fn run_tree_pass(
         .verdict
         .as_ref()
         .expect("tree pass requires verdict config");
-    let results = verdict::verdict_pool(jobs, cfg, manager);
+    let (jobs, unverifiable): (Vec<_>, Vec<_>) = jobs
+        .into_iter()
+        .partition(|p| manager != PackageManager::Bun || tree::is_verifiable_version(&p.version));
+    let mut results = verdict::verdict_pool(jobs, cfg, manager);
+    results.extend(unverifiable.into_iter().map(|p| {
+        let reason = format!("resolved from {}, not the npm registry", p.version);
+        (p, VerdictStatus::Unverifiable(reason))
+    }));
     let transitive = verdict::apply_verdicts(manager, results, outcomes, &direct_deps);
     TreeReport::Full {
         resolved_count,
@@ -1239,9 +1282,9 @@ mod tests {
     fn all_lists_every_package_manager() {
         use PackageManager::*;
         let every = |m| match m {
-            Npm | Yarn | Pnpm | Pip | Uv => m,
+            Npm | Bun | Yarn | Pnpm | Pip | Uv => m,
         };
-        for m in [Npm, Yarn, Pnpm, Pip, Uv] {
+        for m in [Npm, Bun, Yarn, Pnpm, Pip, Uv] {
             assert!(PackageManager::ALL.contains(&every(m)), "{m:?} missing");
         }
     }
@@ -1289,6 +1332,12 @@ mod tests {
 
         assert!(PackageManager::Pip.is_install_subcommand("install"));
         assert!(!PackageManager::Pip.is_install_subcommand("freeze"));
+
+        for verb in ["add", "a", "install", "i", "update", "up", "ci"] {
+            assert!(PackageManager::Bun.is_install_subcommand(verb), "{verb}");
+        }
+        assert!(!PackageManager::Bun.is_install_subcommand("x"));
+        assert!(!PackageManager::Bun.is_install_subcommand("run"));
     }
 
     /// Run `run_parsed_install` for `pip install <args…>` with an exec
@@ -1451,5 +1500,49 @@ mod tests {
         // A normal result passes straight through.
         let ok = std::thread::spawn(|| Ok(Vec::new()));
         assert_eq!(tree_resolution_from_join(ok.join()), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn bun_file_and_link_rows_are_unverifiable_and_block_fail_closed() {
+        let lock = r#"{"packages": {
+          "evil": ["evil@file:/tmp/evil.tgz", "", {}, "sha"],
+          "lnk": ["lnk@link:/opt/lnk", {}],
+          "loc": ["loc@file:local", {}],
+          "reltgz": ["reltgz@file:../evil.tgz", {}],
+          "rellnk": ["rellnk@link:../lnk", {}],
+          "ws": ["ws@workspace:packages/ws"]}}"#;
+        let resolution = tree::parse_bun_lockfile(lock);
+        let opts = authenticated_opts(false);
+        assert!(verdict::fail_closed(&opts));
+        let report = run_tree_pass(
+            PackageManager::Bun,
+            &[],
+            resolution,
+            &mut Vec::new(),
+            &parse::ParsedInstall::default(),
+            &opts,
+            &Utc::now(),
+        );
+        let TreeReport::Full { transitive, .. } = report else {
+            panic!("expected a full tree report");
+        };
+        let mut got: Vec<_> = transitive
+            .iter()
+            .map(|t| (t.version.as_str(), t.verdict.blocks(true)))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("file:../evil.tgz", true),
+                ("file:/tmp/evil.tgz", true),
+                ("file:local", true),
+                ("link:../lnk", true),
+                ("link:/opt/lnk", true),
+            ]
+        );
+        assert!(transitive
+            .iter()
+            .all(|t| matches!(t.verdict, VerdictStatus::Unverifiable(_))));
     }
 }

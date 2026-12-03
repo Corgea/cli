@@ -13,8 +13,8 @@
 mod common;
 
 use common::{
-    emit, key, tree_harness, vulnerable_body, GateHarness, NPM_LOCK, RESOLUTION_FAILS, TREE_REPORT,
-    UV_COMPILED,
+    emit, key, malicious_body, tree_harness, vulnerable_body, GateHarness, BUN_LOCK, NPM_LOCK,
+    RESOLUTION_FAILS, TREE_REPORT, UV_COMPILED,
 };
 use std::collections::HashMap;
 use tempfile::TempDir;
@@ -156,6 +156,57 @@ fn transitive_vulnerable_blocks_install() {
         for needle in ["evildep", "CVE-2024-0002", "(transitive)"] {
             assert!(stdout.contains(needle), "{binary} stdout: {stdout}");
         }
+    }
+}
+
+#[test]
+fn bun_add_blocks_a_malicious_transitive() {
+    let mut checks = HashMap::new();
+    checks.insert(
+        key("npm", "evildep", "0.4.2"),
+        malicious_body("npm", "evildep", "0.4.2", "MAL-2024-0001", None),
+    );
+    let mut h = GateHarness::new()
+        .fake_tree_pm("bun", BUN_LOCK, 0)
+        .oldpkg_registry()
+        .vuln_checks(checks)
+        .in_project_dir()
+        .build();
+    let out = h
+        .cmd
+        .args(["bun", "add", "oldpkg@1.0.0"])
+        .output()
+        .expect("run corgea");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(h.recorded_argv(), None, "bun must not run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "evildep",
+        "known malicious",
+        "(transitive)",
+        "resolved from github:u/gitdep#abc1234",
+    ] {
+        assert!(stdout.contains(needle), "stdout: {stdout}");
+    }
+}
+
+#[test]
+fn bun_workspace_and_bunfig_registry_are_not_silent() {
+    let mut h = GateHarness::new()
+        .fake_tree_pm("bun", BUN_LOCK, 0)
+        .oldpkg_registry()
+        .with_project_file("package.json", r#"{"workspaces":["packages/*"]}"#)
+        .with_project_file("bunfig.toml", "[install]\nregistry = \"https://r.x/\"\n")
+        .build();
+    let out = h.cmd.args(["bun", "add", "oldpkg@1.0.0"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for needle in ["(bun workspaces are not resolved)", "bunfig.toml' sets"] {
+        assert!(stderr.contains(needle), "stderr: {stderr}");
     }
 }
 

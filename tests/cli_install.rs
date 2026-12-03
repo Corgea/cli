@@ -560,6 +560,14 @@ fn node_wrong_manager_lockfiles_block_with_suggestions() {
             expected_manager: "yarn",
             expected_suggestion: "corgea yarn add oldpkg",
         },
+        Case {
+            run_manager: "npm",
+            lockfile: "bun.lock",
+            lock_contents: "{}",
+            args: &["npm", "i", "oldpkg"],
+            expected_manager: "bun",
+            expected_suggestion: "corgea bun add oldpkg",
+        },
     ];
 
     for case in cases {
