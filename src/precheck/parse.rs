@@ -1028,7 +1028,7 @@ pub struct ExecTargets {
 
 /// npm switches that never take the next token as a value, unless it is
 /// `true`, `false` or `null`.
-const EXEC_SWITCHES: &str = "-y --yes -q --quiet -s --silent --verbose -d -dd -ddd -v --version -h --help -f --force -g --global --ws --workspaces --include-workspace-root --prefer-online --ignore-scripts --legacy-peer-deps --foreground-scripts --json --parseable --dry-run --no-install";
+const EXEC_SWITCHES: &str = "-y --yes -q --quiet -s --silent --verbose -d -dd -ddd -v --version -h --help -g --global --ws --workspaces --include-workspace-root --prefer-online --ignore-scripts --foreground-scripts --json --parseable --dry-run --no-install";
 /// Value flags that pick the registry or the version npm resolves.
 const EXEC_REGISTRY_FLAGS: &str = "--registry --tag --before";
 const EXEC_VALUE_FLAGS: &str = "-c --call --loglevel";
@@ -1171,6 +1171,9 @@ mod tests {
             (false, &["--prefer-offline", "pkg"]),
             (true, &["--userconfig", "rc", "pkg"]),
             (false, &["--globalconfig=rc", "pkg"]),
+            (true, &["--legacy-peer-deps", "pkg"]),
+            (false, &["-f", "pkg"]),
+            (true, &["--force", "pkg"]),
         ] {
             assert!(parse_exec_args(&strings(args), npx).is_err(), "{args:?}");
         }
