@@ -1049,7 +1049,7 @@ pub fn parse_exec_args(args: &[String], npx: bool) -> Result<ExecTargets, String
         if a == "--" || !a.starts_with('-') {
             let at = i + usize::from(a == "--");
             if let (None, Some(c)) = (&command, args.get(at)) {
-                if c.is_empty() || c.starts_with('-') {
+                if c.is_empty() || c.starts_with('-') || c.trim() != c {
                     return Err(c.clone());
                 }
                 command = Some(c.clone());
@@ -1079,7 +1079,7 @@ pub fn parse_exec_args(args: &[String], npx: bool) -> Result<ExecTargets, String
         }
         let value = inline.unwrap_or_else(|| args.get(i).map_or("", String::as_str));
         i += usize::from(inline.is_none());
-        if value.is_empty() || value.starts_with('-') {
+        if value.is_empty() || value.starts_with('-') || value.trim() != value {
             return Err(a.clone());
         }
         if package {
@@ -1161,6 +1161,8 @@ mod tests {
             (true, &["--@a:registry", "https://r", "pkg"]),
             (true, &["--package"]),
             (true, &[""]),
+            (false, &[" pkg"]),
+            (true, &["-p", "a\t", "cmd"]),
             (false, &["--", "-y"]),
             (false, &["-p", "pkg"]),
             (false, &["cmd", "--fix"]),

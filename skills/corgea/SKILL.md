@@ -324,10 +324,9 @@ fails closed.
 The gate reads only spellings that npm reads one way. Before the command, and
 after it for npm exec, each token is `--`, a common switch such as `-y`, or
 `--package`, npx's `-p`, `-c`, `--call` or a registry, tag, cache or log flag
-with a value that is neither empty nor dash-led. Any other argv is
-unverifiable. The gate checks nothing in it, blocks it when the gate fails
-closed, and otherwise runs it with a warning. Write it as
-`npx --package=<pkg> -- <cmd>` to have it checked.
+with a value that is not empty, dash-led or space-padded. Any other argv is
+unverifiable: unchecked, blocked when the gate fails closed, else run with a
+warning. Write it as `npx --package=<pkg> -- <cmd>` to have it checked.
 
 The vuln check covers the **full would-install set** where the manager has a
 safe resolver, not just the named targets: `pip` and `npm` resolve the

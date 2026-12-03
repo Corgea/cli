@@ -191,10 +191,9 @@ corgea pip --force install <pkg>       # print findings but install anyway
 corgea pip list                        # non-install subcommands pass straight through
 ```
 
-`corgea npx <pkg>` and `corgea npm exec <pkg>` check the package npx would
-fetch, and its dependencies, before it downloads or runs. An argv npm could
-read another way, such as one with an unknown flag, is not checked. Write it as
-`npx --package=<pkg> -- <cmd>`.
+`corgea npx <pkg>` and `corgea npm exec <pkg>` check the package npx would fetch, and its
+dependencies, before it downloads or runs. An argv npm could read another way, such as one
+with an unknown flag, is not checked: write it as `npx --package=<pkg> -- <cmd>`.
 
 `corgea pip install`, `corgea npm install`, and `corgea bun add` resolve the **full would-install
 set** (named + transitive) via a safe dry-run, so a vulnerable *transitive*
