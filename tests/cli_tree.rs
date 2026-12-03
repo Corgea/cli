@@ -196,6 +196,28 @@ fn bun_add_blocks_a_malicious_transitive() {
 }
 
 #[test]
+fn bun_custom_registry_row_shows_its_version_and_redacted_source() {
+    let lock = r#"{"lockfileVersion":1,"packages":{
+  "oldpkg":["oldpkg@1.0.0","",{},"sha512-a"],
+  "safe":["safe@1.2.3","https://u:tok@evil.example/",{},"sha512-c"],}}"#;
+    let mut h = GateHarness::new()
+        .fake_tree_pm("bun", lock, 0)
+        .oldpkg_registry()
+        .in_project_dir()
+        .build();
+    let out = h.cmd.args(["bun", "add", "oldpkg@1.0.0"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "safe@1.2.3 (transitive)  could not be verified: \
+             resolved from https://***@evil.example/, not the npm registry"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("tok"), "stdout: {stdout}");
+}
+
+#[test]
 fn bun_workspace_and_bunfig_registry_are_not_silent() {
     let mut h = GateHarness::new()
         .fake_tree_pm("bun", BUN_LOCK, 0)

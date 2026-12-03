@@ -168,7 +168,14 @@ pub(super) fn apply_verdicts(
 
     let mut transitive = Vec::new();
     for (pkg, verdict) in results {
-        if let Some(indices) = named.get(&(norm(&pkg.name), pkg.version.clone())) {
+        // Named targets resolve against the npm registry, so a row from
+        // another source is a different artifact even at the same version.
+        let exact = pkg
+            .source
+            .is_none()
+            .then(|| named.get(&(norm(&pkg.name), pkg.version.clone())))
+            .flatten();
+        if let Some(indices) = exact {
             for &i in indices {
                 if let TargetOutcome::Resolved { verdict: v, .. } = &mut outcomes[i] {
                     *v = verdict.clone();
@@ -840,6 +847,7 @@ mod tests {
             .map(|n| tree::TreePackage {
                 name: n.to_string(),
                 version: "1.0.0".to_string(),
+                source: None,
                 requested: false,
             })
             .collect();
@@ -887,6 +895,7 @@ mod tests {
         let pkg = |name: &str, requested: bool| tree::TreePackage {
             name: name.to_string(),
             version: "1.0.0".to_string(),
+            source: None,
             requested,
         };
         let results = vec![
@@ -914,6 +923,7 @@ mod tests {
         tree::TreePackage {
             name: name.to_string(),
             version: version.to_string(),
+            source: None,
             requested,
         }
     }
