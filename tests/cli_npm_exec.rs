@@ -1,6 +1,3 @@
-//! `corgea npm exec` and `corgea npx` gate what npm would fetch before it
-//! runs, the way `npm install -g` is gated.
-
 #![cfg(unix)]
 
 mod common;
@@ -12,9 +9,6 @@ use std::path::PathBuf;
 
 const NPX_EXIT: i32 = 7;
 
-/// Fake npm answering the tree pass with `NPM_LOCK` and recording that call to
-/// `dry-run.txt`, plus a fake npx; any other call records its argv and exits
-/// `NPX_EXIT`.
 fn harness(checks: HashMap<PackageKey, String>) -> (GateHarness, PathBuf) {
     let mut dry_run = PathBuf::new();
     let h = GateHarness::new()

@@ -42,7 +42,6 @@ pub enum Shell {
     Fish,
 }
 
-/// (command typed, corgea subcommand, manager it wraps)
 fn shims() -> impl Iterator<Item = (&'static str, &'static str, PackageManager)> {
     PackageManager::ALL
         .iter()

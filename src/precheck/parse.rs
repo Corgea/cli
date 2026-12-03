@@ -1020,8 +1020,7 @@ pub struct ExecTargets {
     pub packages: Vec<String>,
     /// The command, which npm fetches as a package when no `--package` names one.
     pub command: Option<String>,
-    /// Tokens npm may read as the command or as a flag's value. Each is checked:
-    /// an extra check is safe, a missed command is not.
+    /// Tokens npm may read as the command or a flag's value; checking each is safe.
     pub maybe: Vec<String>,
 }
 
@@ -1030,7 +1029,6 @@ pub(super) fn is_dashdash(arg: &str) -> bool {
     arg.len() >= 2 && arg.bytes().all(|b| b == b'-')
 }
 
-/// `--key=value` → `("key", Some("value"))`; `None` for a non-flag.
 pub(super) fn flag_parts(arg: &str) -> Option<(&str, Option<&str>)> {
     let flag = arg.strip_prefix('-')?.trim_start_matches('-');
     Some(match flag.split_once('=') {
@@ -1039,8 +1037,7 @@ pub(super) fn flag_parts(arg: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
-/// npm boolean flags common on `npm exec` / `npx`, which never take the next
-/// token. Here `-p` is npm's `--parseable`; npx's `-p` is rewritten first.
+/// Common npm boolean flags. `-p` is `--parseable` here; npx's is rewritten first.
 fn is_exec_switch(key: &str) -> bool {
     const SWITCHES: &str = "yes y quiet q silent s verbose version v help h prefer-offline prefer-online offline ignore-scripts legacy-peer-deps force f foreground-scripts workspaces ws include-workspace-root json parseable p global g dry-run d dd ddd";
     key.starts_with("no-") || SWITCHES.split(' ').any(|s| s == key)
@@ -1067,21 +1064,27 @@ pub fn parse_exec_args(args: &[String]) -> ExecTargets {
         let next_value = next.filter(|n| !n.starts_with('-'));
         let bool_word = |v: &str| matches!(v, "true" | "false");
         let positional = out.command.is_none();
-        match key {
-            "package" => {
+        let string_flag = matches!(key, "c" | "call")
+            || key.ends_with("registry")
+            || takes_value(PackageManager::Npm, a.split('=').next().unwrap_or(a));
+        match (key, value) {
+            ("package", _) => {
                 out.packages
                     .extend(value.map(str::to_string).or(next_value.cloned()));
                 i += usize::from(value.is_none() && next_value.is_some());
             }
-            // nopt reads `true`/`false` after a switch as its value, and leaves
-            // any other `--switch=value` value as a positional.
-            _ if is_exec_switch(key) => match value {
-                Some(v) if positional && !bool_word(v) => out.maybe.push(v.to_string()),
-                None if next_value.is_some_and(|n| bool_word(n.as_str())) => i += 1,
-                _ => {}
-            },
-            _ if value.is_some() => {}
-            _ if key == "c" || key == "call" || takes_value(PackageManager::Npm, a) => {
+            // nopt leaves the value of any non-string `--flag=value` as a
+            // positional; npm has more boolean flags than `is_exec_switch`.
+            (_, Some(v)) => {
+                if positional && !bool_word(v) && !string_flag {
+                    out.maybe.push(v.to_string());
+                }
+            }
+            // nopt reads `true`/`false` after a switch as its value.
+            _ if is_exec_switch(key) => {
+                i += usize::from(next_value.is_some_and(|n| bool_word(n.as_str())));
+            }
+            _ if string_flag => {
                 i += usize::from(next_value.is_some());
             }
             _ => {
@@ -1097,11 +1100,8 @@ pub fn parse_exec_args(args: &[String]) -> ExecTargets {
     out
 }
 
-/// `npx` argv as the `npm exec` argv it runs. npx's `bin/npx-cli.js` maps
-/// `-p` to `--package` and `--shell` to `--script-shell`, and puts `--`
-/// before the first positional so every later token goes to the command.
-/// Like npx, a flag that is not a known switch takes the next token unless it
-/// starts with `-`.
+/// `npx` argv as the `npm exec` argv it runs, mirroring npm's
+/// `bin/npx-cli.js`: `--` goes before the first positional.
 pub fn npx_as_npm_exec(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len() + 1);
     let mut i = 0;
@@ -1199,6 +1199,17 @@ mod tests {
             (&["--tag", "--package=evil", "x"], &["evil"], &["x"]),
             (&["---", "evil", "--package=ok"], &[], &["evil"]),
             (&["--audit", "evil", "--package=ok"], &["ok"], &["evil"]),
+            (&["--audit=evil"], &[], &["evil"]),
+            (
+                &[
+                    "--loglevel=silent",
+                    "--@a:registry=https://r",
+                    "-c=x",
+                    "tool",
+                ],
+                &[],
+                &["tool"],
+            ),
         ] {
             let (p, c) = fetched(args);
             assert_eq!((p, c), (strings(packages), strings(commands)), "{args:?}");

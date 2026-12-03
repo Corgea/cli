@@ -567,10 +567,8 @@ pub fn run_npx(cmd: &[String], opts: PrecheckOptions) -> i32 {
     })
 }
 
-/// npm exec fetches the `--package` specs, or else the command, checked here
-/// as `npm install -g` would resolve them, with the flags that pick the
-/// registry or version. A bin npm finds already installed runs without a
-/// fetch; its registry version is checked, not the installed copy.
+/// npm exec fetches the `--package` specs, or else the command; check them as
+/// `npm install -g`. An installed bin's registry version is checked, not its copy.
 fn run_npm_exec(
     subcommand: &str,
     rest: &[String],
@@ -906,8 +904,6 @@ fn tree_resolution_from_join(
 }
 
 /// Post-parse verification shared by the npm and pip install paths.
-/// `tree_args` are the install args the tree pass resolves; `rest` is what
-/// the user typed after the verb.
 fn run_parsed_install(
     manager: PackageManager,
     subcommand_label: &str,
