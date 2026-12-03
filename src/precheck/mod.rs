@@ -45,6 +45,15 @@ pub enum PackageManager {
 }
 
 impl PackageManager {
+    pub const ALL: &'static [PackageManager] = &[
+        PackageManager::Npm,
+        PackageManager::Bun,
+        PackageManager::Yarn,
+        PackageManager::Pnpm,
+        PackageManager::Pip,
+        PackageManager::Uv,
+    ];
+
     pub fn binary_name(self) -> &'static str {
         match self {
             PackageManager::Npm => "npm",
@@ -1118,7 +1127,7 @@ fn resolved_jobs(outcomes: &[TargetOutcome]) -> impl Iterator<Item = tree::TreeP
 /// Only called when `opts.verdict.is_some()`.
 fn run_tree_pass(
     manager: PackageManager,
-    rest: &[String],
+    install_args: &[String],
     resolution: Result<Vec<tree::TreePackage>, String>,
     outcomes: &mut Vec<TargetOutcome>,
     parsed: &parse::ParsedInstall,
@@ -1166,10 +1175,12 @@ fn run_tree_pass(
         }
     }
 
+    // npm/bun leftovers that are direct deps of the project manifest are
+    // pre-existing, not transitive. pip carries `requested` instead.
     let direct_deps = if matches!(manager, PackageManager::Npm | PackageManager::Bun)
-        && tree::root_redirect_flag(manager, rest).is_none()
+        && tree::root_redirect_flag(manager, install_args).is_none()
     {
-        tree::project_direct_deps()
+        tree::project_direct_deps(install_args)
     } else {
         Default::default()
     };
@@ -1266,6 +1277,17 @@ fn run_verdict_pass(
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn all_lists_every_package_manager() {
+        use PackageManager::*;
+        let every = |m| match m {
+            Npm | Bun | Yarn | Pnpm | Pip | Uv => m,
+        };
+        for m in [Npm, Bun, Yarn, Pnpm, Pip, Uv] {
+            assert!(PackageManager::ALL.contains(&every(m)), "{m:?} missing");
+        }
+    }
 
     #[test]
     fn install_subcommand_recognition() {
