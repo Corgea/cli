@@ -559,8 +559,6 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
     )
 }
 
-/// Canonical entry for `corgea npx …`: gate what the `npm exec` behind npx
-/// would fetch, then run npx itself with `cmd` untouched.
 pub fn run_npx(cmd: &[String], opts: PrecheckOptions) -> i32 {
     let rest = parse::npx_as_npm_exec(cmd);
     let json = opts.json;
@@ -569,10 +567,10 @@ pub fn run_npx(cmd: &[String], opts: PrecheckOptions) -> i32 {
     })
 }
 
-/// Gate `npm exec`: npm fetches the `--package` specs, or else the command
-/// unless `node_modules/.bin` already has it. Those specs are checked as
-/// `npm install -g <specs>` would install them, transitive deps included. A
-/// global bin npm would run instead is still checked.
+/// npm exec fetches the `--package` specs, or else the command, checked here
+/// as `npm install -g` would resolve them. An installed bin npm would run
+/// instead is checked too: matching npm's local-prefix and workspace lookup
+/// is not worth a bypass.
 fn run_npm_exec(
     subcommand: &str,
     rest: &[String],
@@ -580,35 +578,32 @@ fn run_npm_exec(
     exec: impl FnOnce() -> i32,
 ) -> i32 {
     let targets = parse::parse_exec_args(rest);
-    let specs: Vec<String> = if !targets.packages.is_empty() {
-        targets.packages
-    } else if targets.call {
-        Vec::new()
+    let mut specs = if targets.packages.is_empty() {
+        targets.command.into_iter().collect()
     } else {
-        let local_bin = |c: &String| {
-            !c.contains(['/', '\\']) && tree::find_up(&format!("node_modules/.bin/{c}")).is_some()
-        };
-        targets
-            .commands
-            .into_iter()
-            .filter(|c| !local_bin(c))
-            .collect()
+        targets.packages
     };
+    specs.extend(targets.maybe);
     let manager = PackageManager::Npm;
     if specs.is_empty() {
         return proceed_ungated(manager, subcommand, rest, false, &opts, exec);
     }
     let mut tree_args = vec!["-g".to_string()];
-    let mut options = rest.iter().take_while(|a| *a != "--");
+    let mut options = rest
+        .iter()
+        .take_while(|a| !parse::is_dashdash(a))
+        .peekable();
     while let Some(a) = options.next() {
-        if a == "--registry" {
-            tree_args.extend(options.next().map(|v| format!("--registry={v}")));
-        } else if a.starts_with("--registry=") {
-            tree_args.push(a.clone());
+        if let Some((key @ ("registry" | "tag" | "before"), value)) = parse::flag_parts(a) {
+            let value = match value {
+                Some(v) => Some(v.to_string()),
+                None => options.next_if(|n| !n.starts_with('-')).cloned(),
+            };
+            tree_args.extend(value.map(|v| format!("--{key}={v}")));
         }
     }
-    tree_args.extend(specs.iter().cloned());
-    let parsed = match parse::parse_install_args(manager, &specs) {
+    tree_args.extend(specs);
+    let parsed = match parse::parse_install_args(manager, &tree_args) {
         Ok(p) => p,
         Err(e) => return refuse_guard(&opts, format!("failed to parse exec args: {e}"), 2),
     };

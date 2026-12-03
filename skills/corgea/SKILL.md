@@ -313,10 +313,11 @@ from the project lockfile directly.
 runs: the `--package`/`-p` specs, or else the command spec itself. Each is
 checked like `npm install -g <spec>`, transitive dependencies included, so a
 flagged package blocks before anything downloads or runs; a clean one runs
-npx with its arguments untouched. Nothing is checked when nothing is
-fetched: a command already in `node_modules/.bin`, or `--call`/`-c` with no
-`--package`. A globally installed bin is still checked. Git, URL and path
-specs are unverifiable and block when the gate fails closed.
+npx with its arguments untouched. `--tag`, `--before` and `--registry` carry
+into the check. A command already installed locally or globally is checked
+too; only `--call`/`-c` with no `--package` fetches nothing and runs
+unchecked. Git, URL and path specs are unverifiable and block when the gate
+fails closed.
 
 The vuln check covers the **full would-install set** where the manager has a
 safe resolver, not just the named targets: `pip` and `npm` resolve the

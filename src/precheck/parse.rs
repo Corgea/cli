@@ -1014,19 +1014,29 @@ pub(super) fn pypi_name_part(spec: &str) -> &str {
     spec[..cut].trim()
 }
 
-/// What `npm exec` would fetch, read from its argument list. `npx` argv is
-/// rewritten to this form first by [`npx_as_npm_exec`].
 #[derive(Debug, Default, PartialEq)]
 pub struct ExecTargets {
     /// `--package` specs. With any, npm fetches them and the command is a bin.
     pub packages: Vec<String>,
-    /// Tokens that may be the command, which npm fetches as a package when no
-    /// `--package` names one. An unknown flag may take the next token as its
-    /// value, so both readings are kept: an extra check is safe, a missed
-    /// command is not.
-    pub commands: Vec<String>,
-    /// `--call`: with no `--package`, runs a shell command and fetches nothing.
-    pub call: bool,
+    /// The command, which npm fetches as a package when no `--package` names one.
+    pub command: Option<String>,
+    /// Tokens npm may read as the command or as a flag's value. Each is checked:
+    /// an extra check is safe, a missed command is not.
+    pub maybe: Vec<String>,
+}
+
+/// nopt ends options at any run of two or more dashes, not only `--`.
+pub(super) fn is_dashdash(arg: &str) -> bool {
+    arg.len() >= 2 && arg.bytes().all(|b| b == b'-')
+}
+
+/// `--key=value` → `("key", Some("value"))`; `None` for a non-flag.
+pub(super) fn flag_parts(arg: &str) -> Option<(&str, Option<&str>)> {
+    let flag = arg.strip_prefix('-')?.trim_start_matches('-');
+    Some(match flag.split_once('=') {
+        Some((key, value)) => (key, Some(value)),
+        None => (flag, None),
+    })
 }
 
 /// npm boolean flags common on `npm exec` / `npx`, which never take the next
@@ -1071,44 +1081,47 @@ fn is_exec_switch(key: &str) -> bool {
 
 pub fn parse_exec_args(args: &[String]) -> ExecTargets {
     let mut out = ExecTargets::default();
-    let mut positional = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         let next = args.get(i + 1);
         i += 1;
-        if a == "--" {
-            if !positional {
-                out.commands.extend(next.cloned());
+        if is_dashdash(a) {
+            if out.command.is_none() {
+                out.command = next.cloned();
             }
             break;
         }
-        let Some(flag) = a.strip_prefix('-') else {
-            if !positional {
-                out.commands.push(a.to_string());
-                positional = true;
-            }
+        let Some((key, value)) = flag_parts(a) else {
+            out.command.get_or_insert_with(|| a.to_string());
             continue;
         };
-        let (key, value) = match flag.trim_start_matches('-').split_once('=') {
-            Some((key, value)) => (key, Some(value)),
-            None => (flag.trim_start_matches('-'), None),
-        };
+        // nopt gives a string flag no value when the next token is a flag.
+        let next_value = next.filter(|n| !n.starts_with('-'));
+        let bool_word = |v: &str| matches!(v, "true" | "false");
+        let positional = out.command.is_none();
         match key {
             "package" => {
                 out.packages
-                    .extend(value.map(str::to_string).or(next.cloned()));
-                i += usize::from(value.is_none());
+                    .extend(value.map(str::to_string).or(next_value.cloned()));
+                i += usize::from(value.is_none() && next_value.is_some());
             }
-            "call" | "c" => {
-                out.call = true;
-                i += usize::from(value.is_none());
+            // nopt reads `true`/`false` after a switch as its value, and leaves
+            // any other `--switch=value` value as a positional.
+            _ if is_exec_switch(key) => match value {
+                Some(v) if positional && !bool_word(v) => out.maybe.push(v.to_string()),
+                None if next_value.is_some_and(|n| bool_word(n.as_str())) => i += 1,
+                _ => {}
+            },
+            _ if value.is_some() => {}
+            _ if key == "c" || key == "call" || takes_value(PackageManager::Npm, a) => {
+                i += usize::from(next_value.is_some());
             }
-            _ if value.is_some() || is_exec_switch(key) => {}
-            _ if takes_value(PackageManager::Npm, a) => i += 1,
             _ => {
-                if let Some(next) = next.filter(|n| !positional && !n.starts_with('-')) {
-                    out.commands.push(next.clone());
+                if let Some(next) = next_value {
+                    if positional {
+                        out.maybe.push(next.clone());
+                    }
                     i += 1;
                 }
             }
@@ -1127,13 +1140,9 @@ pub fn npx_as_npm_exec(args: &[String]) -> Vec<String> {
     let mut i = 0;
     while i < args.len() && args[i] != "--" {
         let a = &args[i];
-        let Some(flag) = a.strip_prefix('-') else {
+        let Some((key, value)) = flag_parts(a) else {
             out.push("--".to_string());
             break;
-        };
-        let (key, value) = match flag.trim_start_matches('-').split_once('=') {
-            Some((key, value)) => (key, Some(value)),
-            None => (flag.trim_start_matches('-'), None),
         };
         let renamed = match key {
             "p" => Some("--package"),
@@ -1194,16 +1203,39 @@ mod tests {
 
     #[test]
     fn exec_targets_name_what_npm_would_fetch() {
-        let targets = |args: &[&str]| parse_exec_args(&strings(args));
-        let t = targets(&["--yes", "--", "cowsay@1", "--package=x"]);
-        assert_eq!((t.packages.len(), t.commands), (0, strings(&["cowsay@1"])));
-        let t = targets(&["bin", "--package", "a", "--package=b", "arg"]);
-        assert_eq!(t.packages, strings(&["a", "b"]));
-        let t = targets(&["-p", "--registry", "r", "tool", "arg"]);
-        assert_eq!(t.commands, strings(&["tool"]), "-p is --parseable here");
-        assert!(targets(&["-c", "eslint ."]).call);
-        let t = targets(&["--unknown", "maybe-value", "--", "tool", "arg"]);
-        assert_eq!(t.commands, strings(&["maybe-value", "tool"]));
+        let fetched = |args: &[&str]| {
+            let t = parse_exec_args(&strings(args));
+            (
+                t.packages,
+                t.command.into_iter().chain(t.maybe).collect::<Vec<_>>(),
+            )
+        };
+        let none = Vec::<String>::new();
+        for (args, packages, commands) in [
+            (
+                &["--yes", "--", "cow@1", "--package=x"][..],
+                &[][..],
+                &["cow@1"][..],
+            ),
+            (
+                &["bin", "--package", "a", "--package=b", "arg"],
+                &["a", "b"],
+                &["bin"],
+            ),
+            (&["-p", "--registry", "r", "tool", "arg"], &[], &["tool"]),
+            (&["-c", "eslint ."], &[], &[]),
+            (&["--call", "", "evil"], &[], &["evil"]),
+            (&["-c", "--yes", "evil"], &[], &["evil"]),
+            (&["--yes", "true", "evil"], &[], &["evil"]),
+            (&["--yes=evil", "--", "ok"], &[], &["ok", "evil"]),
+            (&["--tag", "--package=evil", "x"], &["evil"], &["x"]),
+            (&["---", "evil", "--package=ok"], &[], &["evil"]),
+            (&["--audit", "evil", "--package=ok"], &["ok"], &["evil"]),
+        ] {
+            let (p, c) = fetched(args);
+            assert_eq!((p, c), (strings(packages), strings(commands)), "{args:?}");
+        }
+        assert_eq!(fetched(&[]), (none.clone(), none));
     }
 
     #[test]

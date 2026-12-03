@@ -59,6 +59,8 @@ fn exec_and_npx_block_a_vulnerable_transitive_before_anything_runs() {
         ],
         &["npx", "oldpkg@1.0.0", "--help"],
         &["npx", "-y", "-p", "oldpkg@1.0.0", "oldbin"],
+        &["npx", "-c", "", "oldpkg@1.0.0"],
+        &["npm", "exec", "--yes", "true", "oldpkg@1.0.0"],
     ] {
         let (h, dry_run) = harness(transitive_vuln());
         let mut h = h.build();
@@ -122,27 +124,16 @@ fn git_npx_spec_is_unverifiable_and_blocks_fail_closed() {
 }
 
 #[test]
-fn a_local_bin_or_call_without_package_runs_unchecked() {
-    for (args, argv) in [
-        (&["npx", "oldpkg"][..], "oldpkg"),
-        (&["npm", "exec", "-c", "oldpkg"], "exec -c oldpkg"),
-    ] {
-        let (h, dry_run) = harness(transitive_vuln());
-        let mut h = h.with_project_file("package.json", "{}").build();
-        let bin = h.cmd.get_current_dir().unwrap().join("node_modules/.bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("oldpkg"), "").unwrap();
-        let out = h
-            .cmd
-            .env("CORGEA_INSTALL_GATE_FAIL_CLOSED", "1")
-            .args(args)
-            .output()
-            .expect("run corgea");
-        assert_eq!(out.status.code(), Some(NPX_EXIT), "{args:?}: {out:?}");
-        assert_eq!(h.recorded_argv().as_deref(), Some(argv));
-        assert!(
-            !dry_run.exists(),
-            "{args:?}: nothing to fetch, no tree pass"
-        );
-    }
+fn a_call_without_package_fetches_nothing_and_runs_unchecked() {
+    let (h, dry_run) = harness(transitive_vuln());
+    let mut h = h.build();
+    let out = h
+        .cmd
+        .env("CORGEA_INSTALL_GATE_FAIL_CLOSED", "1")
+        .args(["npm", "exec", "-c", "oldpkg"])
+        .output()
+        .expect("run corgea");
+    assert_eq!(out.status.code(), Some(NPX_EXIT), "{out:?}");
+    assert_eq!(h.recorded_argv().as_deref(), Some("exec -c oldpkg"));
+    assert!(!dry_run.exists(), "nothing to fetch, no tree pass");
 }

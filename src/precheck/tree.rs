@@ -194,7 +194,12 @@ fn npm_global_install_args(args: &[String]) -> Option<Vec<String>> {
             // stays a target.
             "--silent" | "-s" | "--quiet" | "-q" => 1,
             "--registry" if next.is_some_and(|v| !v.starts_with('-')) => 2,
-            _ if a.starts_with("--registry=") || a.starts_with("--loglevel=") => 1,
+            _ if ["--registry=", "--loglevel=", "--tag=", "--before="]
+                .iter()
+                .any(|p| a.starts_with(p)) =>
+            {
+                1
+            }
             _ if a.starts_with('-') => return None,
             _ => {
                 targets.push(a.to_string());
