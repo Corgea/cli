@@ -14,7 +14,7 @@ pub(super) fn wrong_package_manager_message(
 ) -> Option<String> {
     let cwd = &std::env::current_dir().ok()?;
     let expected = match manager {
-        PackageManager::Npm | PackageManager::Yarn | PackageManager::Pnpm => {
+        PackageManager::Npm | PackageManager::Bun | PackageManager::Yarn | PackageManager::Pnpm => {
             let expected = detect_node_manager_from(cwd)?;
             (expected != manager).then_some(expected)?
         }
@@ -75,6 +75,10 @@ fn is_inside_npm_workspace(dir: &Path) -> bool {
                 .is_ok_and(|rel| workspace_globs_match(&patterns, rel))
         })
     })
+}
+
+pub(super) fn in_npm_workspace(dir: &Path) -> bool {
+    workspace_member_patterns(dir).is_some() || is_inside_npm_workspace(dir)
 }
 
 /// Workspace member globs declared at `root`: `pnpm-workspace.yaml`'s
@@ -158,6 +162,9 @@ fn detect_node_manager_in_dir(dir: &Path) -> ProjectManagerDetection {
     if dir.join("package-lock.json").is_file() || dir.join("npm-shrinkwrap.json").is_file() {
         found.push(PackageManager::Npm);
     }
+    if dir.join("bun.lock").is_file() || dir.join("bun.lockb").is_file() {
+        found.push(PackageManager::Bun);
+    }
 
     match found.as_slice() {
         [] => ProjectManagerDetection::None,
@@ -188,6 +195,7 @@ fn parse_node_package_manager(raw: &str) -> Option<PackageManager> {
     let name = raw.trim().split('@').next().unwrap_or("").trim();
     match name {
         "npm" => Some(PackageManager::Npm),
+        "bun" => Some(PackageManager::Bun),
         "yarn" => Some(PackageManager::Yarn),
         "pnpm" => Some(PackageManager::Pnpm),
         _ => None,
@@ -239,7 +247,7 @@ fn suggested_install_command(
     let mut parts = vec!["corgea".to_string(), expected.binary_name().to_string()];
     match expected {
         PackageManager::Npm => parts.push("install".to_string()),
-        PackageManager::Yarn | PackageManager::Pnpm => {
+        PackageManager::Bun | PackageManager::Yarn | PackageManager::Pnpm => {
             if parsed.targets.is_empty() && parsed.requirements_files.is_empty() {
                 parts.push("install".to_string());
             } else {
@@ -467,6 +475,22 @@ mod tests {
         std::fs::create_dir_all(&outsider).expect("mkdir");
         std::fs::write(outsider.join("package.json"), "{}").expect("write manifest");
         assert_eq!(detect_node_manager_from(&outsider), None);
+    }
+
+    #[test]
+    fn bun_projects_detect_from_package_manager_field_or_lockfile() {
+        let manifest = r#"{"packageManager":"bun@1.2.0"}"#;
+        for (file, body) in [
+            ("package.json", manifest),
+            ("bun.lock", ""),
+            ("bun.lockb", ""),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join("package.json"), "{}").expect("write manifest");
+            std::fs::write(dir.path().join(file), body).expect("write marker");
+            let found = detect_node_manager_from(dir.path());
+            assert_eq!(found, Some(PackageManager::Bun), "{file}");
+        }
     }
 
     #[test]

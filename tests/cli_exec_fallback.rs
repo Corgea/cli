@@ -109,3 +109,55 @@ fn npm_missing_binary_error_names_binary_without_fallback() {
         "npm has no fallback alias; stderr: {stderr}"
     );
 }
+
+#[test]
+fn ctrl_c_returns_only_after_the_package_manager_exits() {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    let scratch = tempfile::TempDir::new().unwrap();
+    let ready = scratch.path().join("ready");
+    let mut h = GateHarness::new()
+        .script_with_paths("npm", |_, marker| {
+            format!(
+                "#!/bin/sh\ntrap '/bin/sleep 1; : > {m}; exit 130' INT\n: > {r}\nwhile :; do /bin/sleep 0.05; done\n",
+                m = marker.display(),
+                r = ready.display(),
+            )
+        })
+        .build();
+    let mut child = h
+        .cmd
+        .args(["npm", "run", "dev"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = format!("-{}", child.id());
+    let kill = |signal: &str| {
+        let kill = std::process::Command::new("/bin/kill")
+            .args([signal, "--", &group])
+            .status();
+        kill.unwrap().success()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut interrupted = false;
+    let status = loop {
+        if !interrupted && ready.exists() {
+            interrupted = kill("-INT");
+            assert!(interrupted, "kill -INT failed");
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            kill("-KILL");
+            let _ = child.wait();
+            panic!("npm did not exit within 30s (interrupted: {interrupted})");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        h.recorded_argv().is_some(),
+        "corgea exited before npm finished"
+    );
+    assert_eq!(status.code(), Some(130), "{status:?}");
+}

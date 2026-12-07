@@ -51,7 +51,7 @@ User-facing reference lives in `skills/corgea/SKILL.md` — keep it in sync when
 </important>
 
 <important if="you are touching auth, config, or the HTTP client">
-- Config persists at `~/.corgea/config.toml` (`config.rs`). Env overrides: `CORGEA_TOKEN`, `CORGEA_URL`, `CORGEA_DEBUG`, `CORGEA_SOURCE`, `CORGEA_ACCEPT_CERT` (skip TLS verification, only honored when `https_proxy` is set), `CORGEA_NO_UPDATE_CHECK` (disable the new-release notice in `update_check.rs`).
+- Config persists at `~/.corgea/config.toml` (`config.rs`). Env overrides: `CORGEA_TOKEN`, `CORGEA_URL`, `CORGEA_DEBUG`, `CORGEA_SOURCE`, `CORGEA_ACCEPT_CERT` (skip TLS verification, only honored when `https_proxy` is set), `CORGEA_NO_UPDATE_CHECK` (disable the new-release notice in `update_check.rs`), `CORGEA_UPLOAD_CHUNK_SIZE_MB` (scan archive chunk size, 1 to 50, default 50).
 - A single shared `reqwest::blocking::Client` lives in `utils/api.rs` with a 150s timeout and a process-wide cookie jar — reuse it for Corgea API calls. The vuln-api client (`vuln_api/mod.rs`), the update check (`update_check.rs`) and registry lookups (`verify_deps/registry.rs`) build their own clients.
 - `corgea login` with no token launches a localhost OAuth callback (`authorize.rs`); with a token (or `CORGEA_TOKEN` env) it verifies and stores. `--scope` selects the tenant subdomain and overrides `--url`.
 </important>

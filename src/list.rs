@@ -113,8 +113,8 @@ pub fn run(config: &Config, args: ListArgs) {
 
             table.push(vec![
                 issue.id.clone(),
-                issue.package.name.clone(),
-                issue.package.version.clone(),
+                issue.package.name.clone().unwrap_or("N/A".to_string()),
+                issue.package.version.clone().unwrap_or("N/A".to_string()),
                 issue
                     .package
                     .fix_version
@@ -123,7 +123,7 @@ pub fn run(config: &Config, args: ListArgs) {
                 issue.severity.clone().unwrap_or("N/A".to_string()),
                 issue.classification.clone().unwrap_or("N/A".to_string()),
                 issue.cve.clone().unwrap_or("N/A".to_string()),
-                issue.package.ecosystem.clone(),
+                issue.package.ecosystem.clone().unwrap_or("N/A".to_string()),
                 shortened_path,
             ]);
         }
@@ -163,6 +163,7 @@ pub fn run(config: &Config, args: ListArgs) {
                 Some(page.unwrap_or(1)),
                 page_size,
                 scan_id.clone(),
+                false,
             )
         };
         let issues_response = match fetch_result {
@@ -201,7 +202,13 @@ pub fn run(config: &Config, args: ListArgs) {
         if let Some(id) = scan_id.as_ref().filter(|_| !code_quality) {
             let mut page: u32 = 1;
             loop {
-                match utils::api::check_blocking_rules(&config.get_url(), id, Some(page), None) {
+                match utils::api::check_blocking_rules(
+                    &config.get_url(),
+                    id,
+                    Some(page),
+                    None,
+                    false,
+                ) {
                     Ok(rules) => {
                         if rules.block {
                             render_blocking_rules = true;

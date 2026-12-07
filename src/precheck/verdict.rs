@@ -13,69 +13,82 @@ const VERDICT_CONCURRENCY: usize = 8;
 
 /// Bounded worker pool over the verdict jobs. On client/request failure every
 /// job comes back `Unverifiable`; `block_reason` decides whether that
-/// fails closed for the selected mode. Order is preserved: result `i`
-/// belongs to job `i`.
+/// fails closed for the selected mode. A job with a `source` never reaches the
+/// vuln-api: its name@version would score the npm package, not what installs.
+/// Order is preserved: result `i` belongs to job `i`.
 pub(super) fn verdict_pool(
     jobs: Vec<tree::TreePackage>,
     cfg: &VerdictConfig,
     manager: PackageManager,
 ) -> Vec<(tree::TreePackage, VerdictStatus)> {
+    let off_registry = |job: &tree::TreePackage| {
+        job.source.as_ref().map(|source| {
+            VerdictStatus::Unverifiable(format!("resolved from {source}, not the npm registry"))
+        })
+    };
     let client = match crate::vuln_api::http_client() {
         Ok(c) => c,
         Err(e) => {
             return jobs
                 .into_iter()
-                .map(|j| (j, VerdictStatus::Unverifiable(e.clone())))
+                .map(|j| {
+                    let verdict =
+                        off_registry(&j).unwrap_or_else(|| VerdictStatus::Unverifiable(e.clone()));
+                    (j, verdict)
+                })
                 .collect();
         }
     };
 
-    if !jobs.is_empty() {
-        let n = jobs.len();
+    let n = jobs.iter().filter(|j| j.source.is_none()).count();
+    if n > 0 {
         let noun = if n == 1 { "package" } else { "packages" };
         eprintln!("checking {n} {noun} against Corgea vuln-api…");
     }
 
     let ecosystem = manager.ecosystem();
-    let verdicts =
-        pooled_map(
-            &jobs,
-            VERDICT_CONCURRENCY,
-            |job| match crate::vuln_api::check_package_version(
-                &client,
-                &cfg.base_url,
-                cfg.mode.auth_token(),
-                ecosystem,
-                &job.name,
-                &job.version,
-            ) {
-                Ok(resp) if resp.is_vulnerable => {
-                    // Any malicious match makes the whole verdict Malicious:
-                    // the stronger claim wins for mixed advisory sets, and
-                    // the payload keeps ALL matches so nothing is dropped.
-                    if resp.matches.iter().any(|m| m.is_malicious()) {
-                        VerdictStatus::Malicious(resp.matches)
-                    } else {
-                        VerdictStatus::Vulnerable(resp.matches)
-                    }
+    let verdicts = pooled_map(&jobs, VERDICT_CONCURRENCY, |job| {
+        if let Some(verdict) = off_registry(job) {
+            return verdict;
+        }
+        match crate::vuln_api::check_package_version(
+            &client,
+            &cfg.base_url,
+            cfg.mode.auth_token(),
+            ecosystem,
+            &job.name,
+            &job.version,
+        ) {
+            Ok(resp) if resp.is_vulnerable => {
+                // Any malicious match makes the whole verdict Malicious:
+                // the stronger claim wins for mixed advisory sets, and
+                // the payload keeps ALL matches so nothing is dropped.
+                if resp.matches.iter().any(|m| m.is_malicious()) {
+                    VerdictStatus::Malicious(resp.matches)
+                } else {
+                    VerdictStatus::Vulnerable(resp.matches)
                 }
-                Ok(_) => VerdictStatus::Clean,
-                Err(e) => VerdictStatus::Unverifiable(e.to_string()),
-            },
-        );
+            }
+            Ok(_) => VerdictStatus::Clean,
+            Err(e) => VerdictStatus::Unverifiable(e.to_string()),
+        }
+    });
     jobs.into_iter().zip(verdicts).collect()
 }
 
-/// Authenticated mode fails closed: lookup errors block instead of warning.
-pub(super) fn authenticated_verdict(opts: &PrecheckOptions) -> bool {
+/// Whether the gate fails closed: lookup errors, resolution errors, skipped
+/// targets and a degraded tree block instead of warning. True in
+/// authenticated mode or with the `install_gate_fail_closed` setting. The
+/// one definition of fail-closed; it never decides whether a token is sent.
+pub(super) fn fail_closed(opts: &PrecheckOptions) -> bool {
     opts.verdict
         .as_ref()
-        .is_some_and(|cfg| cfg.mode.auth_token().is_some())
+        .is_some_and(|cfg| cfg.mode.auth_token().is_some() || cfg.fail_closed_without_token)
 }
 
-/// The verdict config when running in fail-open public mode; `None` when
-/// verdicts are off or authenticated. The one definition of "public mode",
-/// dual of `authenticated_verdict`.
+/// The verdict config when running in public mode (no token sent); `None`
+/// when verdicts are off or authenticated. The one definition of "public
+/// mode". Whether it fails open is `fail_closed`'s call.
 pub(super) fn public_verdict(opts: &PrecheckOptions) -> Option<&VerdictConfig> {
     opts.verdict
         .as_ref()
@@ -165,7 +178,13 @@ pub(super) fn apply_verdicts(
 
     let mut transitive = Vec::new();
     for (pkg, verdict) in results {
-        if let Some(indices) = named.get(&(norm(&pkg.name), pkg.version.clone())) {
+        // Named targets resolve against the npm registry, so a row from
+        // another source is a different artifact even at the same version.
+        let exact = match pkg.source {
+            None => named.get(&(norm(&pkg.name), pkg.version.clone())),
+            Some(_) => None,
+        };
+        if let Some(indices) = exact {
             for &i in indices {
                 if let TargetOutcome::Resolved { verdict: v, .. } = &mut outcomes[i] {
                     *v = verdict.clone();
@@ -208,6 +227,7 @@ pub(super) fn apply_verdicts(
             transitive.push(TreeOutcome {
                 name: pkg.name,
                 version: pkg.version,
+                source: pkg.source,
                 origin,
                 verdict,
             });
@@ -242,24 +262,14 @@ pub(super) fn block_reason(report: &PrecheckReport, opts: &PrecheckOptions) -> O
         return None;
     }
     // A resolution error means no verdict was obtained for that target, so
-    // in authenticated mode it fails closed like `Unverifiable` — otherwise a
+    // a fail-closed gate blocks it like `Unverifiable` — otherwise a
     // registry outage silently bypasses the gate. A `Skipped` outcome is a
     // git/URL/path direct reference with no registry `name@version` to check
-    // at all; authenticated mode blocks that unverifiable target too, so the
+    // at all; a fail-closed gate blocks that unverifiable target too, so the
     // org guarantee can't be sidestepped with `pip install git+https://…`.
     // `--force` is the escape for all of these.
-    let fail_closed = authenticated_verdict(opts);
-    // Authenticated mode also fails closed when a manager that HAS a tree
-    // resolver (pip/npm/uv) degraded to `NamedOnly`: the whole transitive set
-    // went unverified, which can hide the vulnerable package the gate exists
-    // to catch. (yarn/pnpm have no resolver, so their NamedOnly is inherent
-    // and not a failure — left to the named-only warning.)
-    let tree_degraded_unchecked = report.manager.has_tree_resolver()
-        && matches!(report.tree, Some(TreeReport::NamedOnly { .. }));
-    if report.verdicts().any(|v| v.blocks(fail_closed))
-        || (fail_closed
-            && (report.error_count() > 0 || report.skipped_count() > 0 || tree_degraded_unchecked))
-    {
+    let fail_closed = fail_closed(opts);
+    if report.verdicts().any(|v| v.blocks(fail_closed)) || (fail_closed && unverified(report)) {
         // Malware outranks the existing-tree/Findings split below.
         if report.malicious_count() > 0 {
             return Some(BlockReason::Malware);
@@ -280,6 +290,21 @@ pub(super) fn block_reason(report: &PrecheckReport, opts: &PrecheckOptions) -> O
         }
     }
     None
+}
+
+/// Whether any part of the would-install set went unverified — what a
+/// fail-closed gate blocks beyond known-bad verdicts: an unverifiable
+/// verdict, a resolution error, a skipped git/URL/path target, or a manager
+/// that HAS a tree resolver (pip/npm/uv) degraded to `NamedOnly`, leaving the
+/// transitive set unchecked. (yarn/pnpm have no resolver, so their NamedOnly
+/// is inherent and not a failure — left to the named-only warning.)
+pub(super) fn unverified(report: &PrecheckReport) -> bool {
+    let tree_degraded_unchecked = report.manager.has_tree_resolver()
+        && matches!(report.tree, Some(TreeReport::NamedOnly { .. }));
+    report.unverifiable_count() > 0
+        || report.error_count() > 0
+        || report.skipped_count() > 0
+        || tree_degraded_unchecked
 }
 
 /// Named install targets whose resolved version was published within
@@ -309,7 +334,7 @@ pub(super) fn fresh_named_targets(
 /// (`report.bare_install`) or manifest-declared `PreExisting` findings may
 /// blame the existing tree.
 fn blames_existing_tree(report: &PrecheckReport, opts: &PrecheckOptions) -> bool {
-    let fail_closed = authenticated_verdict(opts);
+    let fail_closed = fail_closed(opts);
     let named_blocks = report.named_verdicts().any(|v| v.blocks(fail_closed));
     if report.vulnerable_count() == 0 || named_blocks {
         return false;
@@ -402,8 +427,8 @@ mod tests {
     }
 
     /// Predicate matrix: force ⇒ never block; vulnerable blocks in every
-    /// verdict mode; unverifiable/error/skipped findings block only in
-    /// authenticated mode.
+    /// verdict mode; unverifiable/error/skipped findings block only when the
+    /// gate fails closed (authenticated mode or the setting).
     #[test]
     fn block_predicate_matrix() {
         let clean = {
@@ -498,6 +523,43 @@ mod tests {
             );
             assert!(!should_block_install(report, &authenticated_opts(true)));
         }
+
+        // The install_gate_fail_closed setting: public mode (no token) blocks
+        // exactly what authenticated mode blocks, and --force still escapes.
+        let mut degraded_tree = {
+            let mut o = resolved_outcome("pkg", "1.0.0");
+            set_verdict(&mut o, VerdictStatus::Clean);
+            report_with(vec![o])
+        };
+        degraded_tree.tree = Some(TreeReport::NamedOnly {
+            reason: "pip dry-run failed".to_string(),
+        });
+        let fail_closed_public = |force| {
+            let mut opts = public_opts(force);
+            opts.verdict.as_mut().unwrap().fail_closed_without_token = true;
+            opts
+        };
+        for report in [
+            &clean,
+            &vulnerable,
+            &malicious,
+            &unverifiable,
+            &resolution_error,
+            &skipped,
+            &degraded_tree,
+        ] {
+            assert_eq!(
+                should_block_install(report, &fail_closed_public(false)),
+                should_block_install(report, &authenticated_opts(false)),
+                "the setting must block exactly what authenticated mode blocks"
+            );
+            assert!(!should_block_install(report, &fail_closed_public(true)));
+        }
+        assert!(should_block_install(
+            &degraded_tree,
+            &fail_closed_public(false)
+        ));
+        assert!(!should_block_install(&degraded_tree, &public_opts(false)));
     }
 
     /// A clean named outcome plus a vulnerable transitive tree finding must
@@ -513,6 +575,7 @@ mod tests {
             transitive: vec![TreeOutcome {
                 name: "evildep".to_string(),
                 version: "0.4.2".to_string(),
+                source: None,
                 origin: TreeOrigin::Transitive,
                 verdict: VerdictStatus::Vulnerable(vec![]),
             }],
@@ -538,6 +601,7 @@ mod tests {
         let tree_vulnerable = |origin| TreeOutcome {
             name: "dep".to_string(),
             version: "1.0.0".to_string(),
+            source: None,
             verdict: VerdictStatus::Vulnerable(vec![vm("A-1", None)]),
             origin,
         };
@@ -589,6 +653,7 @@ mod tests {
                 transitive: vec![TreeOutcome {
                     name: "evildep".to_string(),
                     version: "0.4.2".to_string(),
+                    source: None,
                     origin: TreeOrigin::PreExisting,
                     verdict,
                 }],
@@ -621,6 +686,7 @@ mod tests {
             transitive: vec![TreeOutcome {
                 name: "stickydep".to_string(),
                 version: "1.0.0".to_string(),
+                source: None,
                 verdict: VerdictStatus::Vulnerable(vec![vm("A-2", None)]),
                 origin: TreeOrigin::PreExisting,
             }],
@@ -787,6 +853,7 @@ mod tests {
                 token: "test-token".to_string(),
             },
             public_hint: None,
+            fail_closed_without_token: false,
         };
 
         let jobs: Vec<tree::TreePackage> = ["a", "b", "evil", "c", "d", "e"]
@@ -794,6 +861,7 @@ mod tests {
             .map(|n| tree::TreePackage {
                 name: n.to_string(),
                 version: "1.0.0".to_string(),
+                source: None,
                 requested: false,
             })
             .collect();
@@ -819,6 +887,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn verdict_pool_never_scores_an_off_registry_row_from_its_npm_twin() {
+        let stub = crate::vuln_api_stub::spawn_with_statuses(
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        );
+        let cfg = VerdictConfig {
+            base_url: stub.base_url.clone(),
+            mode: super::super::VerdictMode::Authenticated {
+                token: "test-token".to_string(),
+            },
+            public_hint: None,
+            fail_closed_without_token: false,
+        };
+        let pkg = |source: Option<&str>| tree::TreePackage {
+            name: "safe".to_string(),
+            version: "1.2.3".to_string(),
+            source: source.map(str::to_string),
+            requested: false,
+        };
+        let results = verdict_pool(
+            vec![pkg(Some("https://evil.example/")), pkg(None)],
+            &cfg,
+            PackageManager::Bun,
+        );
+        let verdicts: Vec<_> = results.iter().map(|(_, v)| v).collect();
+        assert!(
+            matches!(
+                verdicts[..],
+                [VerdictStatus::Unverifiable(reason), VerdictStatus::Clean]
+                    if reason == "resolved from https://evil.example/, not the npm registry"
+            ),
+            "{verdicts:?}"
+        );
+    }
+
     /// `pooled_map` maps every item and preserves order at any concurrency
     /// (1 = serial, 8 > item count = all workers spawn but some drain empty).
     #[test]
@@ -841,6 +945,7 @@ mod tests {
         let pkg = |name: &str, requested: bool| tree::TreePackage {
             name: name.to_string(),
             version: "1.0.0".to_string(),
+            source: None,
             requested,
         };
         let results = vec![
@@ -868,6 +973,7 @@ mod tests {
         tree::TreePackage {
             name: name.to_string(),
             version: version.to_string(),
+            source: None,
             requested,
         }
     }

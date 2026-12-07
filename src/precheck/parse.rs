@@ -23,10 +23,13 @@ pub struct ParsedInstall {
 }
 
 /// `pip install` / `uv pip install` argument list (everything after the
-/// verb). Carries the `--pre` flag through so prerelease resolution applies
-/// to both pip and uv pip install.
-pub fn parse_pip_install_args(args: &[String]) -> Result<ParsedInstall, String> {
-    let mut parsed = build_parsed_install(extract_pip_positionals(args)?, parse_pypi_spec);
+/// verb); `manager` is `Pip` or `Uv`. Carries the `--pre` flag through so
+/// prerelease resolution applies to both pip and uv pip install.
+pub fn parse_pip_install_args(
+    manager: PackageManager,
+    args: &[String],
+) -> Result<ParsedInstall, String> {
+    let mut parsed = build_parsed_install(extract_pip_positionals(manager, args)?, parse_pypi_spec);
     parsed.allow_prerelease = pip_allows_prerelease(args);
     Ok(parsed)
 }
@@ -95,8 +98,8 @@ pub fn parse_install_args(
     args: &[String],
 ) -> Result<ParsedInstall, String> {
     match manager {
-        PackageManager::Pip => parse_pip_install_args(args),
-        PackageManager::Npm | PackageManager::Yarn | PackageManager::Pnpm => {
+        PackageManager::Pip => parse_pip_install_args(manager, args),
+        PackageManager::Npm | PackageManager::Bun | PackageManager::Yarn | PackageManager::Pnpm => {
             let default_tag = npm_default_tag(args);
             Ok(build_parsed_install(
                 extract_node_positionals(manager, args),
@@ -125,29 +128,25 @@ pub enum UvCommand<'a> {
     /// `uv sync` — installs the locked project environment; gated from
     /// `uv.lock`. (`uv lock` stays passthrough: it installs nothing.)
     Sync,
+    /// The flag at this index may take the next word and hide `pip`'s verb.
+    Ambiguous {
+        flag: usize,
+    },
 }
 
 /// Skip leading uv global flags (and their values) to where the uv
 /// subcommand starts, so install-shaped commands behind global flags
 /// (`uv --project ./app sync`, `uv --quiet add x`) classify as the
 /// subcommand instead of falling through to `Passthrough` ungated.
-pub fn uv_subcommand(cmd: &[String]) -> &[String] {
-    let mut i = 0;
-    while i < cmd.len() {
-        let a = &cmd[i];
-        if a == "--" {
-            return &cmd[(i + 1).min(cmd.len())..];
-        }
-        if !a.starts_with('-') {
-            return &cmd[i..];
-        }
-        i += if !a.contains('=') && takes_value(PackageManager::Uv, a) {
-            2
-        } else {
-            1
-        };
+/// `cmd` from uv's subcommand on, past any leading global flags, routed like
+/// every other manager (`super::find_subcommand`). `Err` holds the index of a
+/// leading flag that may take the next word and hide a gated verb.
+pub(super) fn uv_subcommand(cmd: &[String]) -> Result<&[String], usize> {
+    match super::find_subcommand(PackageManager::Uv, cmd) {
+        super::Route::FlagsOnly => Ok(&[]),
+        super::Route::Verb(i) => Ok(&cmd[i..]),
+        super::Route::Ambiguous(flag) => Err(flag),
     }
-    &[]
 }
 
 pub fn classify_uv_command(cmd: &[String]) -> UvCommand<'_> {
@@ -157,7 +156,10 @@ pub fn classify_uv_command(cmd: &[String]) -> UvCommand<'_> {
             // (`uv pip --quiet install x` is valid) — skip them like
             // `uv_subcommand` does, or the verb lands in Passthrough
             // ungated.
-            let rest = uv_subcommand(&cmd[1..]);
+            let rest = match uv_subcommand(&cmd[1..]) {
+                Ok(rest) => rest,
+                Err(flag) => return UvCommand::Ambiguous { flag: flag + 1 },
+            };
             match rest.first().map(String::as_str) {
                 Some("install" | "i") => UvCommand::PipInstall {
                     install_args: &rest[1..],
@@ -398,18 +400,20 @@ struct PositionalSplit {
 }
 
 /// Known install flags that take a separate value argument, per manager.
-/// The fallback heuristic in [`skip_unknown_flag`] only skips URL/path-like
-/// values, so a bare-word value (`-w my-workspace`) would otherwise parse —
-/// and get verified or blocked — as a package spec. Not exhaustive; the
-/// heuristic still backstops anything unlisted. The same letter can differ
-/// by manager: npm's `-w <name>` takes a value, while pnpm's `-w`
-/// (workspace-root) and yarn's `-W` are boolean.
+/// Any other flag is treated as boolean, so its value parses — and gets
+/// verified or blocked — as a package spec. That errs toward checking: an
+/// unknown flag must never hide the target after it. A wrongly kept URL or
+/// path value shows as skipped and blocks only under fail-closed; a bare
+/// word is looked up as a package. `--flag=value` avoids both. The
+/// same letter can differ by manager: npm's `-w <name>` takes a value,
+/// while pnpm's `-w` (workspace-root) and yarn's `-W` are boolean.
 pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
     match manager {
         PackageManager::Npm => matches!(
             flag,
             "-w" | "--workspace"
                 | "--prefix"
+                | "-C"
                 | "--registry"
                 | "--tag"
                 | "--omit"
@@ -427,6 +431,35 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--userconfig"
                 | "--globalconfig"
                 | "--depth"
+                | "--proxy"
+                | "--https-proxy"
+                | "--noproxy"
+                | "--cafile"
+                | "--ca"
+                | "--cert"
+                | "--key"
+                | "--save-prefix"
+        ),
+        // From `bun add --help`. `-c`/`--config` and `--catalog` take only an
+        // attached value: bun reads the next token as a package spec. bun 1.3
+        // also installs the token after `--filter`, `--libc`, `--env-file` and
+        // `--minimum-release-age-excludes`, so it is checked as a spec.
+        PackageManager::Bun => matches!(
+            flag,
+            "--cwd"
+                | "-F"
+                | "--registry"
+                | "--omit"
+                | "--cpu"
+                | "--os"
+                | "--backend"
+                | "--linker"
+                | "--cache-dir"
+                | "--ca"
+                | "--cafile"
+                | "--network-concurrency"
+                | "--concurrent-scripts"
+                | "--minimum-release-age"
         ),
         PackageManager::Pnpm => matches!(
             flag,
@@ -439,6 +472,16 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--virtual-store-dir"
                 | "--modules-dir"
                 | "--lockfile-dir"
+                | "-F"
+                | "--filter-prod"
+                | "--global-dir"
+                | "--cache-dir"
+                | "--state-dir"
+                | "--proxy"
+                | "--https-proxy"
+                | "--http-proxy"
+                | "--env-file"
+                | "--save-prefix"
         ),
         PackageManager::Yarn => matches!(
             flag,
@@ -451,6 +494,9 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--global-folder"
                 | "--link-folder"
                 | "--preferred-cache-folder"
+                | "--proxy"
+                | "--https-proxy"
+                | "--use-yarnrc"
                 // yarn-classic's monorepo dir redirect: missing it makes
                 // `yarn --cwd packages/app add x` classify the VALUE as the
                 // verb → ungated passthrough.
@@ -497,6 +543,13 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "--optional"
                 | "--bounds"
                 | "--script"
+                | "-t"
+                | "--target"
+                | "--prefix"
+                | "-b"
+                | "--build-constraints"
+                | "--python-platform"
+                | "--python-version"
         ),
         PackageManager::Pip => matches!(
             flag,
@@ -535,6 +588,10 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
                 | "-C"
                 | "--global-option"
                 | "--hash"
+                | "--log-file"
+                | "--local-log"
+                | "--build-constraint"
+                | "--root-user-action"
         ),
     }
 }
@@ -546,8 +603,7 @@ pub(super) fn takes_value(manager: PackageManager, flag: &str) -> bool {
 /// `--save-dev`, `--no-save`, ...) are dropped on their own. Flags
 /// that take a value can be written as either `--flag=value` or
 /// `--flag value`; known value-taking flags ([`takes_value`]) skip the
-/// next token outright, anything else skips it only if it looks like a
-/// value (a URL / path), never like a package spec.
+/// next token, and any other flag is boolean: the next token stays a spec.
 fn extract_node_positionals(manager: PackageManager, args: &[String]) -> PositionalSplit {
     let mut out = PositionalSplit::default();
     let mut i = 0;
@@ -584,7 +640,7 @@ fn extract_node_positionals(manager: PackageManager, args: &[String]) -> Positio
                 i += 2;
                 continue;
             }
-            i = skip_unknown_flag(args, i);
+            i += 1;
             continue;
         }
         out.specs.push(a.clone());
@@ -593,33 +649,15 @@ fn extract_node_positionals(manager: PackageManager, args: &[String]) -> Positio
     out
 }
 
-/// Advance past an unknown flag at `i`. `--flag=value` is self-contained;
-/// otherwise peek at the next arg and skip it too if it doesn't look like
-/// a package spec (contains `://` or is path-like) — see the heuristic
-/// rationale on [`extract_node_positionals`].
-fn skip_unknown_flag(args: &[String], i: usize) -> usize {
-    if args[i].contains('=') {
-        return i + 1;
-    }
-    let next_is_value = args
-        .get(i + 1)
-        .map(|n| {
-            !n.starts_with('-')
-                && (n.contains("://")
-                    || n.starts_with('/')
-                    || n.starts_with("./")
-                    || n.starts_with('~'))
-        })
-        .unwrap_or(false);
-    i + if next_is_value { 2 } else { 1 }
-}
-
 /// pip's argument grammar is more structured than npm's: there are
 /// known flags that take a value (`-r FILE`, `-c FILE`, `-e PATH`,
 /// `--index-url URL`, `--target DIR`, ...). We special-case `-r/-c/-e`
-/// because they affect behaviour, and treat the rest with the same
-/// liberal heuristic as npm.
-fn extract_pip_positionals(args: &[String]) -> Result<PositionalSplit, String> {
+/// because they affect behaviour; other flags follow [`takes_value`] as
+/// for npm. `uv pip install` (`manager == Uv`) also takes uv's valued flags.
+fn extract_pip_positionals(
+    manager: PackageManager,
+    args: &[String],
+) -> Result<PositionalSplit, String> {
     let mut out = PositionalSplit::default();
     let mut i = 0;
     while i < args.len() {
@@ -687,11 +725,13 @@ fn extract_pip_positionals(args: &[String]) -> Result<PositionalSplit, String> {
             continue;
         }
         if a.starts_with('-') {
-            if !a.contains('=') && takes_value(PackageManager::Pip, a) {
+            let valued = takes_value(PackageManager::Pip, a)
+                || (manager == PackageManager::Uv && takes_value(PackageManager::Uv, a));
+            if !a.contains('=') && valued {
                 i += 2;
                 continue;
             }
-            i = skip_unknown_flag(args, i);
+            i += 1;
             continue;
         }
         out.specs.push(a.clone());
@@ -1020,6 +1060,100 @@ mod tests {
     }
 
     #[test]
+    fn unknown_flag_never_hides_the_next_target() {
+        // An unknown flag is treated as boolean: whatever follows it stays
+        // visible to the gate. A URL/path target that an unknown flag
+        // swallowed would install unchecked even in fail-closed mode.
+        for target in [
+            "https://x.test/evil.tgz",
+            "/abs/pkg",
+            "./pkg",
+            "~/pkg",
+            "lodash",
+        ] {
+            let args = vec!["--some-unknown-flag".to_string(), target.to_string()];
+            for manager in [
+                PackageManager::Npm,
+                PackageManager::Pnpm,
+                PackageManager::Yarn,
+            ] {
+                let p = extract_node_positionals(manager, &args);
+                assert_eq!(p.specs, vec![target.to_string()], "{manager:?} {target}");
+            }
+            let p = extract_pip_positionals(PackageManager::Pip, &args).unwrap();
+            assert_eq!(p.specs, vec![target.to_string()], "pip {target}");
+        }
+        // npm 8-10 have no `node-gyp` config key (npm 11 does): npm 10
+        // installs the token after `--node-gyp`, so it must stay a spec.
+        let args = vec!["--node-gyp".to_string(), "left-pad".to_string()];
+        let p = extract_node_positionals(PackageManager::Npm, &args);
+        assert_eq!(p.specs, vec!["left-pad".to_string()]);
+    }
+
+    #[test]
+    fn known_valued_flags_skip_their_path_or_url_value() {
+        // Unknown flags are boolean, so a valued flag missing from
+        // `takes_value` turns its URL/path value into a target that blocks
+        // under fail-closed (and, for a bare `npm install -C <dir>`, hides
+        // the root redirect the gate refuses).
+        use PackageManager::*;
+        for (manager, flag, value) in [
+            (Npm, "--registry", "https://registry.example.com/"),
+            (Npm, "--prefix", "/opt/node"),
+            (Npm, "-C", "../other-project"),
+            (Npm, "--cache", "~/.npm-cache"),
+            (Npm, "--userconfig", "./.npmrc"),
+            (Npm, "--proxy", "http://proxy.local:3128"),
+            (Npm, "--https-proxy", "http://proxy.local:3128"),
+            (Npm, "--cafile", "/etc/ssl/ca.pem"),
+            (Npm, "--save-prefix", "~"),
+            (Pnpm, "-F", "./apps/web"),
+            (Pnpm, "--https-proxy", "http://proxy.local:3128"),
+            (Pnpm, "--global-dir", "~/.pnpm-global"),
+            (Yarn, "--proxy", "http://proxy.local:3128"),
+            (Yarn, "--use-yarnrc", "./.yarnrc"),
+            (Uv, "--target", "./vendor"),
+            (Uv, "-b", "./build-constraints.txt"),
+        ] {
+            let args = vec![flag.to_string(), value.to_string(), "lodash".to_string()];
+            let p = extract_node_positionals(manager, &args);
+            assert_eq!(p.specs, vec!["lodash".to_string()], "{manager:?} {flag}");
+        }
+        for (flag, value) in [
+            ("--log-file", "/tmp/pip.log"),
+            ("--build-constraint", "./bc.txt"),
+        ] {
+            let args = vec![flag.to_string(), value.to_string(), "flask".to_string()];
+            let p = extract_pip_positionals(PackageManager::Pip, &args).unwrap();
+            assert_eq!(p.specs, vec!["flask".to_string()], "pip {flag}");
+        }
+    }
+
+    #[test]
+    fn uv_pip_install_skips_uv_valued_flags() {
+        // `uv pip install` takes uv's valued flags on top of pip's. (`uv add`
+        // and `uv pip sync` parse through `extract_node_positionals`, covered
+        // by `known_valued_flags_skip_their_path_or_url_value`.)
+        for (flag, value) in [
+            ("--default-index", "https://idx.example/simple"),
+            ("--index", "https://idx.example/simple"),
+            ("-p", "/usr/bin/python3"),
+            ("--constraints", "./constraints.txt"),
+            ("-b", "./build-constraints.txt"),
+            ("--build-constraints", "./build-constraints.txt"),
+            ("--config-file", "./uv.toml"),
+            ("--target", "./vendor"),
+            ("--prefix", "./venv"),
+            ("--python-platform", "/x86_64-manylinux_2_28"),
+        ] {
+            let args = vec![flag.to_string(), value.to_string(), "flask".to_string()];
+            let p = parse_pip_install_args(PackageManager::Uv, &args).unwrap();
+            let names: Vec<_> = p.targets.iter().map(|t| t.display.clone()).collect();
+            assert_eq!(names, vec!["flask".to_string()], "uv pip {flag}");
+        }
+    }
+
+    #[test]
     fn pnpm_and_yarn_boolean_workspace_flags_keep_the_spec() {
         // pnpm's `-w` (--workspace-root) and yarn's `-W` are boolean —
         // the next token is the package being installed.
@@ -1039,6 +1173,47 @@ mod tests {
         ];
         let p = extract_node_positionals(PackageManager::Pnpm, &args);
         assert_eq!(p.specs, vec!["lodash".to_string()]);
+    }
+
+    #[test]
+    fn bun_install_args_parse_as_npm_specs() {
+        let targets = |xs: &[&str]| {
+            let args: Vec<String> = xs.iter().map(|s| s.to_string()).collect();
+            parse_install_args(PackageManager::Bun, &args)
+                .expect("parse")
+                .targets
+        };
+        let t = targets(&["lodash@4.17.20", "-d"]);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].name, "lodash");
+        assert!(matches!(&t[0].kind, TargetKind::Npm(NpmSpec::Exact(v)) if v == "4.17.20"));
+
+        let t = targets(&["-D", "@scope/pkg@^1"]);
+        assert_eq!(t[0].name, "@scope/pkg");
+        assert!(matches!(&t[0].kind, TargetKind::Npm(NpmSpec::Range(r)) if r == "^1"));
+
+        let t = targets(&["-g", "pkg"]);
+        assert_eq!(t[0].name, "pkg");
+        assert!(matches!(t[0].kind, TargetKind::Npm(NpmSpec::Latest)));
+
+        let t = targets(&["alias@npm:debug@4.3.4"]);
+        assert!(matches!(t[0].kind, TargetKind::Unverifiable { .. }));
+
+        for flag in ["--cwd", "-F", "--registry", "--omit"] {
+            let t = targets(&[flag, "value", "pkg"]);
+            let names: Vec<&str> = t.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, ["pkg"], "flag {flag}");
+        }
+        for flag in [
+            "--filter",
+            "--libc",
+            "--env-file",
+            "--minimum-release-age-excludes",
+        ] {
+            let t = targets(&[flag, "value", "pkg"]);
+            let names: Vec<&str> = t.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, ["value", "pkg"], "flag {flag}");
+        }
     }
 
     #[test]
@@ -1101,7 +1276,7 @@ mod tests {
                 "add".to_string(),
                 "requests".to_string(),
             ];
-            let sub = uv_subcommand(&cmd);
+            let sub = uv_subcommand(&cmd).unwrap();
             assert_eq!(
                 sub.first().map(String::as_str),
                 Some("add"),
@@ -1506,7 +1681,7 @@ mod tests {
             "-e".to_string(),
             "./local".to_string(),
         ];
-        let p = extract_pip_positionals(&args).unwrap();
+        let p = extract_pip_positionals(PackageManager::Pip, &args).unwrap();
         assert_eq!(
             p.requirements_files,
             vec![PathBuf::from("reqs.txt"), PathBuf::from("other.txt")]
@@ -1532,7 +1707,7 @@ mod tests {
             "-cconstraints.txt".to_string(),
             "-e./local".to_string(),
         ];
-        let p = extract_pip_positionals(&args).unwrap();
+        let p = extract_pip_positionals(PackageManager::Pip, &args).unwrap();
         assert_eq!(p.requirements_files, vec![PathBuf::from("reqs.txt")]);
         assert!(p.specs.contains(&"-e ./local".to_string()));
         assert!(!p.specs.contains(&"-cconstraints.txt".to_string()));
@@ -1551,7 +1726,7 @@ mod tests {
             "build".to_string(),
             "requests".to_string(),
         ];
-        let p = extract_pip_positionals(&args).unwrap();
+        let p = extract_pip_positionals(PackageManager::Pip, &args).unwrap();
         assert_eq!(p.specs, vec!["requests".to_string()]);
     }
 

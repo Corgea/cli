@@ -21,6 +21,11 @@ pub(super) fn exec_install_with_args(
 /// one manager with a conventional alias, so a missing `pip` retries `pip3`.
 /// The error names the binary and any fallback tried.
 pub(super) fn resolve_binary(binary: &str) -> Result<std::path::PathBuf, String> {
+    let shim = std::env::var("CORGEA_SHIM");
+    let binary = match shim.as_deref() {
+        Ok("pip3") if binary == "pip" => "pip3",
+        _ => binary,
+    };
     if let Ok(p) = which::which(binary) {
         return Ok(p);
     }
@@ -59,21 +64,25 @@ pub(super) fn exec_command_with_stdio(
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
 
     let mut command = Command::new(&resolved);
-    command.args(&os_args);
+    command.args(&os_args).env_remove("CORGEA_SHIM");
     if stdout_to_stderr {
         command.stdout(std::io::stderr());
     }
-    match command.status() {
-        Ok(status) => status.code().unwrap_or_else(|| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                if let Some(sig) = status.signal() {
-                    return 128 + sig;
-                }
-            }
-            1
-        }),
+    // On Unix corgea becomes the package manager, so Ctrl-C reaches only it,
+    // the shell waits for it to exit, and its exit status is the shell's.
+    // shortcut: Windows still waits on status(), so Ctrl-C reaches corgea
+    // too; revisit if the shims ship for Windows shells.
+    #[cfg(unix)]
+    let result = {
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+        let _ = std::io::stdout().flush();
+        Err::<std::process::ExitStatus, _>(command.exec())
+    };
+    #[cfg(not(unix))]
+    let result = command.status();
+    match result {
+        Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
             // Name the resolved path: it may be the pip3 fallback, not `binary`.
             eprintln!("failed to exec {}: {}", resolved.display(), e);

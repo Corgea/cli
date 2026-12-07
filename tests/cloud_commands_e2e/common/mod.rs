@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -401,6 +401,7 @@ pub(crate) fn assert_ancestor_lookup_request(
     assert_query(request, "status", "complete")?;
     assert_query(request, "exclude_pull_requests", "true")?;
     assert_query(request, "full_project_state", "true")?;
+    assert_default_run_scan_configs(request)?;
     if let Ok(branch) = query_value(request, "branch") {
         return Err(format!(
             "a lookup by commit must not ask for branch {branch}"
@@ -452,6 +453,7 @@ pub(crate) fn assert_baseline_lookup_request(
     assert_query(request, "engine", "corgea-blast")?;
     assert_query(request, "status", "complete")?;
     assert_query(request, "exclude_pull_requests", "true")?;
+    assert_default_run_scan_configs(request)?;
     match (require_clean, query_value(request, "worktree_dirty")) {
         (true, Ok(value)) if value == "false" => {}
         (true, _) => return Err("the second walk must ask for clean scans only".to_string()),
@@ -470,6 +472,15 @@ pub(crate) fn assert_baseline_lookup_request(
     };
     assert_query(request, "full_project_state", "true")?;
     assert_query(request, "branch", branch)
+}
+
+/// A run without `--scan-type` uploads no `scan_configs`, and says so on every
+/// baseline lookup with an empty value. Present rather than omitted, because
+/// the parameter being there is what makes the server drop scans whose
+/// settings differ from this run's.
+fn assert_default_run_scan_configs(request: &CapturedRequest) -> Result<(), String> {
+    assert_query(request, "comparable_scan_configs", "")?;
+    assert_query(request, "comparable_target_policies", "")
 }
 
 pub(crate) fn query_value(request: &CapturedRequest, key: &str) -> Result<String, String> {
@@ -738,7 +749,27 @@ pub(crate) fn git_project() -> GitProject {
 }
 
 pub(crate) fn run_git(path: &Path, args: &[&str]) -> Output {
-    let output = Command::new("git")
+    // Git exports GIT_DIR, GIT_INDEX_FILE and friends to hooks; inherited,
+    // they would point these commands at the hook's repository, not `path`.
+    // Drop git's own list of them, the one `./harness pre-commit` unsets, and
+    // keep the rest (author, global config, SSH) as the caller set them.
+    static LOCAL_ENV_VARS: OnceLock<String> = OnceLock::new();
+    let local_env_vars = LOCAL_ENV_VARS.get_or_init(|| {
+        let output = Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .expect("run git rev-parse --local-env-vars");
+        assert!(
+            output.status.success(),
+            "git rev-parse --local-env-vars failed"
+        );
+        String::from_utf8(output.stdout).expect("UTF-8 variable names")
+    });
+    let mut command = Command::new("git");
+    for name in local_env_vars.lines() {
+        command.env_remove(name);
+    }
+    let output = command
         .args(args)
         .current_dir(path)
         .output()
@@ -768,9 +799,14 @@ pub(crate) fn verify_request() -> ExpectedRequest {
     )
 }
 
+/// The project the fixture's BLAST uploads land in, as both `/scan/configs` and
+/// the upload response name it.
+pub(crate) const UPLOAD_PROJECT_ID: i64 = 91;
+
 /// Every BLAST run reads the project's include rules before deciding whether a
 /// previous scan can be reused and before packaging, so files Corgea would
-/// classify away can still be forced into the archive.
+/// classify away can still be forced into the archive. The same answer names
+/// the project the upload will land in.
 pub(crate) fn scan_settings_request(project: &str) -> ExpectedRequest {
     scan_settings_request_with(project, &[])
 }
@@ -780,7 +816,7 @@ pub(crate) fn scan_settings_request_with(project: &str, include_paths: &[&str]) 
     let project = project.to_string();
     let body = json!({
         "status": "ok",
-        "project": null,
+        "project": {"id": UPLOAD_PROJECT_ID, "name": project},
         "settings": {"include_paths": include_paths, "ignore_paths": []}
     });
     expected_request(
@@ -984,29 +1020,73 @@ pub(crate) fn append_wait_plan(
         "read completed scan issues",
         move |request| {
             assert_authenticated_request(request, Method::GET, &issue_path)?;
-            assert_query(request, "page", "1")?;
-            assert_query(request, "page_size", "30")
+            assert_summary_issue_query(request)
         },
         json_response(regular_issue_page(scan_id, project)),
     ));
+    expected.push(sca_issues_request(scan_id, empty_issue_page()));
+}
+
+/// The summary's read of the scan's dependency findings, which follows the
+/// code-issue read on every `scan` and `wait`.
+pub(crate) fn sca_issues_request(scan_id: &str, page: Value) -> ExpectedRequest {
+    let path = format!("/api/v1/scan/{scan_id}/issues/sca");
+    expected_request(
+        "read SCA issues",
+        move |request| {
+            assert_authenticated_request(request, Method::GET, &path)?;
+            assert_query(request, "page", "1")?;
+            assert_query(request, "page_size", "30")
+        },
+        json_response(page),
+    )
 }
 
 pub(crate) fn assert_issue_summary(stdout: &str, context: &str) {
-    for (urgency, count) in [("CR", 1), ("HI", 2), ("ME", 1), ("LO", 0)] {
-        let row = format!("{urgency:<20} | {count}");
-        assert!(stdout.contains(&row), "missing {row:?}\n{context}");
+    let plain = regex::Regex::new("\x1b\\[[0-9;]*m")
+        .unwrap()
+        .replace_all(stdout, "");
+    for line in [
+        "4 findings in this scan: 4 open, 0 in other states, 0 in dependencies.",
+        "Total open                           1     2       1    0      4",
+        "Open                                 1     2       1    0      4",
+    ] {
+        assert!(plain.contains(line), "missing {line:?}\n{context}");
     }
-    let total = format!("{:<20} | 4", "Total");
-    assert!(stdout.contains(&total), "missing {total:?}\n{context}");
+}
+
+pub(crate) fn assert_summary_issue_query(request: &CapturedRequest) -> Result<(), String> {
+    assert_query(request, "page", "1")?;
+    assert_query(request, "page_size", "30")?;
+    assert_query(request, "show_false_positives", "true")
+}
+
+/// `plan` with the request labeled `label` answered by `response` instead.
+pub(crate) fn answer_with(
+    mut plan: Vec<ExpectedRequest>,
+    label: &str,
+    response: StubResponse,
+) -> Vec<ExpectedRequest> {
+    let request = plan
+        .iter_mut()
+        .find(|request| request.label == label)
+        .unwrap_or_else(|| panic!("no request labeled {label:?} in the plan"));
+    request.response = response;
+    plan
 }
 
 pub(crate) fn blast_plan(sha: &str) -> Vec<ExpectedRequest> {
     blast_upload_plan(sha, false, true)
 }
 
-/// BLAST upload contract. `include_sca` covers `--fail-on malicious` (SCA fetch).
-pub(crate) fn blast_upload_plan(sha: &str, dirty: bool, include_sca: bool) -> Vec<ExpectedRequest> {
-    blast_plan_for(sha, dirty, include_sca, true)
+/// BLAST upload contract. `malicious_dependency` makes the scan's dependency
+/// findings hold one malicious package; otherwise it has none.
+pub(crate) fn blast_upload_plan(
+    sha: &str,
+    dirty: bool,
+    malicious_dependency: bool,
+) -> Vec<ExpectedRequest> {
+    blast_plan_for(sha, dirty, malicious_dependency, true)
 }
 
 /// The same contract for `--target`, which names the files to upload and so
@@ -1027,7 +1107,7 @@ pub(crate) fn blast_excluded_upload_plan(sha: &str) -> Vec<ExpectedRequest> {
 fn blast_plan_for(
     sha: &str,
     dirty: bool,
-    include_sca: bool,
+    malicious_dependency: bool,
     look_for_baseline: bool,
 ) -> Vec<ExpectedRequest> {
     let patch_sha = sha.to_string();
@@ -1096,23 +1176,93 @@ fn blast_plan_for(
             "read regular BLAST issues",
             move |request| {
                 assert_authenticated_request(request, Method::GET, &issue_path)?;
-                assert_query(request, "page", "1")?;
-                assert_query(request, "page_size", "30")
+                assert_summary_issue_query(request)
             },
             json_response(empty_issue_page()),
         ),
-    ]);
-    if include_sca {
-        let sca_path = "/api/v1/scan/blast-scan-123/issues/sca".to_string();
-        plan.push(expected_request(
-            "read malicious SCA issues",
-            move |request| {
-                assert_authenticated_request(request, Method::GET, &sca_path)?;
-                assert_query(request, "page", "1")?;
-                assert_query(request, "page_size", "30")
+        sca_issues_request(
+            "blast-scan-123",
+            if malicious_dependency {
+                malicious_sca_issue_page()
+            } else {
+                empty_issue_page()
             },
-            json_response(malicious_sca_issue_page()),
-        ));
-    }
+        ),
+    ]);
     plan
+}
+
+/// Git exports `GIT_DIR` and `GIT_INDEX_FILE` to hooks, and `./harness
+/// pre-commit` runs this suite from one. The fixture must still build its own
+/// repository, not rewrite the one the hook points at, and keep the git
+/// settings that are not about a repository, such as the author.
+#[test]
+fn git_project_leaves_the_hook_repository_alone() {
+    let hook_repo = TempDir::new().expect("create hook repository");
+    run_git(hook_repo.path(), &["init", "--quiet"]);
+    std::fs::write(hook_repo.path().join("kept.txt"), "kept\n").expect("write file");
+    run_git(hook_repo.path(), &["add", "kept.txt"]);
+    let git_dir = hook_repo.path().join(".git");
+    let before = snapshot(&git_dir);
+
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "common::git_project_under_a_hook_environment",
+            "--ignored",
+        ])
+        .env("GIT_DIR", &git_dir)
+        .env("GIT_INDEX_FILE", git_dir.join("index"))
+        .env("GIT_AUTHOR_NAME", HOOK_AUTHOR)
+        .output()
+        .expect("run fixture under a hook environment");
+
+    let after = snapshot(&git_dir);
+    let changed: Vec<_> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "fixture wrote to the hook repository: {changed:?}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.contains("test common::git_project_under_a_hook_environment ... ok"),
+        "fixture failed under a hook environment\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+const HOOK_AUTHOR: &str = "Hook Author";
+
+/// Every file under `dir` with its bytes, keyed by path.
+fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read hook repository") {
+            let path = entry.expect("read hook repository entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("read hook repository file");
+                files.insert(path, bytes);
+            }
+        }
+    }
+    files
+}
+
+#[test]
+#[ignore = "run by git_project_leaves_the_hook_repository_alone with a hook's git environment"]
+fn git_project_under_a_hook_environment() {
+    let project = git_project();
+    // The parent sets the author; a direct `--ignored` run only builds the fixture.
+    if std::env::var("GIT_AUTHOR_NAME").as_deref() == Ok(HOOK_AUTHOR) {
+        let author = run_git(project.path(), &["log", "-1", "--format=%an"]);
+        assert_eq!(String::from_utf8_lossy(&author.stdout).trim(), HOOK_AUTHOR);
+    }
 }

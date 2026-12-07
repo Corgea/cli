@@ -20,12 +20,12 @@
 //! One scan may only stand in for another when it answers the same question,
 //! which is a stricter test than "same commit". Doghouse already settled what
 //! that means for its own server-side dedupe (`ScanManager._find_reusable_scan`):
-//! same commit, not a pull-request scan, an explicitly clean worktree, and
-//! matching scan configuration and policies. The checks here are the client-side
-//! half of that rule, and where the API cannot yet prove the match — the scan's
-//! configured scan types and target policies are not exposed on any read
-//! endpoint — the flag refuses the run rather than guessing (see `main.rs`,
-//! where `--scan-type`/`--policy` conflict with it).
+//! same project and commit, not a pull-request scan, an explicitly clean
+//! worktree, and matching scan configuration and policies. The checks here are
+//! the client-side half of that rule, and where the API cannot yet prove the
+//! match — the scan's configured scan types and target policies are not exposed
+//! on any read endpoint — the flag refuses the run rather than guessing (see
+//! `main.rs`, where `--scan-type`/`--policy` conflict with it).
 //!
 //! `--exclude` is the one narrowing flag that only warns. It is typically a
 //! fixed line in a pipeline template rather than a per-run choice, and reusing a
@@ -35,8 +35,9 @@
 use crate::config::Config;
 use crate::scanners::blast::{classify_scan_status, format_scan_warnings, ScanState};
 use crate::utils;
-use crate::utils::api::ScanResponse;
+use crate::utils::api::{ProjectScope, ScanResponse, Unscoped, UploadProject};
 use chrono::{DateTime, Utc};
+use corgea::statusln;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -122,6 +123,7 @@ pub fn parse_window(raw: &str) -> Result<Duration, String> {
 pub fn resolve_reusable_scan(
     config: &Config,
     project_name: &str,
+    upload_project: &UploadProject,
     skip: &SkipRecentScan,
     exclude: Option<&str>,
     ignore_dirty_worktree: bool,
@@ -145,12 +147,12 @@ pub fn resolve_reusable_scan(
 
     if worktree_dirty {
         if ignore_dirty_worktree {
-            println!(
+            statusln!(
                 "Ignoring dirty worktree (--ignore-dirty-worktree); treating this as a scan of commit {}.",
                 short
             );
         } else {
-            println!(
+            statusln!(
                 "Working tree does not match commit {} exactly (git status reports uncommitted changes), so no scan of that commit describes what would be scanned here - running a new scan.",
                 short
             );
@@ -159,14 +161,39 @@ pub fn resolve_reusable_scan(
         }
     }
 
-    println!(
+    let project = match upload_project.scope(project_name) {
+        Ok(project) => project,
+        Err(Unscoped::NewProject) => {
+            statusln!(
+                "Corgea has no project '{}' for this repository yet, so there is no earlier scan of commit {} to reuse - running a new scan.",
+                project_name,
+                short
+            );
+            print_skipped_marker(None);
+            return None;
+        }
+        // `IncludeRules::reuse_refusal` turns a failed lookup away first, so
+        // this only keeps the answer right for any other caller.
+        Err(Unscoped::LookupFailed) => {
+            log::warn!(
+                "Could not look up the Corgea project this upload lands in, so no scan of commit {} can be shown to be its own. Running a new scan.",
+                short
+            );
+            print_skipped_marker(None);
+            return None;
+        }
+    };
+
+    statusln!(
         "Checking Corgea for a scan of commit {} in project '{}' from the last {}...",
-        short, project_name, skip.label
+        short,
+        project_name,
+        skip.label
     );
 
     let found = match find_reusable_scan(
         config,
-        project_name,
+        project,
         &sha,
         skip.window,
         Utc::now(),
@@ -185,16 +212,17 @@ pub fn resolve_reusable_scan(
     };
 
     let Some((scan, age)) = found else {
-        println!(
+        statusln!(
             "No reusable scan of commit {} in the last {}; running a new scan.",
-            short, skip.label
+            short,
+            skip.label
         );
         print_skipped_marker(None);
         return None;
     };
 
     if let Some(reason) = ignore_rules_refusal(&scan, ignore_paths) {
-        println!(
+        statusln!(
             "Not reusing scan {}: {reason}. Running a new scan.",
             scan.id
         );
@@ -212,11 +240,13 @@ pub fn resolve_reusable_scan(
         return None;
     }
 
-    println!(
+    statusln!(
         "Skipping scan: commit {} was already scanned {} ago by scan {}.",
-        short, age, scan.id
+        short,
+        age,
+        scan.id
     );
-    println!("Reporting on that scan instead - blocking rules and report output are unchanged.");
+    statusln!("Reporting on that scan instead - blocking rules and report output are unchanged.");
     // A reusable scan is one of the whole commit, and an `--exclude` upload is
     // recorded dirty, so a reused scan was never narrowed the way this run asks.
     // The gate below can therefore fail on a file this command line excludes,
@@ -266,7 +296,7 @@ fn ignore_rules_refusal(scan: &ScanResponse, current: Option<&[String]>) -> Opti
 /// scan. `Err` is a lookup failure, `Ok(None)` a clean miss.
 fn find_reusable_scan(
     config: &Config,
-    project_name: &str,
+    project: ProjectScope<'_>,
     sha: &str,
     window: Duration,
     now: DateTime<Utc>,
@@ -276,7 +306,7 @@ fn find_reusable_scan(
     loop {
         let response = utils::api::query_scans_for_commit(
             &config.get_url(),
-            project_name,
+            project.name,
             sha,
             page,
             SCAN_LOOKUP_PAGE_SIZE,
@@ -286,8 +316,15 @@ fn find_reusable_scan(
         if scans.is_empty() {
             return Ok(None);
         }
-        if let Some(reusable) =
-            select_reusable_scan(&scans, sha, now, window, ignore_dirty_worktree)
+        // Only the pick is narrowed to this project. The checks after it read
+        // the whole page: a page of another project's scans is not the end of
+        // this one's.
+        let ours: Vec<ScanResponse> = scans
+            .iter()
+            .filter(|scan| project.holds(scan))
+            .cloned()
+            .collect();
+        if let Some(reusable) = select_reusable_scan(&ours, sha, now, window, ignore_dirty_worktree)
         {
             return Ok(Some((reusable.scan.clone(), reusable.age)));
         }
@@ -346,10 +383,10 @@ pub fn report_scan_not_skipped() {
 fn print_skipped_marker(reused_scan_id: Option<&str>) {
     match reused_scan_id {
         Some(scan_id) => {
-            println!("{}=true", SKIPPED_MARKER);
-            println!("CORGEA_SCAN_ID={}", scan_id);
+            statusln!("{}=true", SKIPPED_MARKER);
+            statusln!("CORGEA_SCAN_ID={}", scan_id);
         }
-        None => println!("{}=false", SKIPPED_MARKER),
+        None => statusln!("{}=false", SKIPPED_MARKER),
     }
 }
 

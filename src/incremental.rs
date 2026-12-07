@@ -51,7 +51,8 @@
 use crate::config::Config;
 use crate::manifest::{Manifest, MANIFEST_VERSION};
 use crate::scanners::blast::{classify_scan_status, ScanState};
-use crate::utils::api::{self, ScanResponse};
+use crate::utils::api::{self, ScanResponse, Unscoped, UploadProject};
+use corgea::statusln;
 use git2::Repository;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -242,8 +243,8 @@ impl IncrementalPlan {
         };
         match added {
             0 => {}
-            1 => println!("Incremental scan: also analyzing 1 force-included file."),
-            count => println!("Incremental scan: also analyzing {count} force-included files."),
+            1 => statusln!("Incremental scan: also analyzing 1 force-included file."),
+            count => statusln!("Incremental scan: also analyzing {count} force-included files."),
         }
         Ok(plan)
     }
@@ -273,6 +274,11 @@ pub struct DiffSources<'a> {
     pub manifest: Option<&'a Manifest>,
     /// The project's ignore rules now, `None` when they could not be read.
     pub ignore_paths: Option<&'a [String]>,
+    /// The `scan_configs` the upload will carry, so only scans run with the
+    /// same settings are offered as a baseline.
+    pub scan_configs: Option<&'a str>,
+    /// `--policy` as the upload will carry it, for the same reason.
+    pub policy: Option<&'a str>,
 }
 
 /// What an incremental scan of this upload would cover.
@@ -282,10 +288,11 @@ pub struct DiffSources<'a> {
 pub fn resolve_incremental_plan(
     config: &Config,
     project_name: &str,
+    upload_project: &UploadProject,
     sources: DiffSources<'_>,
 ) -> Result<IncrementalPlan, FullScanReason> {
-    let (plan, summary) = plan_diff(config, project_name, &sources)?;
-    println!("{summary}");
+    let (plan, summary) = plan_diff(config, project_name, upload_project, &sources)?;
+    statusln!("{summary}");
     Ok(plan)
 }
 
@@ -293,8 +300,28 @@ pub fn resolve_incremental_plan(
 fn plan_diff(
     config: &Config,
     project_name: &str,
+    upload_project: &UploadProject,
     sources: &DiffSources<'_>,
 ) -> Result<(IncrementalPlan, String), FullScanReason> {
+    let project = match upload_project.scope(project_name) {
+        Ok(project) => project,
+        Err(Unscoped::NewProject) => {
+            return Err(FullScanReason::new(
+                FullScanCause::NoBaselineScan,
+                format!(
+                    "Corgea has no project '{project_name}' for this repository yet, so \
+                     there is no earlier scan to diff against"
+                ),
+            ))
+        }
+        Err(Unscoped::LookupFailed) => {
+            return Err(FullScanReason::new(
+                FullScanCause::BaselineLookupFailed,
+                "the Corgea project this upload lands in could not be looked up, so no \
+                 earlier scan can be shown to be its own. Run with --verbose for the error",
+            ))
+        }
+    };
     // Optional, because a checksum diff needs no repository. Only the git diff
     // below does, and it reports its absence by its real name.
     let repo = Repository::discover(".").ok();
@@ -324,10 +351,16 @@ fn plan_diff(
     // after this branch forked. It also finds the earlier runs of a detached
     // CI pipeline, which recorded no branch for a name to match.
     let mut lookup = BaselineLookup::NotFound;
+    let query = api::BaselineQuery {
+        project,
+        engine: BLAST_ENGINE,
+        scan_configs: sources.scan_configs,
+        policy: sources.policy,
+    };
     if let Some(ancestry) = &ancestry {
         lookup = match find_ancestor_baseline(
             config,
-            project_name,
+            &query,
             ancestry,
             checksums_usable,
             own_root.as_deref(),
@@ -351,14 +384,14 @@ fn plan_diff(
                 // scan of this branch behind a page of dirty ones still beats
                 // trunk's.
                 let (own, trunks) = candidates.split_at(usize::from(branch.is_some()));
-                match find_baseline(config, project_name, Some(own), checksums_usable) {
+                match find_baseline(config, &query, Some(own), checksums_usable) {
                     BaselineLookup::NotFound => {
-                        find_baseline(config, project_name, Some(trunks), checksums_usable)
+                        find_baseline(config, &query, Some(trunks), checksums_usable)
                     }
                     found => found,
                 }
             }
-            None => find_baseline(config, project_name, None, checksums_usable),
+            None => find_baseline(config, &query, None, checksums_usable),
         };
     }
     let baseline = match lookup {
@@ -866,7 +899,7 @@ fn join_or(branches: &[String]) -> String {
 /// it one query for the project's newest usable scan on any branch.
 fn find_baseline(
     config: &Config,
-    project_name: &str,
+    query: &api::BaselineQuery<'_>,
     branches: Option<&[String]>,
     checksums_usable: bool,
 ) -> BaselineLookup {
@@ -878,7 +911,7 @@ fn find_baseline(
     // Pass one will take a baseline of either kind, so it cannot ask the server
     // to drop what is not known-clean: that is how a git-less scan reports
     // itself, and those are the ones carrying checksums.
-    let found = search_baseline(config, project_name, &searches, checksums_usable, false);
+    let found = search_baseline(config, query, &searches, checksums_usable, false);
     if !checksums_usable || branches.is_none() || !matches!(found, BaselineLookup::NotFound) {
         return found;
     }
@@ -889,13 +922,13 @@ fn find_baseline(
     // them is a baseline this would otherwise report as not existing. A
     // checksum baseline is already ruled out, so nothing is left for the
     // filter to wrongly exclude.
-    search_baseline(config, project_name, &searches, checksums_usable, true)
+    search_baseline(config, query, &searches, checksums_usable, true)
 }
 
 /// One walk of the project's scans, newest first, over `searches` in order.
 fn search_baseline(
     config: &Config,
-    project_name: &str,
+    query: &api::BaselineQuery<'_>,
     searches: &[Option<&str>],
     checksums_usable: bool,
     require_clean: bool,
@@ -914,8 +947,7 @@ fn search_baseline(
             budget -= 1;
             let response = match api::query_baseline_scans(
                 &url,
-                project_name,
-                BLAST_ENGINE,
+                query,
                 branch,
                 require_clean,
                 page,
@@ -933,10 +965,13 @@ fn search_baseline(
                 }
             };
 
-            let scans = response.scans.unwrap_or_default();
+            let mut scans = response.scans.unwrap_or_default();
             if scans.is_empty() {
                 break;
             }
+            // After the end-of-list check: a page of another project's scans
+            // is not the last page.
+            scans.retain(|scan| query.project.holds(scan));
             // Newest first, so the first match on this branch is the best
             // available and no later page can improve on it. Matched
             // client-side too: a backend that ignored the branch filter would
@@ -1098,7 +1133,7 @@ impl Ancestry {
 /// is at least as far back, so none of its scans could be closer.
 fn find_ancestor_baseline(
     config: &Config,
-    project_name: &str,
+    query: &api::BaselineQuery<'_>,
     ancestry: &Ancestry,
     checksums_usable: bool,
     own_root: Option<&str>,
@@ -1108,7 +1143,7 @@ fn find_ancestor_baseline(
     for batch in ancestry.shas.chunks(ANCESTOR_LOOKUP_BATCH) {
         match search_ancestor_batch(
             &url,
-            project_name,
+            query,
             ancestry,
             batch,
             checksums_usable,
@@ -1136,7 +1171,7 @@ fn find_ancestor_baseline(
 /// the rest on that account.
 fn search_ancestor_batch(
     url: &str,
-    project_name: &str,
+    query: &api::BaselineQuery<'_>,
     ancestry: &Ancestry,
     batch: &[String],
     checksums_usable: bool,
@@ -1164,8 +1199,7 @@ fn search_ancestor_batch(
     for page in 1..=SCAN_LOOKUP_MAX_PAGES {
         let response = match api::query_baseline_scans_at_commits(
             url,
-            project_name,
-            BLAST_ENGINE,
+            query,
             batch,
             // Only a checksum baseline may have been dirty, so without one
             // the server can drop what could never qualify.
@@ -1180,10 +1214,11 @@ fn search_ancestor_batch(
                 return best.map_or(BaselineLookup::LookupFailed, BaselineLookup::Found);
             }
         };
-        let scans = response.scans.unwrap_or_default();
+        let mut scans = response.scans.unwrap_or_default();
         if scans.is_empty() {
             break;
         }
+        scans.retain(|scan| query.project.holds(scan));
         if let Some(scan) =
             nearest_ancestor_baseline(&scans, ancestry, checksums_usable, own_root, git_diffable)
         {
@@ -2141,7 +2176,12 @@ mod tests {
 
         for depth in [1, 2] {
             let clone = dir.path().join(format!("depth-{depth}"));
-            let status = std::process::Command::new("git")
+            let mut command = std::process::Command::new("git");
+            // A hook's inherited GIT_INDEX_FILE would take the clone's checkout.
+            for var in crate::utils::generic::GIT_LOCAL_ENV_VARS {
+                command.env_remove(var);
+            }
+            let status = command
                 .args(["clone", "--quiet", "--depth", &depth.to_string()])
                 .arg(format!("file://{}", origin.display()))
                 .arg(&clone)
@@ -2255,6 +2295,8 @@ mod tests {
             exclude_narrowed: false,
             manifest: None,
             ignore_paths: None,
+            scan_configs: None,
+            policy: None,
         };
 
         let (plan, _) = plan_git_diff(&baseline, Some(&repo), &sources).expect("a plan");
@@ -2333,6 +2375,8 @@ mod tests {
             exclude_narrowed: false,
             manifest: None,
             ignore_paths: None,
+            scan_configs: None,
+            policy: None,
         };
         let cause = |sources: &DiffSources<'_>, repo: Option<&Repository>| {
             plan_git_diff(&baseline, repo, sources)
@@ -2387,6 +2431,8 @@ mod tests {
                 exclude_narrowed: false,
                 manifest: archived,
                 ignore_paths: now,
+                scan_configs: None,
+                policy: None,
             },
         )
     }

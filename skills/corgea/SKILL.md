@@ -68,6 +68,9 @@ corgea scan --sbom sbom.cdx.json               # SBOM to a custom file
 corgea scan --include-image myapp:1.2.3        # Also scan a fully built container image
 corgea scan --include-image myapp:1.2.3 --include-image ghcr.io/acme/api:latest  # Repeatable
 corgea scan --project-name my-service          # Override project name
+corgea scan --format agent                     # Results summary as TSV records for coding agents
+corgea scan --format json --fail-on HI         # One JSON document on stdout; progress on stderr
+corgea scan --format quiet --block-on criticals  # No summary; the exit code carries the gate
 corgea scan --project-naming-mode sparse-postfixed  # One project per sparse-checkout service (monorepo-jsoar-agent)
 corgea scan --skip-if-commit-scanned-recently  # Reuse a recent scan of this commit instead of scanning again
 corgea scan --skip-if-commit-scanned-recently --scanned-within 4h  # Window for "recently" (default 24h)
@@ -96,6 +99,15 @@ Removing, disabling or editing a project ignore rule (scan settings → File Ign
 
 `--project-naming-mode sparse-postfixed` names the project for a monorepo service cloned with a sparse checkout: the default project name (the repository name) followed by the checked-out top-level folders, joined with dots — `monorepo-jsoar-agent`, or `monorepo-common.jsoar-agent` for two folders. A nested folder counts as its top-level folder (`services/payments` gives `monorepo-services`), root files listed in the sparse checkout (`package.json`) are left out, characters outside `A-Za-z0-9._-` become `_`, and the name is cut at 100 characters. It only applies at the repository root of a sparse checkout; anywhere else it warns and the default name is used. It cannot be combined with `--project-name`. `upload`, `list` and `wait` take the same flag, so pass it there too to reach the same project.
 
+When the scan finishes, `scan` and `wait` print one results summary. Pass `--format agent` when you are a coding agent reading the output:
+
+- no `--format`: tables of open issues by severity, of dependency findings (malicious and vulnerable packages), and of every code finding by status (open, fix in progress, fixed, accepted risk, false positive, duplicate), then the results link. A `Malware: N malicious packages` line follows the counts when the dependencies hold malware. When the server reports each dependency finding's status, the open count and the open issues table include open dependency findings (malicious and vulnerable rows), and the `Malware:` line says how many are open and how many have no status. When the dependency findings cannot be read, the summary prints `dependencies not fetched` and the error instead of a dependency table. Colors only on a terminal without `NO_COLOR`; no spinners or `\r` redraws on a pipe.
+- `agent`: tab-separated records, each kind under its own `record` header row: `gate` first (result `pass|fail|none`, exit code, condition, tripped count), then `scan`, open counts by `severity` (open code and dependency findings, plus an `unrated` row when open dependency findings have no severity), counts by `status` with what each status means (code findings only), `dependency` rows for `malicious` and `vulnerable` packages (counts by severity, `unrated`, `total`), then the same columns for the open ones as `dependency_open` rows when the server reports statuses, plus a `dependency_no_status` count when some have status `null`, or one `dependency_error` record when they could not be read, and up to five open `issue` rows (critical first) to fix first. `Hint: Run ...` lines for `corgea ls --issues --scan-id <id> --json` and `corgea inspect --issue <id>` go to stderr, as does every progress line, `CORGEA_SCAN_SKIPPED=` included, so stdout holds only the records.
+- `json`: one document with `schema_version: 2`, `scan`, `gate`, `total_findings` (code and dependency findings; `null` when the dependency findings could not be read), `open_findings` (open code and dependency findings; `null` when the dependency findings could not be read or the server does not report the status of the dependency findings it returned), `by_status` (code findings only, so `by_status.open` leaves out the open dependency findings that `open_findings` counts; each with `critical`, `high`, `medium`, `low`, `total`), `dependencies` (`malicious` and `vulnerable`, each with the four severities, `unrated` and `total`, plus `total`, `open` (the same shape for open findings), `untriaged` (findings with no status) and `error`; `open` and `untriaged` are `null` when the server returned dependency findings without a status, and zeros when it returned none), `unrecognized`, `fix_first` and `results_url`. When the dependency findings could not be read, `dependencies.error` holds the error and its counts are `null`. `scan.reused_recent_scan` appears with `--skip-if-commit-scanned-recently`. Every other line the run prints, `CORGEA_SCAN_SKIPPED=` included, goes to stderr.
+- `quiet`: no summary.
+
+There is no `--format human`: omit the flag for tables. Agent environments are not detected for `scan` and `wait` (unlike `deps`), so an agent must pass `--format agent` or `--format json`. Open counts only findings with status `open` that are not held as false positives. Dependency findings count as open when the server reports status `open`; a finding with status `null` has no triage record and counts in the totals only, as on the Dependencies page. Against a server that does not report dependency status, dependency findings count in every status and none count as open. `unrated` counts dependency findings whose severity is missing or not one of the four. `--fail-on` still counts every finding except false positives, as before, so its exit code is unchanged. Exit codes are the same in every format, and `--format` is independent of `--out-format`/`--out-file` and `--sbom`.
+
 `--only-uncommitted` and `--target` are mutually exclusive. `--fail-on`, `--fail`, and `--block-on` are mutually exclusive.
 
 On Corgea webapp v1.82.0 or newer, `--only-uncommitted` uploads the whole project and names the changed files, so the server records a partial scan and does not replace the branch's latest full scan. An older webapp is sent only the changed files — the previous behavior — which it records as the branch's latest scan. The CLI reads `GET /api/version` to choose; a missing or unreadable version takes the older upload, because that server would reject the partial-scan one.
@@ -104,7 +116,7 @@ On Corgea webapp v1.82.0 or newer, `--only-uncommitted` uploads the whole projec
 
 `--skip-if-commit-scanned-recently` reuses the project's most recent reusable scan of the current commit instead of starting a duplicate, when one ran inside the `--scanned-within` window (default `24h`; accepts `90s`, `30m`, `4h`, `7d`, and a bare number as hours). The reused scan takes the new scan's place for the rest of the command — results table, `--block-on` gate and its exit code, `--out-file` report — so the pipeline behaves the same either way. It prints `CORGEA_SCAN_SKIPPED=true` plus `CORGEA_SCAN_ID=<id>` on a reuse and `CORGEA_SCAN_SKIPPED=false` when a scan runs, so a later step can branch on it.
 
-Reuse requires a candidate that answers the same question: a completed `corgea-blast` scan of that commit, on a branch rather than a pull request, from an explicitly clean worktree, reporting no scanner problems. Anything else runs a real scan (nothing in the window, a failed or still-running scan, a worktree `git status` reports changes in, or a failed lookup). `--ignore-dirty-worktree` (requires `--skip-if-commit-scanned-recently`) overrides the dirty-worktree half of that test: reuse proceeds even if this worktree is dirty or the prior scan recorded `worktree_dirty=true`. A prior scan that never reported the flag is still not reused. A new scan still reports the real dirty status. An unresolvable commit is a hard error (exit 1). Because the API exposes neither a scan's configured scan types and target policies nor whether it bundled a container image, a run that changes what gets scanned cannot be matched against a candidate, so the flag cannot be combined with `--scan-type`, `--policy`, `--include-image`, `--include`, `--only-uncommitted`, or `--target`. `--exclude` is allowed but warns on a skip: what gets reused is a scan of the whole commit, so the results and the gate can cover files the run would have skipped (over-reporting, never under-reporting).
+Reuse requires a candidate that answers the same question: a completed `corgea-blast` scan of that commit in the project the upload lands in (matched by repository URL, so a same-name project for another remote does not count), on a branch rather than a pull request, from an explicitly clean worktree, reporting no scanner problems. Anything else runs a real scan (no project for this repository yet, nothing in the window, a failed or still-running scan, a worktree `git status` reports changes in, or a failed lookup). `--ignore-dirty-worktree` (requires `--skip-if-commit-scanned-recently`) overrides the dirty-worktree half of that test: reuse proceeds even if this worktree is dirty or the prior scan recorded `worktree_dirty=true`. A prior scan that never reported the flag is still not reused. A new scan still reports the real dirty status. An unresolvable commit is a hard error (exit 1). Because the API exposes neither a scan's configured scan types and target policies nor whether it bundled a container image, a run that changes what gets scanned cannot be matched against a candidate, so the flag cannot be combined with `--scan-type`, `--policy`, `--include-image`, `--include`, `--only-uncommitted`, or `--target`. `--exclude` is allowed but warns on a skip: what gets reused is a scan of the whole commit, so the results and the gate can cover files the run would have skipped (over-reporting, never under-reporting).
 
 ### Upload — `corgea upload [report]`
 
@@ -128,6 +140,8 @@ By default `upload` prints the scan page URL so you can track the results. Pass 
 corgea wait                                    # Wait for latest scan
 corgea wait SCAN_ID                            # Wait for a specific scan
 corgea wait --project-naming-mode sparse-postfixed  # Latest scan of the sparse-checkout service's project
+corgea wait SCAN_ID --format json              # Results summary as JSON (see Scan for --format)
+corgea wait --format agent                     # TSV records; the gate record reads "none"
 ```
 
 Waiting (`corgea scan`, `corgea wait`, `corgea upload --wait`) exits 1 if the
@@ -273,7 +287,7 @@ parse (network, auth, unknown package spec, bad version) emit
 command-line usage (missing arguments, unknown flags) gets the CLI's
 standard usage text on stderr instead, also exit 2.
 
-### Install Wrappers — `corgea pip|npm|yarn|pnpm|uv <args...>`
+### Install Wrappers — `corgea pip|npm|bun|yarn|pnpm|uv <args...>`
 
 Run a package manager through Corgea's install gate. Install commands with
 named targets are resolved against the public registry first, then each
@@ -282,15 +296,18 @@ package's publish time is shown for provenance (`published <age> ago at
 <UTC timestamp>`), but it never blocks.
 Baseline public CVE checks need no token: known-vulnerable or malicious
 versions block, but vuln-api lookup outages warn and continue because public
-mode is fail-open. A Corgea token on the default vuln-api enables
+mode is fail-open by default. A Corgea token on the default vuln-api enables
 authenticated enforcement; in that mode, verdict lookup failures, resolution
 errors, and unverifiable git/URL/path specs (including `pip install .`, PEP
 508 `name @ url` direct references, and npm GitHub shorthand `user/repo`) all
 block (fail-closed) unless `--force`. In public mode those same specs are
-noted, never blocked, and everything else passes through with the package
-manager's own exit code. The install verb
+noted, not blocked (unless `install_gate_fail_closed` is on, see below), and
+everything else passes through with the package manager's own exit code. The install verb
 is found behind global flags (`npm --loglevel silent install x` is still
-gated). Bare `npm install` (zero specs, project `package.json` found like npm
+gated). A leading flag the gate does not know, followed by a word that
+could be its value and hide an install verb (`npm --package x install y`),
+makes the command unverifiable: write `--package=x` or put the flag after
+the verb. Bare `npm install` (zero specs, project `package.json` found like npm
 finds it — nearest ancestor) is gated too: the full lockfile-resolved tree is
 verdicted, so a vulnerable lockfile blocks. `npm ci` (and aliases) is gated
 from the project lockfile directly.
@@ -304,12 +321,23 @@ a temp dir, never touching your lockfile), and `uv pip install` / `uv add` /
 verdicted, so a flagged **transitive** dependency blocks the install too,
 labeled by provenance (`(transitive)`, `(from requirements)`,
 `(already in package.json)`, `(locked)`). `uv sync` is gated from `uv.lock`
-(found like uv finds it — nearest ancestor). `yarn` and `pnpm` have no safe
+(found like uv finds it — nearest ancestor). `bun add`/`a`, `install`/`i`, `update`/`up`
+and `ci` (`-d`/`-D`/`-g` too) resolve via an isolated `bun <verb> --lockfile-only
+--ignore-scripts`; `bun add -g` resolves in an empty project. `yarn` and `pnpm` have no safe
 dry-run, so they verify the named targets only; bare `yarn`/`pnpm` installs
 run unchecked after a stderr note
-(`note: bare '<pm> <sub>' is not gated …`). Whenever a dry-run fails or an
-npm flag redirects the project root (`--prefix`, `-g`), the gate falls back
-to named-only and prints
+(`note: bare '<pm> <sub>' is not gated …`). A named, plainly global install
+(`npm install -g <pkg>`, `--global`, `--location=global`) resolves its tree
+in an empty temp project with npm's global (shallow) layout, since a global
+install ignores the CWD project. Its only other flags may be `--registry`,
+`--loglevel=`, `--ignore-scripts`, `--no-audit`, `--no-fund`, `--force`,
+`--silent`, `--quiet` and `--save-exact`. Any other flag, or a path, git or
+URL target, falls back to named-only. A bare `npm install -g`, like any bare
+install that redirects the project root (`--prefix`, `-C`), is refused before
+resolution because nothing named would be verified; `--force` runs it
+unchecked. Whenever a dry-run fails, an npm flag redirects a named install's
+project root (`--prefix`, `-C`), bun's `--cwd` is set, or the project is a bun
+workspace, the gate falls back to named-only and prints
 `warning: transitive dependencies not checked (…); only named packages were verified.`
 — for pip/uv, entries of `-r requirements.txt` files are still parsed and
 verified in that fallback. Verdict requests run in a bounded pool
@@ -354,8 +382,10 @@ corgea pip list                       # non-install subcommands pass straight th
 `"none"` can only appear for library callers that disable verdicts)
 and a `tree` object: `null` when no tree pass ran; otherwise `mode` is
 `"full"` (transitive checked) or `"named-only"` (with a `reason`), plus
-`resolved_count` and a `transitive[]` array of `{name, version, origin,
-verdict}` for packages beyond the named targets. Vulnerable `verdict`
+`resolved_count` and a `transitive[]` array of `{name, version, source,
+origin, verdict}` for packages beyond the named targets (`source` is the
+redacted origin of a bun package not from the npm registry, else `null`).
+Vulnerable `verdict`
 objects carry a `remediation` field: the safe version covering every
 advisory, or `null` when any advisory has no known fix. Known-malicious
 packages report a distinct verdict `status` of `malicious` (matches carry a
@@ -370,30 +400,47 @@ Baseline CVE checks need no token. The default vuln-api
 uses `CORGEA_TOKEN` (or the `corgea login` token) when present. A custom
 `CORGEA_VULN_API_URL` is public by default, even when a token exists; set
 `CORGEA_VULN_API_SEND_TOKEN_TO_CUSTOM_URL=1` to send the token to that
-custom URL and make lookup failures fail closed. Recency gate:
+custom URL and make lookup failures fail closed. To fail closed in public
+mode without sending the token to a custom URL, set `install_gate_fail_closed = true` in
+`~/.corgea/config.toml` (or `CORGEA_INSTALL_GATE_FAIL_CLOSED=1`; default off):
+unverifiable verdicts, lookup and resolution errors, skipped git/URL/path
+targets and a degraded dependency tree then block unless `--force`. It does
+not change where a token is sent. `--json` reports the configured policy as a
+top-level `fail_closed` boolean. Recency gate:
 `recency_gate` / `recency_threshold_days` in `~/.corgea/config.toml`, overridden
 by `CORGEA_RECENCY_GATE` and `CORGEA_RECENCY_THRESHOLD_DAYS`. Overrides for
 testing: `CORGEA_PYPI_REGISTRY`, `CORGEA_NPM_REGISTRY`, `CORGEA_VULN_API_URL`.
+
+#### Gate plain npm and pip (`corgea shims install|uninstall`)
+
+`corgea shims install [--shell zsh|bash|fish]` adds shell functions to your rc
+file so plain `npm`, `bun`, `yarn`, `pnpm`, `pip`, `pip3` and `uv` run through the
+gate (`npm install x` runs `corgea npm -- install x`), even after `nvm use`,
+pyenv or corepack reorder PATH. Flags after `npm` belong to npm: bypass the
+gate with `corgea npm --force install x`, or skip it with `command npm`.
+`corgea shims uninstall` removes them. Interactive shells only: scripts, CI,
+`sudo` and `python -m pip` stay ungated. Windows is not supported.
 
 #### Limitations
 
 The gate is a wrapper, not an enforcement boundary. By design it cannot catch:
 
 - **Direct invocation** — running the package manager itself (`pip`, `npm`,
-  `python -m pip`) skips the gate entirely.
+  `python -m pip`) skips the gate; `corgea shims install` covers plain `npm`/`pip`.
 - **Custom indexes/registries** — `--index-url`, `--registry`, and `.npmrc`/
   `pip.conf` overrides change where packages resolve from. The gate still
   verdicts each `name@version`, but it cannot vouch that a substituted
   registry serves the same artifact those advisories describe.
-- **Named-only fallback** — when a dry-run fails (old pip, broken resolution)
-  or `--prefix`/`-g` redirects npm's root, transitive dependencies install
-  unchecked behind the printed warning.
+- **Named-only fallback** — when a dry-run fails (old pip, broken resolution),
+  `--prefix`/`-C` redirects npm's root, or a `-g` install is not a named,
+  plainly global one (see above), transitive dependencies install unchecked
+  behind the printed warning.
 - **Ungated managers** — bare `yarn`/`pnpm` installs run unchecked (see the
   bare-install note above); only their named targets are verified.
 - **Ungated uv/yarn subcommands** — `uv run` (project sync on first run,
   `--with` packages), `uv tool install`/`uv tool run`, and
-  `yarn global add` install packages without a gate; each prints an
-  ungated note instead of passing silently.
+  `yarn global add`, `bun x` and `bun create` install packages without a gate; each prints an
+  ungated note instead of passing silently (the standalone `bunx` is not wrapped).
 
 ## Common Workflows
 
@@ -466,3 +513,4 @@ corgea scan --out-format sarif --out-file report.sarif --sbom bom.json  # SARIF 
 - **"token invalid" or authentication errors**: The user needs to authenticate with Corgea. Ask them to run `corgea login` (browser OAuth) or `corgea login <API_TOKEN>` to set up credentials. For single-tenant instances, use `corgea login --url https://<instance>.corgea.app <TOKEN>`. Tokens can also be set via the `CORGEA_API_TOKEN` environment variable.
 - **Third-party scanner not found**: `semgrep` or `snyk` must be installed and on `PATH`.
 - **Upload failures**: The CLI retries 3 times per file. Check file paths and permissions.
+- **`corgea scan` upload stops partway with "Failed to send request"**: The archive goes up in 50 MB chunks and each has 150 seconds to arrive, which a slow connection or VPN can miss. Set `CORGEA_UPLOAD_CHUNK_SIZE_MB` to a whole number from 1 to 50 (for example `CORGEA_UPLOAD_CHUNK_SIZE_MB=10 corgea scan`) to send smaller chunks.

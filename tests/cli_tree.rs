@@ -13,8 +13,8 @@
 mod common;
 
 use common::{
-    key, tree_harness, vulnerable_body, GateHarness, NPM_LOCK, RESOLUTION_FAILS, TREE_REPORT,
-    UV_COMPILED,
+    emit, key, malicious_body, tree_harness, vulnerable_body, GateHarness, BUN_LOCK, NPM_LOCK,
+    RESOLUTION_FAILS, TREE_REPORT, UV_COMPILED,
 };
 use std::collections::HashMap;
 use tempfile::TempDir;
@@ -156,6 +156,93 @@ fn transitive_vulnerable_blocks_install() {
         for needle in ["evildep", "CVE-2024-0002", "(transitive)"] {
             assert!(stdout.contains(needle), "{binary} stdout: {stdout}");
         }
+    }
+}
+
+#[test]
+fn bun_add_blocks_a_malicious_transitive() {
+    let mut checks = HashMap::new();
+    checks.insert(
+        key("npm", "evildep", "0.4.2"),
+        malicious_body("npm", "evildep", "0.4.2", "MAL-2024-0001", None),
+    );
+    let mut h = GateHarness::new()
+        .fake_tree_pm("bun", BUN_LOCK, 0)
+        .oldpkg_registry()
+        .vuln_checks(checks)
+        .in_project_dir()
+        .build();
+    let out = h
+        .cmd
+        .args(["bun", "add", "oldpkg@1.0.0"])
+        .output()
+        .expect("run corgea");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(h.recorded_argv(), None, "bun must not run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "evildep",
+        "known malicious",
+        "(transitive)",
+        "resolved from github:u/gitdep#abc1234",
+    ] {
+        assert!(stdout.contains(needle), "stdout: {stdout}");
+    }
+}
+
+#[test]
+fn bun_custom_registry_row_shows_its_version_and_redacted_source() {
+    let lock = r#"{"lockfileVersion":1,"packages":{
+  "oldpkg":["oldpkg@1.0.0","",{},"sha512-a"],
+  "safe":["safe@1.2.3","https://u:tok@evil.example/",{},"sha512-c"],}}"#;
+    let run = |args: &[&str]| {
+        let mut h = GateHarness::new()
+            .fake_tree_pm("bun", lock, 0)
+            .oldpkg_registry()
+            .in_project_dir()
+            .build();
+        let out = h.cmd.args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let stdout = run(&["bun", "add", "oldpkg@1.0.0"]);
+    assert!(
+        stdout.contains(
+            "safe@1.2.3 (transitive)  could not be verified: \
+             resolved from https://***@evil.example/, not the npm registry"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("tok"), "stdout: {stdout}");
+
+    let stdout = run(&["bun", "--json", "add", "oldpkg@1.0.0"]);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("stdout must be JSON");
+    let safe = parsed["tree"]["transitive"]
+        .as_array()
+        .expect("transitive array")
+        .iter()
+        .find(|t| t["name"] == "safe")
+        .expect("safe row");
+    assert_eq!(safe["version"], "1.2.3");
+    assert_eq!(safe["source"], "https://***@evil.example/");
+}
+
+#[test]
+fn bun_workspace_and_bunfig_registry_are_not_silent() {
+    let mut h = GateHarness::new()
+        .fake_tree_pm("bun", BUN_LOCK, 0)
+        .oldpkg_registry()
+        .with_project_file("package.json", r#"{"workspaces":["packages/*"]}"#)
+        .with_project_file("bunfig.toml", "[install]\nregistry = \"https://r.x/\"\n")
+        .build();
+    let out = h.cmd.args(["bun", "add", "oldpkg@1.0.0"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for needle in ["(bun workspaces are not resolved)", "bunfig.toml' sets"] {
+        assert!(stderr.contains(needle), "stderr: {stderr}");
     }
 }
 
@@ -456,6 +543,101 @@ fn npm_root_redirect_flag_degrades_to_named_only() {
             elsewhere.path().display()
         ))
     );
+}
+
+#[test]
+fn npm_global_short_cluster_never_spawns_the_dry_run() {
+    // `-gD` is `-g -D` to npm. Only the plain `-g` rewrite may resolve a
+    // global tree, so this degrades to named-only without a dry run.
+    let mut dry_run = std::path::PathBuf::new();
+    let mut h = GateHarness::new()
+        .script_with_paths("npm", |bin, marker| {
+            dry_run = bin.join("dry-run.txt");
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" --package-lock-only \"*) printf '%s' \"$*\" > '{dry}'; exit 1;; esac\nprintf '%s' \"$*\" > '{marker}'\nexit 0\n",
+                dry = dry_run.display(),
+                marker = marker.display(),
+            )
+        })
+        .oldpkg_registry()
+        .vuln_checks(HashMap::new())
+        .in_project_dir()
+        .build();
+    let out = h
+        .cmd
+        .args(["npm", "install", "-gD", "oldpkg@1.0.0"])
+        .output()
+        .expect("run corgea");
+
+    assert_eq!(
+        std::fs::read_to_string(&dry_run).ok(),
+        None,
+        "npm must never resolve a global tree"
+    );
+    assert_eq!(out.status.code(), Some(0), "clean named target proceeds");
+    assert_eq!(
+        h.recorded_argv().as_deref(),
+        Some("install -gD oldpkg@1.0.0")
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("transitive dependencies not checked") && stderr.contains("'-gD'"),
+        "must degrade loudly naming the flag: {stderr}"
+    );
+}
+
+#[test]
+fn npm_global_install_checks_transitives_without_the_cwd_project() {
+    let project = TempDir::new().expect("project dir");
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"dependencies":{"projdep":"1.0.0","evildep":"0.4.2"}}"#,
+    )
+    .expect("write package.json");
+    let mut checks = HashMap::new();
+    checks.insert(
+        key("npm", "evildep", "0.4.2"),
+        vulnerable_evildep_body("npm"),
+    );
+    let mut dry_run = std::path::PathBuf::new();
+    let mut h = GateHarness::new()
+        .script_with_paths("npm", |bin, marker| {
+            dry_run = bin.join("dry-run.txt");
+            let lock = bin.join("lock.json");
+            std::fs::write(&lock, NPM_LOCK).expect("write lock payload");
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" --package-lock-only \"*) printf '%s\\n' \"$*\" > '{dry}'; [ -f package.json ] && {manifest} >> '{dry}'; {lock} > package-lock.json; exit 0;; esac\nprintf '%s' \"$*\" > '{marker}'\nexit 0\n",
+                dry = dry_run.display(),
+                manifest = emit(std::path::Path::new("package.json")),
+                lock = emit(&lock),
+                marker = marker.display(),
+            )
+        })
+        .oldpkg_registry()
+        .vuln_checks(checks)
+        .build();
+    let out = h
+        .cmd
+        .current_dir(project.path())
+        .args(["npm", "install", "-g", "oldpkg@1.0.0"])
+        .output()
+        .expect("run corgea");
+
+    assert_eq!(out.status.code(), Some(1), "transitive vuln must block");
+    assert_eq!(h.recorded_argv(), None, "the global install must not run");
+    let seen = std::fs::read_to_string(&dry_run).expect("dry-run recorded");
+    let mut lines = seen.lines();
+    assert_eq!(
+        lines.next(),
+        Some("install oldpkg@1.0.0 --install-strategy=shallow --global-style --package-lock-only --ignore-scripts --no-audit --no-fund"),
+        "dry-run argv: {seen}"
+    );
+    assert_eq!(lines.next(), Some("{}"), "dry-run manifest: {seen}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for needle in ["evildep", "CVE-2024-0002", "(transitive)"] {
+        assert!(stdout.contains(needle), "stdout: {stdout}");
+    }
+    assert!(!stdout.contains("already in package.json"), "{stdout}");
 }
 
 #[test]

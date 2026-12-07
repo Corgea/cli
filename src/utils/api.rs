@@ -19,7 +19,13 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-const CHUNK_SIZE: usize = 50 * 1024 * 1024; // 50 MB
+const BYTES_PER_MB: usize = 1024 * 1024;
+/// Largest archive chunk one request carries, and the default.
+const MAX_UPLOAD_CHUNK_MB: usize = 50;
+/// Lowers the archive chunk size, in whole MB. Each chunk has to arrive within
+/// `REQUEST_TIMEOUT`, so on a slow link a 50 MB chunk times out on every
+/// attempt where a smaller one gets through.
+const UPLOAD_CHUNK_SIZE_ENV: &str = "CORGEA_UPLOAD_CHUNK_SIZE_MB";
 const API_BASE: &str = "/api/v1";
 const DIRTY_TRUE: &str = "true";
 const DIRTY_FALSE: &str = "false";
@@ -272,8 +278,8 @@ pub fn is_transient_error(status: StatusCode) -> bool {
 ///   again, because every write the CLI sends creates something.
 ///   `POST /start-scan` mints a transfer, `POST /scan-upload` takes a whole
 ///   report, and the archive `PATCH` that fills the last of `Upload-Length` is
-///   the one that answers with `scan_id` — on an archive under `CHUNK_SIZE`,
-///   the only chunk. Re-sending one of those does not finish the first scan,
+///   the one that answers with `scan_id` — on an archive no larger than one
+///   chunk, the only chunk. Re-sending one of those does not finish the first scan,
 ///   it starts a second.
 fn should_retry(status: StatusCode, method: &Method) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || (is_gateway_error(status) && method.is_safe())
@@ -553,7 +559,9 @@ pub struct UploadZipResult {
 /// Per-scan settings travelling with the archive without being part of it.
 #[derive(Debug)]
 pub struct UploadOptions {
-    pub scan_type: Option<String>,
+    /// The `scan_configs` field as sent, from `uploaded_scan_configs`. The
+    /// baseline lookup is given the same value, so the two cannot disagree.
+    pub scan_configs: Option<String>,
     pub policy: Option<String>,
     pub metadata: Option<String>,
     /// The diff for the server to analyze instead of the whole project, or why
@@ -574,6 +582,48 @@ pub struct UploadOptions {
     pub partial_files: Option<Vec<String>>,
 }
 
+/// What `--scan-type` becomes in the upload's `scan_configs` field, `None` when
+/// the field is not sent.
+///
+/// The one place this is worked out. The server compares a scan's settings as
+/// they were uploaded, so a baseline lookup that described this run any other
+/// way would be offered scans the upload is then refused for.
+pub fn uploaded_scan_configs(scan_type: Option<&str>) -> Option<String> {
+    let scan_configs: Vec<&str> = scan_type?
+        .split(',')
+        .map(|scan_type| match scan_type.trim() {
+            "blast" => "base",
+            other => other,
+        })
+        .collect();
+    Some(scan_configs.join(","))
+}
+
+/// Bytes per archive chunk, from the value of `CORGEA_UPLOAD_CHUNK_SIZE_MB`.
+///
+/// The value can only lower the size: the default is also the ceiling, since a
+/// larger request is not known to pass the proxies in front of the API. A
+/// value outside 1..=50 is reported and the default used, so a typo does not
+/// fail the scan.
+fn upload_chunk_size(configured_mb: Option<&str>) -> usize {
+    let default = MAX_UPLOAD_CHUNK_MB * BYTES_PER_MB;
+    let Some(value) = configured_mb else {
+        return default;
+    };
+    match value.trim().parse::<usize>() {
+        Ok(mb) if (1..=MAX_UPLOAD_CHUNK_MB).contains(&mb) => {
+            debug(&format!("Uploading the scan archive in {mb} MB chunks"));
+            mb * BYTES_PER_MB
+        }
+        _ => {
+            log::warn!(
+                "Ignoring {UPLOAD_CHUNK_SIZE_ENV}='{value}': expected a whole number of MB from 1 to {MAX_UPLOAD_CHUNK_MB}. Using {MAX_UPLOAD_CHUNK_MB} MB."
+            );
+            default
+        }
+    }
+}
+
 pub fn upload_zip(
     file_path: &str,
     url: &str,
@@ -581,8 +631,20 @@ pub fn upload_zip(
     repo_info: Option<utils::generic::RepoInfo>,
     options: UploadOptions,
 ) -> Result<UploadZipResult, Box<dyn std::error::Error>> {
+    let chunk_size = upload_chunk_size(std::env::var(UPLOAD_CHUNK_SIZE_ENV).ok().as_deref());
+    upload_zip_in_chunks(file_path, url, project_name, repo_info, options, chunk_size)
+}
+
+fn upload_zip_in_chunks(
+    file_path: &str,
+    url: &str,
+    project_name: &str,
+    repo_info: Option<utils::generic::RepoInfo>,
+    options: UploadOptions,
+    chunk_size: usize,
+) -> Result<UploadZipResult, Box<dyn std::error::Error>> {
     let UploadOptions {
-        scan_type,
+        scan_configs,
         policy,
         metadata,
         incremental,
@@ -688,7 +750,7 @@ pub fn upload_zip(
         ),
     };
     let mut file = File::open(file_path)?;
-    let mut buffer = vec![0; CHUNK_SIZE];
+    let mut buffer = vec![0; chunk_size];
     let mut offset: u64 = 0;
 
     loop {
@@ -700,7 +762,7 @@ pub fn upload_zip(
         let chunk = &buffer[..bytes_read];
         // The scan is registered on the chunk that completes the archive, and
         // that is the only request whose fields the server reads. Sending the
-        // manifest with every chunk would re-upload it once per 50 MB for a
+        // manifest with every chunk would re-upload it once per chunk for a
         // server that discards all but the last copy.
         let final_chunk = offset + bytes_read as u64 >= file_size;
 
@@ -736,13 +798,8 @@ pub fn upload_zip(
                         multipart::Part::text(if info.dirty { DIRTY_TRUE } else { DIRTY_FALSE }),
                     );
                 }
-                if let Some(scan_type) = scan_type.clone() {
-                    let scan_type = if scan_type.contains("blast") {
-                        "base".to_string()
-                    } else {
-                        scan_type
-                    };
-                    form = form.part("scan_configs", multipart::Part::text(scan_type.to_string()));
+                if let Some(scan_configs) = &scan_configs {
+                    form = form.part("scan_configs", multipart::Part::text(scan_configs.clone()));
                 }
                 if let Some(policy) = policy.clone() {
                     form = form.part("target_policies", multipart::Part::text(policy.to_string()));
@@ -893,9 +950,11 @@ pub fn upload_zip(
         utils::terminal::show_progress_bar(offset as f32 / file_size as f32);
         offset += bytes_read as u64;
 
-        if bytes_read < CHUNK_SIZE {
+        if final_chunk {
             utils::terminal::show_progress_bar(1.0);
-            println!();
+            if corgea::output_format::decorations_enabled() {
+                println!();
+            }
             let body: HashMap<String, Value> = response.json()?;
             if let Some(scan_id_value) = body.get("scan_id") {
                 let scan_id = scan_id_value.as_str().unwrap().to_string();
@@ -917,10 +976,19 @@ pub fn upload_zip(
     Err("Failed to upload file".into())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FalsePositives {
+    Include,
+    Exclude,
+}
+
+// shortcut: pages 30 issues per request, so a scan with 1M findings costs ~33k
+// requests; move the summary to a server-side count endpoint once doghouse has one.
 pub fn get_all_issues(
     url: &str,
     project: &str,
     scan_id: Option<String>,
+    false_positives: FalsePositives,
 ) -> Result<Vec<Issue>, Box<dyn std::error::Error>> {
     let mut all_issues = Vec::new();
     let mut current_page: u32 = 1;
@@ -932,6 +1000,7 @@ pub fn get_all_issues(
             Some(current_page as u16),
             Some(30),
             scan_id.clone(),
+            false_positives == FalsePositives::Include,
         ) {
             Ok(response) => response,
             Err(e) => return Err(format!("Failed to get scan issues: {}", e).into()),
@@ -962,6 +1031,7 @@ pub fn get_scan_issues(
     page: Option<u16>,
     page_size: Option<u16>,
     scan_id: Option<String>,
+    show_false_positives: bool,
 ) -> Result<ProjectIssuesResponse, Box<dyn std::error::Error>> {
     // Project names can contain `&`/`?`/`#`, so use `query`, not `format!`.
     let (url, mut query_params) = match scan_id {
@@ -978,6 +1048,9 @@ pub fn get_scan_issues(
         query_params.push(("page", p.to_string()));
     }
     query_params.push(("page_size", page_size.unwrap_or(30).to_string()));
+    if show_false_positives {
+        query_params.push(("show_false_positives", "true".to_string()));
+    }
     let client = http_client();
 
     debug(&format!("Sending request to URL: {}", url));
@@ -1403,6 +1476,18 @@ pub fn query_scan_list(
     request_scan_list(url, query_params)
 }
 
+/// What every baseline lookup of one run asks for, however it searches.
+pub struct BaselineQuery<'a> {
+    /// The project the upload lands in: its name is asked for, and only its
+    /// scans are kept.
+    pub project: ProjectScope<'a>,
+    pub engine: &'a str,
+    /// The `scan_configs` this run will upload, from `uploaded_scan_configs`.
+    pub scan_configs: Option<&'a str>,
+    /// The `target_policies` this run will upload: `--policy` as given.
+    pub policy: Option<&'a str>,
+}
+
 /// One page of the project's scans that could be diffed against, newest first.
 ///
 /// Filters are server-side, so the answer is usually the first entry of page
@@ -1419,14 +1504,13 @@ pub fn query_scan_list(
 /// comparison, but its stored checksums describe its contents exactly.
 pub fn query_baseline_scans(
     url: &str,
-    project: &str,
-    engine: &str,
+    query: &BaselineQuery<'_>,
     branch: Option<&str>,
     require_clean: bool,
     page: u16,
     page_size: u16,
 ) -> Result<ScansResponse, Box<dyn Error>> {
-    let mut query_params = baseline_scan_params(project, engine, require_clean, page, page_size);
+    let mut query_params = baseline_scan_params(query, require_clean, page, page_size);
     if let Some(branch) = branch {
         query_params.push(("branch", branch.to_string()));
     }
@@ -1442,21 +1526,19 @@ pub fn query_baseline_scans(
 /// they act on.
 pub fn query_baseline_scans_at_commits(
     url: &str,
-    project: &str,
-    engine: &str,
+    query: &BaselineQuery<'_>,
     shas: &[String],
     require_clean: bool,
     page: u16,
     page_size: u16,
 ) -> Result<ScansResponse, Box<dyn Error>> {
-    let mut query_params = baseline_scan_params(project, engine, require_clean, page, page_size);
+    let mut query_params = baseline_scan_params(query, require_clean, page, page_size);
     query_params.push(("sha", shas.join(",")));
     request_scan_list(url, query_params)
 }
 
 fn baseline_scan_params(
-    project: &str,
-    engine: &str,
+    query: &BaselineQuery<'_>,
     require_clean: bool,
     page: u16,
     page_size: u16,
@@ -1464,13 +1546,32 @@ fn baseline_scan_params(
     let mut query_params = vec![
         ("page", page.to_string()),
         ("page_size", page_size.to_string()),
-        ("project", project.to_string()),
-        ("engine", engine.to_string()),
+        ("project", query.project.name.to_string()),
+        ("engine", query.engine.to_string()),
         ("status", "complete".to_string()),
         ("exclude_pull_requests", "true".to_string()),
         // A partial scan's findings cover only the files it was pointed at,
         // so copying forward from one would drop everything else.
         ("full_project_state", "true".to_string()),
+        // The server refuses a base whose scan settings differ from the
+        // upload's and scans everything, so ask only for scans run with the
+        // settings this one will send. Always sent, empty for a run that
+        // uploads no `scan_configs`: its presence is what turns the filter
+        // on. A backend predating it ignores the parameter and answers with
+        // scans of any settings, and the scan list does not report settings
+        // to re-check here, so there a mismatched base is still refused on
+        // upload, as before.
+        (
+            "comparable_scan_configs",
+            query.scan_configs.unwrap_or_default().to_string(),
+        ),
+        // The same for `--policy`: a scan limited to some policies holds
+        // policy findings of those alone, so the server refuses it as a base
+        // for a run of other policies. Empty is a run of every policy.
+        (
+            "comparable_target_policies",
+            query.policy.unwrap_or_default().to_string(),
+        ),
     ];
     if require_clean {
         query_params.push(("worktree_dirty", "false".to_string()));
@@ -1574,13 +1675,103 @@ where
         .collect())
 }
 
-#[derive(Deserialize, Debug, Default)]
-struct ScanSettingsResponse {
-    #[serde(default)]
-    settings: ScanSettings,
+/// The project an upload lands in, which `/scan/configs` resolves from the
+/// same name and repository URL the upload sends, the way the upload will.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UploadProject {
+    /// An existing project, by id.
+    Existing(String),
+    /// No project holds this repository yet (or this name, without one).
+    New,
+    /// The server did not say, as a backend predating the endpoint does. Its
+    /// scans carry no project id either, so they match on name.
+    #[default]
+    Unknown,
+    /// The lookup failed. A backend that has the endpoint lists scans with
+    /// their project ids, and none can be shown to be this upload's.
+    LookupFailed,
 }
 
-/// GET /api/v1/scan/configs — the project's ignore and include rules.
+/// Why an upload has no scans of its own project to read.
+#[derive(Debug)]
+pub enum Unscoped {
+    /// The upload creates its project, which has no scans yet.
+    NewProject,
+    /// Which project the upload lands in could not be looked up.
+    LookupFailed,
+}
+
+impl UploadProject {
+    /// The scope of an upload named `name`. Other projects may share the name,
+    /// but their scans are not this project's.
+    pub fn scope<'a>(&'a self, name: &'a str) -> Result<ProjectScope<'a>, Unscoped> {
+        let id = match self {
+            UploadProject::Existing(id) => Some(id.as_str()),
+            UploadProject::Unknown => None,
+            UploadProject::New => return Err(Unscoped::NewProject),
+            UploadProject::LookupFailed => return Err(Unscoped::LookupFailed),
+        };
+        Ok(ProjectScope { name, id })
+    }
+}
+
+/// Whose scans an upload may use: the project it lands in.
+///
+/// The scan list is asked by name, and a name is not unique. Doghouse keys a
+/// project by its repository URL, so clones with different remotes land in
+/// different projects of the same name. The server copies findings only from a
+/// scan of the upload's own project, and only that project's scan can stand in
+/// for the upload.
+#[derive(Clone, Copy)]
+pub struct ProjectScope<'a> {
+    pub name: &'a str,
+    /// `None` when the server could not say which project that is.
+    id: Option<&'a str>,
+}
+
+impl ProjectScope<'_> {
+    /// Whether `scan` belongs to the upload's project. The two ids must match.
+    /// A scan whose ownership cannot be shown either way is passed over, so
+    /// the name-only match every earlier release used survives only where
+    /// neither side carries an id: a backend that predates both.
+    pub fn holds(&self, scan: &ScanResponse) -> bool {
+        match (self.id, scan.project_id.as_deref()) {
+            (Some(ours), Some(theirs)) => ours == theirs,
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
+}
+
+#[derive(Deserialize, Debug, Default)]
+pub struct ScanSettingsResponse {
+    #[serde(default)]
+    pub settings: ScanSettings,
+    /// Missing says nothing either way, so it stays `Unknown`.
+    #[serde(default, deserialize_with = "upload_project")]
+    pub project: UploadProject,
+}
+
+/// `null` is a project the upload will create, an id one it lands in. A
+/// project without an id is a broken answer, so the whole lookup fails.
+fn upload_project<'de, D>(deserializer: D) -> Result<UploadProject, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Project {
+        #[serde(default, deserialize_with = "id_as_string")]
+        id: Option<String>,
+    }
+    match Option::<Project>::deserialize(deserializer)? {
+        None => Ok(UploadProject::New),
+        Some(Project { id: Some(id) }) => Ok(UploadProject::Existing(id)),
+        Some(Project { id: None }) => Err(serde::de::Error::missing_field("project.id")),
+    }
+}
+
+/// GET /api/v1/scan/configs — the project's ignore and include rules, and the
+/// project an upload with this name and repository URL lands in.
 ///
 /// `Ok(None)` only for a 404, which is a backend predating the endpoint: it has
 /// no rules to apply, so the caller proceeds with just its own flags. Anything
@@ -1590,7 +1781,7 @@ pub fn query_scan_settings(
     url: &str,
     project_name: &str,
     repo_url: Option<&str>,
-) -> Result<Option<ScanSettings>, Box<dyn Error>> {
+) -> Result<Option<ScanSettingsResponse>, Box<dyn Error>> {
     let request_url = format!("{}{}/scan/configs", url, API_BASE);
     let client = http_client();
     let mut query = vec![("project_name", project_name.to_string())];
@@ -1624,7 +1815,7 @@ pub fn query_scan_settings(
     }
     let text = response.text()?;
     match serde_json::from_str::<ScanSettingsResponse>(&text) {
-        Ok(parsed) => Ok(Some(parsed.settings)),
+        Ok(parsed) => Ok(Some(parsed)),
         Err(e) => {
             debug(&format!("/scan/configs response body: {}", text));
             Err(format!("Failed to parse the /scan/configs response: {}", e).into())
@@ -2050,11 +2241,15 @@ pub fn get_webapp_version(corgea_url: &str) -> Result<Option<String>, Box<dyn Er
 /// `block_on` is a comma-separated list of CI rule slugs. When omitted the
 /// backend falls back to evaluating every active rule, which is the legacy
 /// `--fail` behavior.
+///
+/// `enforce` marks a scan gate, so the backend records which rules the scan
+/// was checked against. `corgea list` reads the same endpoint without it.
 pub fn check_blocking_rules(
     url: &str,
     sast_scan_id: &str,
     page: Option<u32>,
     block_on: Option<&str>,
+    enforce: bool,
 ) -> Result<BlockingRuleResponse, Box<dyn Error>> {
     let url = format!(
         "{}{}/scan/{}/check_blocking_rules",
@@ -2064,6 +2259,9 @@ pub fn check_blocking_rules(
     let mut query_params = vec![("page", page.to_string())];
     if let Some(block_on) = block_on {
         query_params.push(("block_on", block_on.to_string()));
+    }
+    if enforce {
+        query_params.push(("enforce", "1".to_string()));
     }
 
     let client = http_client();
@@ -2436,7 +2634,8 @@ pub struct Location {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CorgeaFile {
     pub name: String,
-    pub language: String,
+    /// Nullable on the server (`heeler.Issue.language`).
+    pub language: Option<String>,
     pub path: String,
 }
 
@@ -2611,15 +2810,34 @@ pub struct SCAIssue {
     pub severity: Option<String>,
     pub classification: Option<String>,
     pub cve: Option<String>,
+    /// Outer `None`: the server sends no `status`, as before doghouse#2913.
+    /// Inner `None`: the server sends `null`, a finding with no triage record.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status: Option<Option<String>>,
     pub package: SCAPackage,
     pub location: SCALocation,
 }
 
+/// Wraps a field that is in the payload, `null` included, so an absent key
+/// (left to `#[serde(default)]`) stays distinct from a `null` one.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 pub struct SCAPackage {
-    pub name: String,
-    pub version: String,
-    pub ecosystem: String,
+    /// Null on the server when the scanner could not name the package.
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub ecosystem: Option<String>,
     pub fix_version: Option<String>,
 }
 
@@ -2640,7 +2858,121 @@ pub struct SCAIssuesResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn baseline_param_sent(
+        name: &str,
+        scan_type: Option<&str>,
+        policy: Option<&str>,
+    ) -> Vec<String> {
+        let scan_configs = uploaded_scan_configs(scan_type);
+        let upload_project = UploadProject::Unknown;
+        let query = BaselineQuery {
+            project: upload_project.scope("proj").expect("scoped"),
+            engine: "corgea-blast",
+            scan_configs: scan_configs.as_deref(),
+            policy,
+        };
+        baseline_scan_params(&query, false, 1, 30)
+            .into_iter()
+            .filter(|(param, _)| *param == name)
+            .map(|(_, value)| value)
+            .collect()
+    }
+
+    fn comparable_scan_configs_sent(scan_type: Option<&str>) -> Vec<String> {
+        baseline_param_sent("comparable_scan_configs", scan_type, None)
+    }
+
+    #[test]
+    fn a_baseline_lookup_names_the_policies_the_upload_will_carry() {
+        assert_eq!(
+            baseline_param_sent("comparable_target_policies", None, Some("3,7")),
+            ["3,7"]
+        );
+        // Present and empty for a run of every policy, which cannot use a
+        // scan that ran only some.
+        assert_eq!(
+            baseline_param_sent("comparable_target_policies", None, None),
+            [""]
+        );
+    }
+
+    #[test]
+    fn a_baseline_lookup_names_the_scan_configs_the_upload_will_carry() {
+        assert_eq!(
+            comparable_scan_configs_sent(Some("policy,secrets")),
+            ["policy,secrets"]
+        );
+    }
+
+    #[test]
+    fn a_baseline_lookup_for_a_default_run_sends_the_parameter_empty() {
+        // Present even with nothing to say: the parameter is what asks the
+        // server to drop scans this run could not use, and a default run
+        // cannot use one that ran only some scan types.
+        assert_eq!(comparable_scan_configs_sent(None), [""]);
+    }
+
+    #[test]
+    fn blast_is_uploaded_as_base_and_the_other_scan_types_are_kept() {
+        assert_eq!(
+            uploaded_scan_configs(Some("blast")).as_deref(),
+            Some("base")
+        );
+        assert_eq!(
+            uploaded_scan_configs(Some("secrets,blast,pii")).as_deref(),
+            Some("secrets,base,pii")
+        );
+        assert_eq!(
+            comparable_scan_configs_sent(Some("blast,secrets")),
+            ["base,secrets"]
+        );
+    }
     use reqwest::header::{HeaderMap, HeaderValue};
+
+    fn sca_issue_status(status_field: &str) -> Option<Option<String>> {
+        let raw = format!(
+            r#"{{
+                "id": "sca-1",
+                "created_at": "2026-01-01T00:00:00Z",
+                "description": null,
+                "details": null,
+                "severity": null,
+                "classification": "malicious",
+                "cve": null,
+                {status_field}
+                "package": {{"name": "evil-pkg", "version": "1.0.0", "ecosystem": "npm", "fix_version": null}},
+                "location": {{"path": "package-lock.json"}}
+            }}"#
+        );
+        serde_json::from_str::<SCAIssue>(&raw).unwrap().status
+    }
+
+    #[test]
+    fn sca_issue_status_tells_an_absent_key_from_null() {
+        assert_eq!(sca_issue_status(""), None);
+        assert_eq!(sca_issue_status(r#""status": null,"#), Some(None));
+        assert_eq!(
+            sca_issue_status(r#""status": "open","#),
+            Some(Some("open".into()))
+        );
+    }
+
+    #[test]
+    fn deserializes_sca_issue_with_unknown_package() {
+        // Doghouse `DependencyIssueDetection.package`, `version` and
+        // `ecosystem` are nullable and served as null.
+        let raw = r#"{
+            "id": "sca-2",
+            "created_at": "2026-01-01T00:00:00Z",
+            "package": {"name": null, "version": null, "ecosystem": null, "fix_version": null},
+            "location": {"path": "requirements.txt"}
+        }"#;
+
+        let issue: SCAIssue = serde_json::from_str(raw).expect("unknown package must parse");
+        assert_eq!(issue.package.name, None);
+        assert_eq!(issue.location.path, "requirements.txt");
+    }
 
     #[test]
     fn issue_json_omits_scanner_metadata_that_list_and_scan_reports_reemit() {
@@ -2770,6 +3102,46 @@ mod tests {
         let missing: ScanSettingsResponse =
             serde_json::from_str(r#"{"settings": {}}"#).expect("parses");
         assert_eq!(missing.settings, ScanSettings::default());
+    }
+
+    #[test]
+    fn scan_settings_tell_a_project_to_be_created_from_one_never_mentioned() {
+        let project = |body: &str| {
+            serde_json::from_str::<ScanSettingsResponse>(body)
+                .expect("parses")
+                .project
+        };
+        assert_eq!(
+            project(r#"{"project": {"id": 7040, "name": "p"}}"#),
+            UploadProject::Existing("7040".to_string())
+        );
+        assert_eq!(project(r#"{"project": null}"#), UploadProject::New);
+        assert_eq!(project("{}"), UploadProject::Unknown);
+        // A project that cannot be named is a broken answer, not a missing one.
+        assert!(
+            serde_json::from_str::<ScanSettingsResponse>(r#"{"project": {"name": "p"}}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn a_scan_counts_as_the_uploads_own_only_when_the_ids_prove_it() {
+        let scan = |project_id: Option<&str>| {
+            let mut row = json!({"id": "s", "project": "app", "repo": null, "branch": null, "status": "complete", "engine": "corgea-blast", "created_at": "2026-11-26T09:00:00Z"});
+            if let Some(id) = project_id {
+                row["project_id"] = json!(id);
+            }
+            serde_json::from_value::<ScanResponse>(row).expect("parses")
+        };
+        let known = UploadProject::Existing("7".to_string());
+        let known = known.scope("app").expect("scoped");
+        assert!(known.holds(&scan(Some("7"))));
+        assert!(!known.holds(&scan(Some("999"))));
+        assert!(!known.holds(&scan(None)));
+
+        let unknown = UploadProject::Unknown;
+        let unknown = unknown.scope("app").expect("scoped");
+        assert!(!unknown.holds(&scan(Some("999"))));
+        assert!(unknown.holds(&scan(None)));
     }
 
     #[test]
@@ -2908,6 +3280,36 @@ mod tests {
         assert_eq!(issue.classification.id, "Maintainability");
         assert_eq!(issue.classification.name, "Maintainability");
         assert!(issue.classification.description.is_none());
+    }
+
+    #[test]
+    fn deserializes_issue_with_null_file_language() {
+        // Doghouse `Issue.language` is nullable and the issues API sends it as-is.
+        let body = r#"{
+            "status": "ok",
+            "issues": [
+                {
+                    "id": "22222222-2222-2222-2222-222222222222",
+                    "urgency": "HI",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "status": "open",
+                    "classification": {"id": "CWE-89", "name": "SQL Injection", "description": null},
+                    "location": {
+                        "file": {"name": "app.py", "language": null, "path": "app/app.py"},
+                        "project": {"name": "proj", "branch": null, "git_sha": null},
+                        "line_number": 7
+                    },
+                    "auto_triage": {"false_positive_detection": {"status": "valid"}},
+                    "auto_fix_suggestion": {"status": "no_fix"}
+                }
+            ]
+        }"#;
+
+        let parsed: ProjectIssuesResponse =
+            serde_json::from_str(body).expect("null language must not fail the issue page");
+        let issue = &parsed.issues.expect("issues present")[0];
+        assert_eq!(issue.location.file.language, None);
+        assert_eq!(issue.location.file.path, "app/app.py");
     }
 
     #[test]
@@ -3736,6 +4138,105 @@ mod tests {
         );
     }
 
+    /// Answers `POST /start-scan` with a transfer and every chunk `PATCH` with
+    /// a scan id. Returns the base URL and the `Upload-Offset` of each chunk.
+    fn spawn_upload_stub() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Write;
+        let offsets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&offsets);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let request = corgea::vuln_api_stub::read_http_request(&mut stream);
+                let request = String::from_utf8_lossy(&request);
+                let body = if request.starts_with("PATCH") {
+                    let offset = corgea::vuln_api_stub::header_value(&request, "upload-offset");
+                    seen.lock().unwrap().push(offset.unwrap_or_default());
+                    r#"{"scan_id":"scan-1"}"#
+                } else {
+                    r#"{"transfer_id":"transfer-1"}"#
+                };
+                let response = corgea::vuln_api_stub::http_response("200 OK", "", body);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (base, offsets)
+    }
+
+    fn upload_archive_of(bytes: usize, chunk_size: usize) -> (String, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("archive.zip");
+        std::fs::write(&archive, vec![7u8; bytes]).expect("write archive");
+        let (base, offsets) = spawn_upload_stub();
+
+        let result = upload_zip_in_chunks(
+            archive.to_str().unwrap(),
+            &base,
+            "proj",
+            None,
+            UploadOptions {
+                scan_configs: None,
+                policy: None,
+                metadata: None,
+                incremental: Err(FullScanReason::new(
+                    crate::incremental::FullScanCause::DisabledByFlag,
+                    "test",
+                )),
+                disable_incremental: true,
+                include_paths: Vec::new(),
+                file_manifest: None,
+                partial_files: None,
+            },
+            chunk_size,
+        )
+        .expect("upload");
+
+        let offsets = offsets.lock().unwrap().clone();
+        (result.scan_id, offsets)
+    }
+
+    #[test]
+    fn upload_chunk_size_defaults_to_50_mb() {
+        assert_eq!(upload_chunk_size(None), 50 * 1024 * 1024);
+    }
+
+    #[test]
+    fn upload_chunk_size_takes_a_smaller_size_in_mb() {
+        assert_eq!(upload_chunk_size(Some("5")), 5 * 1024 * 1024);
+        assert_eq!(upload_chunk_size(Some(" 50 ")), 50 * 1024 * 1024);
+    }
+
+    #[test]
+    fn upload_chunk_size_falls_back_on_a_value_it_cannot_use() {
+        for value in ["0", "51", "-1", "2.5", "5MB", ""] {
+            assert_eq!(
+                upload_chunk_size(Some(value)),
+                50 * 1024 * 1024,
+                "value {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_zip_sends_the_archive_in_chunks_of_the_given_size() {
+        let (scan_id, offsets) = upload_archive_of(2500, 1024);
+
+        assert_eq!(scan_id, "scan-1");
+        assert_eq!(offsets, ["0", "1024", "2048"]);
+    }
+
+    #[test]
+    fn upload_zip_finishes_on_an_archive_that_is_a_whole_number_of_chunks() {
+        // The last chunk is full here, so "shorter than a chunk" never marks
+        // the end; the scan id it answers with must still be returned.
+        let (scan_id, offsets) = upload_archive_of(2048, 1024);
+
+        assert_eq!(scan_id, "scan-1");
+        assert_eq!(offsets, ["0", "1024"]);
+    }
+
     #[test]
     fn send_leaves_a_post_at_one_attempt_on_a_gateway_error() {
         let (base, hits) = spawn_gateway_stub(usize::MAX);
@@ -3754,8 +4255,8 @@ mod tests {
     fn send_leaves_a_patch_at_one_attempt_on_a_gateway_error() {
         // The archive chunk names the byte range it fills, so a replay would
         // not double the bytes -- but the chunk that fills the last of them is
-        // also the one that answers with `scan_id`, and on an archive under
-        // `CHUNK_SIZE` that is the only chunk. Replaying it risks the second
+        // also the one that answers with `scan_id`, and on an archive no larger than
+        // one chunk that is the only chunk. Replaying it risks the second
         // scan this whole policy exists to prevent.
         let (base, hits) = spawn_gateway_stub(usize::MAX);
 

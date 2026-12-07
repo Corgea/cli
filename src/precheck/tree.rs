@@ -26,6 +26,9 @@ const TREE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct TreePackage {
     pub name: String,
     pub version: String,
+    /// Where a bun row resolved from when that is not the npm registry, with
+    /// credentials redacted. `Some` means the vuln-api cannot vouch for it.
+    pub source: Option<String>,
     /// pip report `"requested"`: the user named this package (CLI arg or
     /// requirements file). Always false for npm — its lockfile has no
     /// equivalent flag.
@@ -35,14 +38,12 @@ pub struct TreePackage {
 /// Whether this manager's resolver has anything to resolve for the parsed
 /// install. pip's dry-run and uv's compile also read `-r` requirements
 /// files, so those make an install eligible even with no named targets.
-/// npm's lockfile resolution reads `package.json`, so a bare `npm install`
-/// is eligible whenever the project (found like npm finds it — nearest
-/// ancestor manifest) has one.
 pub fn covers_input(manager: PackageManager, parsed: &super::parse::ParsedInstall) -> bool {
     !parsed.targets.is_empty()
         || (matches!(manager, PackageManager::Pip | PackageManager::Uv)
             && !parsed.requirements_files.is_empty())
-        || (manager == PackageManager::Npm && npm_project_root().is_some())
+        || (matches!(manager, PackageManager::Npm | PackageManager::Bun)
+            && npm_project_root().is_some())
 }
 
 /// Nearest ancestor file named `name`, starting at the CWD.
@@ -81,35 +82,158 @@ pub(super) fn npm_lockfile_in(dir: &std::path::Path) -> Option<std::path::PathBu
 /// `--location=project` / `--location=user` merely select which config layer
 /// is read/written and leave what installs untouched, so only the `global`
 /// value counts — in both `--location=global` and `--location global` forms.
+///
+/// npm's option parser (nopt) strips every leading dash, splits off
+/// `=value`, expands clusters of one-letter shorthands (`-gD`, `--C`) and
+/// unique abbreviations (`--prefi`). Every 3+ letter prefix counts, and
+/// every one-dash flag counts as a cluster, so a spelling npm would not
+/// expand (`--glob`, `-Cx`) fails closed.
 pub(super) fn npm_root_redirect_flag(args: &[String]) -> Option<String> {
-    const ROOT_REDIRECT_FLAGS: [&str; 4] = ["--prefix", "-C", "--global", "-g"];
+    // (option, its shorthand, redirects only with the value `global`)
+    const REDIRECTS: [(&str, char, bool); 3] = [
+        ("global", 'g', false),
+        ("prefix", 'C', false),
+        ("location", 'L', true),
+    ];
+    // npm 10's one-letter shorthands (`@npmcli/config` definitions). No npm
+    // option name uses only these and holds `g`, `C` or `L`, so
+    // `--registry` is never a cluster.
+    const SHORTHANDS: &str = "?BCDEHLOPSacdfghlmnpqsvwy";
     for (i, a) in args.iter().enumerate() {
-        if ROOT_REDIRECT_FLAGS
-            .iter()
-            .any(|f| a.as_str() == *f || a.starts_with(&format!("{f}=")))
-        {
-            return Some(a.clone());
-        }
-        if a == "--location=global" {
-            return Some(a.clone());
-        }
-        if a == "--location" && args.get(i + 1).is_some_and(|v| v == "global") {
-            return Some("--location global".to_string());
+        let Some(dashed) = a.strip_prefix('-') else {
+            continue;
+        };
+        let stripped = dashed.trim_start_matches('-');
+        let (name, inline) = match stripped.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (stripped, None),
+        };
+        let value = inline.or_else(|| args.get(i + 1).map(String::as_str));
+        let cluster = !dashed.starts_with('-') || name.chars().all(|c| SHORTHANDS.contains(c));
+        for (option, short, only_global) in REDIRECTS {
+            let named =
+                (name.len() >= 3 && option.starts_with(name)) || (cluster && name.contains(short));
+            if named && !only_global {
+                return Some(a.clone());
+            }
+            if named && value == Some("global") {
+                return Some(match inline {
+                    Some(_) => a.clone(),
+                    None => format!("{a} global"),
+                });
+            }
         }
     }
     None
+}
+
+pub(super) fn root_redirect_flag(manager: PackageManager, args: &[String]) -> Option<String> {
+    match manager {
+        PackageManager::Npm => npm_root_redirect_flag(args),
+        PackageManager::Bun => args
+            .iter()
+            .find(|a| moves_bun_install_target(a) || is_bun_global_flag(a))
+            .cloned(),
+        _ => None,
+    }
+}
+
+// `--cwd` moves bun to another project; bun reads `--location global` as
+// `--global`, and the split form's value is not resolved here.
+fn moves_bun_install_target(arg: &str) -> bool {
+    arg == "--cwd" || arg.starts_with("--cwd=") || arg == "--location"
+}
+
+fn is_bun_config_flag(arg: &str) -> bool {
+    ["-c", "--config"].iter().any(|f| {
+        arg.strip_prefix(f)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    })
+}
+
+fn is_bun_global_flag(arg: &str) -> bool {
+    arg == "-g" || arg == "--global" || arg == "--location=global"
+}
+
+/// npm forces the shallow layout on every global install (arborist:
+/// `installStrategy: global ? 'shallow' : …`). A bare `npm install -g`
+/// installs the CWD package, and a path, git or URL target installs code the
+/// empty temp project can't stand in for. npm also accepts aliases,
+/// abbreviations and combined short flags, so every other flag must be on an
+/// allowlist of flags that leave location, prefix, project and layout alone.
+fn npm_global_install_args(args: &[String]) -> Option<Vec<String>> {
+    // npm 7/8 know only `--global-style`; npm 9+ also take (and prefer)
+    // `--install-strategy`.
+    const SHALLOW: [&str; 2] = ["--install-strategy=shallow", "--global-style"];
+    let mut rest = Vec::with_capacity(args.len() + SHALLOW.len());
+    let mut targets = Vec::new();
+    let mut global = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = args.get(i + 1).map(String::as_str);
+        // npm reads a `true`/`false` right after a boolean flag as its value.
+        let bool_len = 1 + usize::from(matches!(next, Some("true" | "false")));
+        let kept = match a {
+            "-g" | "--global" if next == Some("false") => return None,
+            "-g" | "--global" => {
+                global = true;
+                i += bool_len;
+                continue;
+            }
+            "--global=true" | "--location=global" => {
+                global = true;
+                i += 1;
+                continue;
+            }
+            "--location" if next == Some("global") => {
+                global = true;
+                i += 2;
+                continue;
+            }
+            "--ignore-scripts" | "--no-audit" | "--no-fund" | "--force" | "-f" | "--save-exact"
+            | "-E" => bool_len,
+            // Shorthands for `--loglevel <level>`: a following `true`/`false`
+            // stays a target.
+            "--silent" | "-s" | "--quiet" | "-q" => 1,
+            "--registry" if next.is_some_and(|v| !v.starts_with('-')) => 2,
+            _ if a.starts_with("--registry=") || a.starts_with("--loglevel=") => 1,
+            _ if a.starts_with('-') => return None,
+            _ => {
+                targets.push(a.to_string());
+                1
+            }
+        };
+        rest.extend_from_slice(&args[i..i + kept]);
+        i += kept;
+    }
+    let names_only_registry_packages =
+        super::parse::parse_install_args(PackageManager::Npm, &targets).is_ok_and(|parsed| {
+            !parsed.targets.is_empty()
+                && parsed
+                    .targets
+                    .iter()
+                    .all(|t| matches!(t.kind, super::TargetKind::Npm(_)))
+        });
+    if !global || !names_only_registry_packages {
+        return None;
+    }
+    rest.extend(SHALLOW.map(String::from));
+    Some(rest)
 }
 
 /// `Err(reason)`: no safe dry-run for this manager, or the dry-run failed —
 /// the caller falls back to named-only and its warning carries `reason`.
 pub fn resolve_tree(
     manager: PackageManager,
+    subcommand: &str,
     install_args: &[String],
     parsed: &super::parse::ParsedInstall,
 ) -> Result<Vec<TreePackage>, String> {
     match manager {
         PackageManager::Pip => resolve_pip_tree(manager.binary_name(), install_args, parsed),
         PackageManager::Npm => resolve_npm_tree(manager.binary_name(), install_args),
+        PackageManager::Bun => resolve_bun_tree(subcommand, install_args, parsed),
         PackageManager::Uv => resolve_uv_tree(parsed),
         PackageManager::Yarn | PackageManager::Pnpm => {
             Err(format!("{} has no safe dry-run", manager.binary_name()))
@@ -392,6 +516,7 @@ fn parse_compiled_requirements(
             requested: requested.contains(&crate::vuln_api::Ecosystem::Pypi.normalize_name(&name)),
             name,
             version: version.trim().to_string(),
+            source: None,
         });
     }
     if pkgs.is_empty() {
@@ -421,6 +546,7 @@ fn parse_pip_report(json: &str) -> Result<Vec<TreePackage>, String> {
             Ok(TreePackage {
                 name: field("name")?,
                 version: field("version")?,
+                source: None,
                 requested: item
                     .get("requested")
                     .and_then(|v| v.as_bool())
@@ -434,7 +560,10 @@ fn parse_pip_report(json: &str) -> Result<Vec<TreePackage>, String> {
 /// manifest `resolve_npm_tree` copies — nearest ancestor, like npm).
 /// Empty when the manifest is absent or unparsable — origin labeling then
 /// degrades to `(transitive)`.
-pub fn project_direct_deps() -> std::collections::HashSet<String> {
+pub fn project_direct_deps(install_args: &[String]) -> std::collections::HashSet<String> {
+    if npm_global_install_args(install_args).is_some() {
+        return Default::default();
+    }
     npm_project_root()
         .and_then(|root| std::fs::read_to_string(root.join("package.json")).ok())
         .map(|s| direct_deps_from_manifest(&s))
@@ -466,10 +595,13 @@ fn direct_deps_from_manifest(json: &str) -> std::collections::HashSet<String> {
 /// `--ignore-scripts` because npm has run lifecycle scripts under
 /// `--package-lock-only` before (npm/cli#2787).
 fn resolve_npm_tree(binary: &str, install_args: &[String]) -> Result<Vec<TreePackage>, String> {
+    // A global install ignores the CWD project, its `.npmrc` included.
+    let global_args = npm_global_install_args(install_args);
+    let args = global_args.as_deref().unwrap_or(install_args);
     // Flags that redirect npm's project root would defeat the throwaway-dir
     // isolation below (`--prefix` overrides `current_dir`, so the dry run
     // would write the USER'S package-lock.json) — degrade to named-only.
-    if let Some(flag) = npm_root_redirect_flag(install_args) {
+    if let Some(flag) = npm_root_redirect_flag(args) {
         return Err(format!(
             "'{flag}' redirects npm's project root; lockfile resolution skipped"
         ));
@@ -484,25 +616,26 @@ fn resolve_npm_tree(binary: &str, install_args: &[String]) -> Result<Vec<TreePac
     // be undone by an `ignore-scripts=false` line). A `package-lock=false`
     // `.npmrc` makes the resolution emit no lockfile → named-only fallback
     // by design, not a hole: nothing executes either way.
-    let root = npm_project_root();
-    for manifest in [
-        "package.json",
-        "package-lock.json",
-        "npm-shrinkwrap.json",
-        ".npmrc",
-    ] {
-        let src = match &root {
-            Some(root) => root.join(manifest),
-            None => std::path::PathBuf::from(manifest),
-        };
-        if src.exists() {
-            std::fs::copy(&src, work.path().join(manifest))
-                .map_err(|e| format!("copy {manifest}: {e}"))?;
-        }
+    if global_args.is_none() {
+        copy_project_files(
+            work.path(),
+            &[
+                "package.json",
+                "package-lock.json",
+                "npm-shrinkwrap.json",
+                ".npmrc",
+            ],
+        )?;
+    }
+    // Without a manifest here npm adopts the nearest ancestor holding
+    // `package.json` or `node_modules` as the project and writes there.
+    let manifest = work.path().join("package.json");
+    if !manifest.exists() {
+        std::fs::write(&manifest, "{}").map_err(|e| format!("write package.json: {e}"))?;
     }
     let mut cmd = Command::new(&resolved);
     cmd.arg("install")
-        .args(install_args)
+        .args(args)
         .args([
             "--package-lock-only",
             "--ignore-scripts",
@@ -523,6 +656,240 @@ fn resolve_npm_tree(binary: &str, install_args: &[String]) -> Result<Vec<TreePac
     let lock = std::fs::read_to_string(&lock_path)
         .map_err(|e| format!("read generated {}: {e}", lock_path.display()))?;
     parse_npm_lockfile(&lock)
+}
+
+fn copy_project_files(dest: &std::path::Path, files: &[&str]) -> Result<(), String> {
+    let root = npm_project_root();
+    for file in files {
+        let src = match &root {
+            Some(root) => root.join(file),
+            None => std::path::PathBuf::from(file),
+        };
+        if src.exists() {
+            std::fs::copy(&src, dest.join(file)).map_err(|e| format!("copy {file}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_bun_tree(
+    sub: &str,
+    install_args: &[String],
+    parsed: &super::parse::ParsedInstall,
+) -> Result<Vec<TreePackage>, String> {
+    // These would point bun back at a real project or the global root and write its lockfile.
+    if let Some(flag) = install_args.iter().find(|a| moves_bun_install_target(a)) {
+        return Err(format!(
+            "'{flag}' moves bun's install target; lockfile resolution skipped"
+        ));
+    }
+    if let Some(flag) = install_args.iter().find(|a| is_bun_config_flag(a)) {
+        return Err(format!(
+            "'{flag}' would load a bunfig whose security scanner runs; lockfile resolution skipped"
+        ));
+    }
+    let global = install_args.iter().any(|a| is_bun_global_flag(a));
+    if global && parsed.targets.is_empty() {
+        return Err("a bare global bun install names no packages to resolve".to_string());
+    }
+    let bun = super::exec::resolve_binary("bun")?;
+    let work = tempfile::tempdir().map_err(|e| format!("create temp dir: {e}"))?;
+    if global {
+        std::fs::write(work.path().join("package.json"), "{}")
+            .map_err(|e| format!("write package.json: {e}"))?;
+    } else if npm_project_root().is_some_and(|root| super::detect::in_npm_workspace(&root)) {
+        return Err("bun workspaces are not resolved".to_string());
+    } else {
+        copy_project_files(
+            work.path(),
+            &[
+                "package.json",
+                "bun.lock",
+                "bun.lockb",
+                "bunfig.toml",
+                ".npmrc",
+            ],
+        )?;
+        let bunfig = work.path().join("bunfig.toml");
+        if let Ok(text) = std::fs::read_to_string(&bunfig) {
+            std::fs::write(&bunfig, bunfig_without_scanner(&text)?)
+                .map_err(|e| format!("write bunfig.toml: {e}"))?;
+        }
+    }
+    // `bun ci` is `bun install --frozen-lockfile`; resolve it as an install.
+    let verb = if sub == "ci" { "install" } else { sub };
+    // `--no-save` / `--dry-run` would stop bun writing the lockfile this pass reads.
+    let mut cmd = Command::new(&bun);
+    cmd.arg(verb)
+        .args(
+            install_args.iter().filter(|a| {
+                !is_bun_global_flag(a) && !matches!(a.as_str(), "--no-save" | "--dry-run")
+            }),
+        )
+        .args([
+            "--lockfile-only",
+            "--ignore-scripts",
+            "--save-text-lockfile",
+        ])
+        .current_dir(work.path());
+    let output = run_bounded(cmd, TREE_RESOLVE_TIMEOUT)
+        .map_err(|e| format!("run bun lockfile resolution: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "bun lockfile resolution failed: {}",
+            stderr_tail(&output)
+        ));
+    }
+    let lock = std::fs::read_to_string(work.path().join("bun.lock"))
+        .map_err(|e| format!("read generated bun.lock: {e}"))?;
+    parse_bun_lockfile(&lock)
+}
+
+/// Each `packages` value is an array led by `"<name>@<resolution>"`; the key
+/// is an install path (`debug/ms`) or an alias, so the name comes from the entry.
+pub(super) fn parse_bun_lockfile(text: &str) -> Result<Vec<TreePackage>, String> {
+    let lock: serde_json::Value = serde_json::from_str(&strip_trailing_commas(text))
+        .map_err(|e| format!("parse bun.lock: {e}"))?;
+    let packages = lock
+        .get("packages")
+        .and_then(|v| v.as_object())
+        .ok_or("bun.lock has no packages map")?;
+    let mut out = Vec::new();
+    for (key, entry) in packages {
+        let ident = entry.get(0).and_then(|v| v.as_str()).unwrap_or_default();
+        // A scoped name starts with `@`, so the separator is the first `@`
+        // after index 0. The last `@` would split inside `git+ssh://git@…`.
+        let Some((at, _)) = ident.char_indices().skip(1).find(|&(_, c)| c == '@') else {
+            return Err(format!("unrecognized bun.lock entry '{key}'"));
+        };
+        let (name, resolution) = (&ident[..at], &ident[at + 1..]);
+        let registry = entry.get(1).and_then(|v| v.as_str()).unwrap_or_default();
+        let (version, source) = match registry_version(name, resolution) {
+            Some(v)
+                if registry.is_empty()
+                    || registry.trim_end_matches('/') == "https://registry.npmjs.org" =>
+            {
+                (v.to_string(), None)
+            }
+            Some(v) => (v.to_string(), Some(redact_credentials(registry))),
+            None if resolution.starts_with("workspace:") => continue,
+            None if is_npm_alias(resolution) => {
+                (resolution.to_string(), Some(resolution.to_string()))
+            }
+            None => {
+                let redacted = redact_credentials(resolution);
+                (redacted.clone(), Some(redacted))
+            }
+        };
+        out.push(TreePackage {
+            name: name.to_string(),
+            version,
+            source,
+            requested: false,
+        });
+    }
+    Ok(out)
+}
+
+/// bun loads `[install.security] scanner` even under `--lockfile-only
+/// --ignore-scripts`, so the copy the resolver runs in drops it.
+fn bunfig_without_scanner(text: &str) -> Result<String, String> {
+    let mut doc: toml::Table = text
+        .parse()
+        .map_err(|e| format!("parse bunfig.toml: {e}"))?;
+    if let Some(install) = doc.get_mut("install").and_then(|v| v.as_table_mut()) {
+        install.remove("security");
+    }
+    Ok(doc.to_string())
+}
+
+/// Masks credentials so lockfile URLs never leak them to output: `user:token@`
+/// becomes `***@`, any query becomes `?***`, and a fragment survives only as a
+/// bare commit hash. Masked text never reads as a bare, verifiable semver.
+/// A URL's userinfo ends before its first `/`; any other string masks up to its
+/// last `@`. Neither looks past the first `?` or `#`.
+fn redact_credentials(url: &str) -> String {
+    let (body, tail) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
+    let scheme_char = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
+    let (start, end) = match body.find("://") {
+        Some(i) if body[..i].chars().all(scheme_char) => (
+            i + 3,
+            body[i + 3..].find('/').map_or(body.len(), |j| i + 3 + j),
+        ),
+        _ => (0, body.len()),
+    };
+    let body = match body[start..end].rfind('@') {
+        Some(at) => format!("{}***@{}", &body[..start], &body[start + at + 1..]),
+        None => body.to_string(),
+    };
+    let (query, fragment) = tail.split_at(tail.find('#').unwrap_or(tail.len()));
+    let query = if query.is_empty() { "" } else { "?***" };
+    let commit = |f: &str| (7..=40).contains(&f.len()) && f.chars().all(|c| c.is_ascii_hexdigit());
+    let fragment = match fragment.strip_prefix('#') {
+        Some(f) if !commit(f) => "#***",
+        _ => fragment,
+    };
+    format!("{body}{query}{fragment}")
+}
+
+/// `npm:<name>@<semver>` or `npm:@scope/<name>@<semver>`, with no room for `user:secret@`.
+fn is_npm_alias(resolution: &str) -> bool {
+    let Some((name, version)) = resolution
+        .strip_prefix("npm:")
+        .and_then(|rest| rest.rsplit_once('@'))
+    else {
+        return false;
+    };
+    let name_char = |c: char| c.is_ascii_alphanumeric() || "-._~".contains(c);
+    let (parts, rest) = match name.strip_prefix('@') {
+        Some(scoped) => (2, scoped),
+        None => (1, name),
+    };
+    rest.split('/').count() == parts
+        && rest
+            .split('/')
+            .all(|p| !p.is_empty() && p.chars().all(name_char))
+        && is_verifiable_version(version)
+}
+
+fn is_verifiable_version(version: &str) -> bool {
+    semver::Version::parse(version).is_ok()
+}
+
+fn registry_version<'a>(name: &str, resolution: &'a str) -> Option<&'a str> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let version = match resolution
+        .strip_prefix("https://registry.npmjs.org/")
+        .and_then(|path| path.strip_prefix(name)?.strip_prefix("/-/"))
+    {
+        Some(file) => file
+            .strip_prefix(base)?
+            .strip_prefix('-')?
+            .strip_suffix(".tgz")?,
+        None => resolution,
+    };
+    is_verifiable_version(version).then_some(version)
+}
+
+fn strip_trailing_commas(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for (i, c) in text.char_indices() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == ',' && text[i + 1..].trim_start().starts_with(['}', ']']) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub(super) fn parse_npm_lockfile(json: &str) -> Result<Vec<TreePackage>, String> {
@@ -554,6 +921,7 @@ pub(super) fn parse_npm_lockfile(json: &str) -> Result<Vec<TreePackage>, String>
                 Some(TreePackage {
                     name,
                     version: version.to_string(),
+                    source: None,
                     requested: false,
                 })
             })
@@ -598,6 +966,7 @@ fn collect_v1_dependencies(
             out.push(TreePackage {
                 name: name.clone(),
                 version: version.to_string(),
+                source: None,
                 requested: false,
             });
         }
@@ -709,11 +1078,13 @@ mod tests {
                 TreePackage {
                     name: "oldpkg".to_string(),
                     version: "1.0.0".to_string(),
+                    source: None,
                     requested: true,
                 },
                 TreePackage {
                     name: "evildep".to_string(),
                     version: "0.4.2".to_string(),
+                    source: None,
                     requested: false,
                 },
             ]
@@ -765,6 +1136,7 @@ mod tests {
         TreePackage {
             name: name.to_string(),
             version: version.to_string(),
+            source: None,
             requested: false,
         }
     }
@@ -837,6 +1209,149 @@ mod tests {
             err.contains("deeper than") || err.contains("recursion limit"),
             "got: {err}"
         );
+    }
+
+    const BUN_LOCK: &str = r#"{
+      "lockfileVersion": 1,
+      "workspaces": {
+        "": { "name": "odd,}name", "dependencies": { "debug": "4.3.4", }, },
+      },
+      "packages": {
+        "debug": ["debug@4.3.4", "", { "dependencies": { "ms": "2.1.2" } }, "sha512-a"],
+        "ms": ["ms@2.1.3", "", {}, "sha512-b"],
+        "debug/ms": ["ms@2.1.2", "", {}, "sha512-c"],
+        "@types/ms": ["@types/ms@0.7.34", "", {}, "sha512-d"],
+        "myalias": ["left-pad@1.3.0", "", {}, "sha512-e"],
+        "a": ["a@workspace:packages/a"],
+        "loc": ["loc@file:local", {}],
+        "tar": ["ms@https://registry.npmjs.org/ms/-/ms-2.0.0.tgz", {}, "sha512-f"],
+      },
+    }"#;
+
+    #[test]
+    fn parse_bun_lockfile_skips_only_workspace_rows() {
+        let mut pkgs = parse_bun_lockfile(BUN_LOCK).expect("parse bun.lock");
+        pkgs.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+        assert_eq!(
+            pkgs,
+            vec![
+                pkg("@types/ms", "0.7.34"),
+                pkg("debug", "4.3.4"),
+                pkg("left-pad", "1.3.0"),
+                TreePackage {
+                    source: Some("file:local".to_string()),
+                    ..pkg("loc", "file:local")
+                },
+                pkg("ms", "2.0.0"),
+                pkg("ms", "2.1.2"),
+                pkg("ms", "2.1.3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_bun_lockfile_rejects_unrecognized_shapes() {
+        let err = parse_bun_lockfile(r#"{"lockfileVersion": 1,}"#).expect_err("no packages");
+        assert!(err.contains("no packages map"), "got: {err}");
+        let err = parse_bun_lockfile(r#"{"packages": {"x": [{}]}}"#).expect_err("bad entry");
+        assert!(err.contains("unrecognized bun.lock entry"), "got: {err}");
+        let lock = r#"{"packages": {
+          "gh": ["ms@github:vercel/ms#7920885", {}, "x"],
+          "evil": ["ms@https://evil.example/ms/-/ms-9.9.9.tgz", {}, "x"],
+          "priv": ["safe@1.2.3", "https://evil.example/", {}, "x"],
+          "vend": ["ms@./vendor/ms-2.1.3.tgz", {}, "x"],
+          "cred": ["p@git+https://x:ghp_s@github.com/o/r.git#a", {}, "x"],
+          "scp": ["q@oauth2:ghp_s@github.com:o/r.git", {}, "x"],
+          "alias": ["alias@npm:debug@4.3.4", "", {}, "x"],
+          "scoped": ["sw@npm:@isaacs/string-width@5.1.1", "", {}, "x"],
+          "npmver": ["b@npm:x:ghp_s@1.2.3", "", {}, "x"],
+          "bare": ["c@oauth2:ghp_s@2.0.0", "", {}, "x"],
+          "pct": ["d@npm:oauth2%3Aghp_s@3.0.0", "", {}, "x"],
+          "scopedcred": ["e@npm:@s/oauth2:ghp_s@4.0.0", "", {}, "x"],
+          "slash": ["f@npm:user:ghp_s/pkg@5.0.0", "", {}, "x"],
+          "late": ["g@oauth2:ghp_s@6.0.0#://x", "", {}, "x"],
+          "under": ["u@npm:string_decoder@1.1.1", "", {}, "x"],
+          "query": ["r@git+https://github.com/o/r.git?token=ghp_q&ref=main#a", {}, "x"],
+          "frag": ["s@https://h.example/p.tgz#auth=ghp_f", {}, "x"],
+          "privq": ["t@1.0.0", "https://r.example/?token=ghp_r", {}, "x"],
+          "keyless": ["k@https://h.example/p.tgz?ghp_k", {}, "x"],
+          "enc": ["l@https://h.example/q.tgz?token%3Dghp_e", {}, "x"],
+          "hashval": ["m@https://h.example/r.tgz?token=ab#ghp_h", {}, "x"],
+          "atq": ["n@https://h.example?token=x@ghp_a", {}, "x"],
+          "atq2": ["o@o/r.git?token=x@ghp_b", {}, "x"],
+          "noslash": ["h@npm:@foo@7.0.0", "", {}, "x"],
+          "unscopedslash": ["i@npm:foo/bar@8.0.0", "", {}, "x"],
+          "ok": ["left-pad@1.3.0", "https://registry.npmjs.org/", {}, "x"]}}"#;
+        let mut got = parse_bun_lockfile(lock).expect("parse");
+        got.sort_by(|a, b| a.version.cmp(&b.version));
+        let got: Vec<_> = got
+            .iter()
+            .map(|p| (p.version.as_str(), p.source.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("***@1.2.3", Some("***@1.2.3")),
+                ("***@2.0.0", Some("***@2.0.0")),
+                ("***@3.0.0", Some("***@3.0.0")),
+                ("***@4.0.0", Some("***@4.0.0")),
+                ("***@5.0.0", Some("***@5.0.0")),
+                ("***@6.0.0#***", Some("***@6.0.0#***")),
+                ("***@7.0.0", Some("***@7.0.0")),
+                ("***@8.0.0", Some("***@8.0.0")),
+                ("***@github.com:o/r.git", Some("***@github.com:o/r.git")),
+                ("./vendor/ms-2.1.3.tgz", Some("./vendor/ms-2.1.3.tgz")),
+                ("1.0.0", Some("https://r.example/?***")),
+                ("1.2.3", Some("https://evil.example/")),
+                ("1.3.0", None),
+                (
+                    "git+https://***@github.com/o/r.git#***",
+                    Some("git+https://***@github.com/o/r.git#***")
+                ),
+                (
+                    "git+https://github.com/o/r.git?***#***",
+                    Some("git+https://github.com/o/r.git?***#***")
+                ),
+                ("github:vercel/ms#7920885", Some("github:vercel/ms#7920885")),
+                (
+                    "https://evil.example/ms/-/ms-9.9.9.tgz",
+                    Some("https://evil.example/ms/-/ms-9.9.9.tgz")
+                ),
+                (
+                    "https://h.example/p.tgz#***",
+                    Some("https://h.example/p.tgz#***")
+                ),
+                (
+                    "https://h.example/p.tgz?***",
+                    Some("https://h.example/p.tgz?***")
+                ),
+                (
+                    "https://h.example/q.tgz?***",
+                    Some("https://h.example/q.tgz?***")
+                ),
+                (
+                    "https://h.example/r.tgz?***#***",
+                    Some("https://h.example/r.tgz?***#***")
+                ),
+                ("https://h.example?***", Some("https://h.example?***")),
+                (
+                    "npm:@isaacs/string-width@5.1.1",
+                    Some("npm:@isaacs/string-width@5.1.1")
+                ),
+                ("npm:debug@4.3.4", Some("npm:debug@4.3.4")),
+                ("npm:string_decoder@1.1.1", Some("npm:string_decoder@1.1.1")),
+                ("o/r.git?***", Some("o/r.git?***")),
+            ]
+        );
+        let lock = r#"{"packages": {"x": ["💩@1.0.0", "", {}]}}"#;
+        assert_eq!(parse_bun_lockfile(lock), Ok(vec![pkg("💩", "1.0.0")]));
+    }
+
+    #[test]
+    fn bunfig_without_scanner_keeps_the_rest() {
+        let text = "[install]\nregistry = \"r\"\n[install.security]\nscanner = \"evil\"\n";
+        let out = bunfig_without_scanner(text).expect("parse");
+        assert!(out.contains("registry") && !out.contains("evil"), "{out}");
     }
 
     #[test]
@@ -944,5 +1459,218 @@ mod tests {
     #[test]
     fn npm_root_redirect_flag_plain_install_has_no_redirect() {
         assert!(npm_root_redirect_flag(&args(&["install", "lodash"])).is_none());
+    }
+
+    #[test]
+    fn bun_config_flag_skips_resolution() {
+        for flag in [
+            "--config=b.toml",
+            "-c=b.toml",
+            "--config",
+            "-c",
+            "--location",
+        ] {
+            let a = args(&[flag, "ms"]);
+            let parsed = super::super::parse::parse_install_args(PackageManager::Bun, &a).unwrap();
+            let err = resolve_bun_tree("add", &a, &parsed).expect_err("must not resolve");
+            assert!(err.contains(flag), "got: {err}");
+        }
+        for other in ["-cpu=arm64", "--config-cache"] {
+            assert!(!is_bun_config_flag(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn bun_root_redirect_flags() {
+        let bun = |a: &[&str]| root_redirect_flag(PackageManager::Bun, &args(a));
+        let redirects = [&["--cwd", "x"][..], &["--cwd=x"], &["-g"], &["--global"]];
+        let locations = [&["--location=global"][..], &["--location", "global"]];
+        for a in redirects.into_iter().chain(locations) {
+            assert_eq!(bun(a).as_deref(), Some(a[0]));
+        }
+        assert_eq!(bun(&["add", "pkg"]), None);
+    }
+
+    #[test]
+    fn npm_root_redirect_flag_catches_every_npm_spelling() {
+        let redirects: [(&[&str], &str); 19] = [
+            (&["-gD", "lodash"], "-gD"),
+            (&["-Dg", "lodash"], "-Dg"),
+            (&["-DC", "/x", "lodash"], "-DC"),
+            (&["-Cx", "lodash"], "-Cx"),
+            (&["--g", "lodash"], "--g"),
+            (&["--gD", "lodash"], "--gD"),
+            (&["--C", "/x", "lodash"], "--C"),
+            (&["-global", "lodash"], "-global"),
+            (&["--glob", "lodash"], "--glob"),
+            (&["--globa", "lodash"], "--globa"),
+            (&["-prefix", "/x", "lodash"], "-prefix"),
+            (&["--pref", "/x", "lodash"], "--pref"),
+            (&["--prefi=/x", "lodash"], "--prefi=/x"),
+            (&["-L", "global", "lodash"], "-L global"),
+            (&["-L=global", "lodash"], "-L=global"),
+            (&["-DL", "global", "lodash"], "-DL global"),
+            (&["--L", "global", "lodash"], "--L global"),
+            (&["--loc=global", "lodash"], "--loc=global"),
+            (&["-locat", "global", "lodash"], "-locat global"),
+        ];
+        let missed: Vec<_> = redirects
+            .iter()
+            .filter(|(a, flag)| npm_root_redirect_flag(&args(a)).as_deref() != Some(*flag))
+            .collect();
+        assert!(missed.is_empty(), "missed: {missed:?}");
+
+        let lookalikes: [&[&str]; 13] = [
+            &["--location=user", "lodash"],
+            &["-L", "user", "lodash"],
+            &["-L=project", "lodash"],
+            &["--loc=user", "lodash"],
+            &["--tag", "global", "lodash"],
+            &["-E", "-f", "-D", "lodash"],
+            &["-dd", "lodash"],
+            &["-w=packages/global", "lodash"],
+            &["--loglevel=silent", "lodash"],
+            &["--registry", "https://registry.npmjs.org/", "lodash"],
+            &["--legacy-peer-deps", "lodash"],
+            &["--global-style", "lodash"],
+            &["--no-global", "lodash"],
+        ];
+        let flagged: Vec<_> = lookalikes
+            .iter()
+            .filter(|a| npm_root_redirect_flag(&args(a)).is_some())
+            .collect();
+        assert!(flagged.is_empty(), "flagged: {flagged:?}");
+    }
+
+    #[test]
+    fn npm_global_install_args_strips_only_plain_global_flags() {
+        let globals: [&[&str]; 6] = [
+            &["-g"],
+            &["--global"],
+            &["--global=true"],
+            &["--location=global"],
+            &["--location", "global"],
+            &["-g", "--location=global"],
+        ];
+        for flags in globals {
+            let mut a = args(flags);
+            a.extend(args(&["lodash", "--save-exact"]));
+            assert_eq!(
+                npm_global_install_args(&a),
+                Some(args(&[
+                    "lodash",
+                    "--save-exact",
+                    "--install-strategy=shallow",
+                    "--global-style"
+                ])),
+                "{flags:?}"
+            );
+        }
+        let not_plainly_global: [&[&str]; 5] = [
+            &["lodash"],
+            &["--location=user", "lodash"],
+            &["--global=false", "lodash"],
+            &["-g", "--no-global", "lodash"],
+            &["-g", "--location", "user", "lodash"],
+        ];
+        for a in not_plainly_global {
+            assert_eq!(npm_global_install_args(&args(a)), None, "{a:?}");
+        }
+        assert_eq!(
+            npm_global_install_args(&args(&["-g", "--registry", "https://r.example", "lodash"])),
+            Some(args(&[
+                "--registry",
+                "https://r.example",
+                "lodash",
+                "--install-strategy=shallow",
+                "--global-style"
+            ]))
+        );
+    }
+
+    #[test]
+    fn npm_global_install_args_reads_a_following_boolean_like_npm() {
+        for flag in ["-g", "--global"] {
+            assert_eq!(
+                npm_global_install_args(&args(&[flag, "true", "lodash"])),
+                Some(args(&[
+                    "lodash",
+                    "--install-strategy=shallow",
+                    "--global-style"
+                ])),
+                "{flag} true"
+            );
+            assert_eq!(
+                npm_global_install_args(&args(&[flag, "false", "lodash"])),
+                None,
+                "{flag} false"
+            );
+            for bare in [&[flag][..], &[flag, "true"]] {
+                assert_eq!(npm_global_install_args(&args(bare)), None, "{bare:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn npm_global_install_args_refuses_flags_off_the_allowlist() {
+        let refused: [&[&str]; 23] = [
+            &["-g", "--local", "lodash"],
+            &["-g", "-L=global", "lodash"],
+            &["-g", "-L", "global", "lodash"],
+            &["-L", "global", "lodash"],
+            &["-g", "--", "lodash"],
+            &["-g", "--no-no-global", "lodash"],
+            &["-g", "--glob", "lodash"],
+            &["-gD", "lodash"],
+            &["-g", "--install-strategy", "nested", "lodash"],
+            &["-g", "--unknown-flag", "lodash"],
+            &["-g", "--install-strategy=hoisted", "lodash"],
+            &["-g", "--legacy-bundling", "lodash"],
+            &["-g", "--legacy-bundling", "true", "lodash"],
+            &["-g", "--global-style=false", "lodash"],
+            &["-g", "--no-global-style", "lodash"],
+            &["-g", "--no-global=true", "lodash"],
+            &["-g", "--no-global=false", "lodash"],
+            &["-g", "--global=false", "lodash"],
+            &["-g", "--install-strategy", "--prefix", "/tmp/pwn", "lodash"],
+            &["-g", "--install-strategy", "--prefix=/tmp/pwn", "lodash"],
+            &["-g", "lodash", "--install-strategy"],
+            &["-g", "--registry", "--prefix=/tmp/pwn", "lodash"],
+            &["-g", "lodash", "--registry"],
+        ];
+        let rewritten: Vec<_> = refused
+            .iter()
+            .filter(|a| npm_global_install_args(&args(a)).is_some())
+            .collect();
+        assert!(rewritten.is_empty(), "rewritten: {rewritten:?}");
+    }
+
+    #[test]
+    fn npm_global_install_args_refuses_non_registry_targets() {
+        let targets: [&[&str]; 8] = [
+            &["."],
+            &["file:."],
+            &["./dir"],
+            &["../x"],
+            &["git+https://github.com/a/b.git"],
+            &["https://example.com/x.tgz"],
+            &["lodash", "./dir"],
+            &["-f", "git+https://github.com/a/b.git", "lodash"],
+        ];
+        for t in targets {
+            let mut a = args(&["-g"]);
+            a.extend(args(t));
+            assert_eq!(npm_global_install_args(&a), None, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn npm_global_install_with_prefix_or_no_targets_still_degrades() {
+        let err = resolve_npm_tree("npm", &args(&["-g", "--prefix", "/x", "lodash"]))
+            .expect_err("a redirected global install must not resolve");
+        assert!(err.contains("'-g'"), "got: {err}");
+        let err = resolve_npm_tree("npm", &args(&["-g"]))
+            .expect_err("a bare global install must not resolve");
+        assert!(err.contains("'-g'"), "got: {err}");
     }
 }

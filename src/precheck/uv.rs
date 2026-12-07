@@ -10,7 +10,10 @@ pub(super) fn run_uv(cmd: &[String], opts: PrecheckOptions) -> i32 {
     // Classify on the subcommand, skipping any leading uv global flags
     // (`uv --project ./app sync` is still a gated sync). The exec path always
     // forwards the original `cmd`, global flags included.
-    let sub = parse::uv_subcommand(cmd);
+    let sub = match parse::uv_subcommand(cmd) {
+        Ok(sub) => sub,
+        Err(flag) => return super::run_ambiguous_route(PackageManager::Uv, cmd, flag, opts),
+    };
 
     if matches!(sub.first().map(String::as_str), Some("install" | "i")) {
         return super::refuse_guard(&opts, unsupported_uv_install_message(&sub[1..]), 1);
@@ -27,7 +30,7 @@ pub(super) fn run_uv(cmd: &[String], opts: PrecheckOptions) -> i32 {
             super::passthrough_exec("uv", cmd, &opts)
         }
         parse::UvCommand::PipInstall { install_args } => {
-            let parsed = match parse::parse_pip_install_args(install_args) {
+            let parsed = match parse::parse_pip_install_args(PackageManager::Uv, install_args) {
                 Ok(p) => p,
                 Err(e) => {
                     return super::refuse_guard(
@@ -85,6 +88,10 @@ pub(super) fn run_uv(cmd: &[String], opts: PrecheckOptions) -> i32 {
             super::run_parsed_install(PackageManager::Uv, "add", add_args, parsed, exec, opts)
         }
         parse::UvCommand::Sync => run_uv_sync(sub, opts, exec),
+        parse::UvCommand::Ambiguous { flag } => {
+            let flag = cmd.len() - sub.len() + flag;
+            super::run_ambiguous_route(PackageManager::Uv, cmd, flag, opts)
+        }
     }
 }
 
@@ -247,6 +254,7 @@ fn parse_uv_lock(content: &str) -> Result<UvLockSet, String> {
         set.packages.push(tree::TreePackage {
             name: p.name,
             version,
+            source: None,
             requested: false,
         });
     }

@@ -54,6 +54,22 @@ gives up after 10 hours; override with `CORGEA_SCAN_TIMEOUT_SECONDS`.
 `--fail`/`--block-on` then wait up to 15 minutes for blocking rules to be
 evaluated; override with `CORGEA_BLOCKING_RULES_TIMEOUT_SECONDS`.
 
+When the scan finishes, `scan` and `wait` print a results summary: open issues
+by severity, the scan's dependency findings, every code finding by status, and
+the results link. A `Malware:` line counts the malicious packages among the
+dependencies. Open dependency findings count as open when the server reports
+their status. If the dependency findings cannot be read, the summary says so
+and does not count them as zero. By default it
+prints tables for a person. `--format` picks a format for a program instead:
+`agent` (tab-separated records for coding agents), `json` (one document on
+stdout) or `quiet` (no summary). With `--format`, progress goes to stderr, so
+stdout holds only the summary. Exit codes are the same in every format.
+
+```bash
+corgea scan --format json --fail-on HI | jq .gate
+corgea wait <scan_id> --format agent
+```
+
 `--out-format`/`--out-file` and `--sbom` are honored whether or not a gate
 trips: both are written before `--fail`/`--block-on` are evaluated, so a scan
 that exits 1 on a blocking rule still leaves its report behind to ingest.
@@ -86,6 +102,16 @@ Which requests get retried depends on which it is:
   straight to the caller.
 
 Writes still retry network errors, where nothing reached Corgea at all.
+
+### Uploading over a slow connection
+`corgea scan` sends the project archive in 50 MB chunks, and each chunk has to
+arrive within 150 seconds. On a connection that cannot do that, the upload
+stops partway with `Failed to send request`. Set `CORGEA_UPLOAD_CHUNK_SIZE_MB`
+to a whole number from 1 to 50 to send smaller chunks:
+
+```
+CORGEA_UPLOAD_CHUNK_SIZE_MB=10 corgea scan
+```
 
 `corgea upload` treats any of these on a source upload — a gateway error, or a
 rate limit that outlived its retries — as the platform being unavailable rather than one bad
@@ -163,7 +189,7 @@ Prefix a package-manager install with `corgea` to vet every package it would
 install — named **and transitive** — against Corgea's vulnerability API *before*
 anything lands on disk. Known-vulnerable or malicious versions block the install;
 a clean set runs the underlying command untouched. Works with `pip`, `npm`,
-`yarn`, `pnpm`, and `uv`.
+`bun`, `yarn`, `pnpm`, and `uv`.
 
 No token required — baseline public CVE checks run out of the box. Try it:
 
@@ -175,7 +201,7 @@ corgea pip --force install <pkg>       # print findings but install anyway
 corgea pip list                        # non-install subcommands pass straight through
 ```
 
-`corgea pip install` and `corgea npm install` resolve the **full would-install
+`corgea pip install`, `corgea npm install`, and `corgea bun add` resolve the **full would-install
 set** (named + transitive) via a safe dry-run, so a vulnerable *transitive*
 dependency blocks too. Blocked findings steer to the fix: each advisory shows
 `fixed in <version>`, and the gate prints the safe version to install instead.
@@ -188,8 +214,14 @@ hijacks before advisory feeds catch up. It is on by default; turn it off with
 
 Logging in (`corgea login`) upgrades the gate to authenticated enforcement —
 unverifiable packages, resolution errors, and lookup failures then fail closed
-(public mode warns and continues). Wrapper flags (`--force`, `--json`) go between
+(public mode warns and continues by default). To fail closed without a token, set
+`install_gate_fail_closed = true` in `~/.corgea/config.toml` (or
+`CORGEA_INSTALL_GATE_FAIL_CLOSED=1`); it does not change where a token is sent. Wrapper flags (`--force`, `--json`) go between
 the manager and its command: `corgea npm --force install <pkg>`.
+
+To gate plain `npm install` without typing `corgea`, run `corgea shims install`
+(zsh, bash or fish; interactive shells only). `command npm` skips the gate once;
+`corgea shims uninstall` removes it.
 
 See [the CLI docs](https://docs.corgea.app/cli) for the full flag and exit-code reference.
 
