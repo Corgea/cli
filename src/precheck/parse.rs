@@ -128,29 +128,25 @@ pub enum UvCommand<'a> {
     /// `uv sync` — installs the locked project environment; gated from
     /// `uv.lock`. (`uv lock` stays passthrough: it installs nothing.)
     Sync,
+    /// The flag at this index may take the next word and hide `pip`'s verb.
+    Ambiguous {
+        flag: usize,
+    },
 }
 
 /// Skip leading uv global flags (and their values) to where the uv
 /// subcommand starts, so install-shaped commands behind global flags
 /// (`uv --project ./app sync`, `uv --quiet add x`) classify as the
 /// subcommand instead of falling through to `Passthrough` ungated.
-pub fn uv_subcommand(cmd: &[String]) -> &[String] {
-    let mut i = 0;
-    while i < cmd.len() {
-        let a = &cmd[i];
-        if a == "--" {
-            return &cmd[(i + 1).min(cmd.len())..];
-        }
-        if !a.starts_with('-') {
-            return &cmd[i..];
-        }
-        i += if !a.contains('=') && takes_value(PackageManager::Uv, a) {
-            2
-        } else {
-            1
-        };
+/// `cmd` from uv's subcommand on, past any leading global flags, routed like
+/// every other manager (`super::find_subcommand`). `Err` holds the index of a
+/// leading flag that may take the next word and hide a gated verb.
+pub(super) fn uv_subcommand(cmd: &[String]) -> Result<&[String], usize> {
+    match super::find_subcommand(PackageManager::Uv, cmd) {
+        super::Route::FlagsOnly => Ok(&[]),
+        super::Route::Verb(i) => Ok(&cmd[i..]),
+        super::Route::Ambiguous(flag) => Err(flag),
     }
-    &[]
 }
 
 pub fn classify_uv_command(cmd: &[String]) -> UvCommand<'_> {
@@ -160,7 +156,10 @@ pub fn classify_uv_command(cmd: &[String]) -> UvCommand<'_> {
             // (`uv pip --quiet install x` is valid) — skip them like
             // `uv_subcommand` does, or the verb lands in Passthrough
             // ungated.
-            let rest = uv_subcommand(&cmd[1..]);
+            let rest = match uv_subcommand(&cmd[1..]) {
+                Ok(rest) => rest,
+                Err(flag) => return UvCommand::Ambiguous { flag: flag + 1 },
+            };
             match rest.first().map(String::as_str) {
                 Some("install" | "i") => UvCommand::PipInstall {
                     install_args: &rest[1..],
@@ -1461,7 +1460,7 @@ mod tests {
                 "add".to_string(),
                 "requests".to_string(),
             ];
-            let sub = uv_subcommand(&cmd);
+            let sub = uv_subcommand(&cmd).unwrap();
             assert_eq!(
                 sub.first().map(String::as_str),
                 Some("add"),

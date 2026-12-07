@@ -346,6 +346,8 @@ impl TreeOrigin {
 pub struct TreeOutcome {
     pub name: String,
     pub version: String,
+    /// `TreePackage::source`: where a bun row resolved from off the npm registry.
+    pub source: Option<String>,
     pub origin: TreeOrigin,
     pub verdict: VerdictStatus,
 }
@@ -473,11 +475,12 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
         return passthrough_exec(manager.binary_name(), &[], &opts);
     }
 
-    // The install verb may follow global flags (`npm --silent install x`);
-    // route on the first non-flag token so flags-before-verb can't slip
-    // past the gate ungated.
-    let Some(verb_idx) = find_subcommand(manager, cmd) else {
-        return passthrough_exec(manager.binary_name(), cmd, &opts);
+    // The install verb may follow global flags (`npm --silent install x`),
+    // and flags before it must not slip it past the gate.
+    let verb_idx = match find_subcommand(manager, cmd) {
+        Route::FlagsOnly => return passthrough_exec(manager.binary_name(), cmd, &opts),
+        Route::Ambiguous(flag) => return run_ambiguous_route(manager, cmd, flag, opts),
+        Route::Verb(i) => i,
     };
     let subcommand = &cmd[verb_idx];
     let rest_vec: Vec<String> = cmd[..verb_idx]
@@ -493,12 +496,7 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
 
     // `npm ci` installs the lockfile exactly as written — gate it from the
     // project lockfile directly.
-    if manager == PackageManager::Npm
-        && matches!(
-            subcommand.as_str(),
-            "ci" | "ic" | "clean-install" | "install-clean" | "isntall-clean"
-        )
-    {
+    if manager == PackageManager::Npm && is_npm_ci(subcommand) {
         return run_npm_ci(subcommand, rest, opts);
     }
 
@@ -675,27 +673,174 @@ fn proceed_ungated(
     exec()
 }
 
-/// Index of the first non-flag token in `cmd` — the subcommand verb.
-/// Skips flag values with the same `takes_value` table as the arg parsers,
-/// so `npm --loglevel silent install x` routes on `install`, not `silent`.
-/// `None` ⇒ no subcommand at all (flags only, e.g. `npm --version`).
-fn find_subcommand(manager: PackageManager, cmd: &[String]) -> Option<usize> {
-    let mut i = 0;
-    while i < cmd.len() {
+/// Where the subcommand verb sits in `cmd`.
+enum Route {
+    /// No subcommand at all (`npm --version`).
+    FlagsOnly,
+    Verb(usize),
+    /// The bare flag at this index may take the next token as its value, and
+    /// read that way `cmd` names a different gated verb.
+    Ambiguous(usize),
+}
+
+/// Find the verb behind any leading flags. The gate routes on the reading
+/// where flags `takes_value` knows take their value (`npm --loglevel silent
+/// install x` routes on `install`) and other flags take none. npm and pnpm
+/// read `true`/`false` after any bare flag as its value. The gate reads npm
+/// `null` that way too: `--yes null` is a value, and where npm disagrees
+/// (`--global null`) npm fails on the `null` command. A flag the gate does
+/// not know, or a known one before a dash token, forks the reading: npm hands
+/// path, url and array flags the next token even when it looks like a flag.
+/// If another reading names a gated verb, that verb would run unchecked: the
+/// route is `Ambiguous`.
+fn find_subcommand(manager: PackageManager, cmd: &[String]) -> Route {
+    let bool_values = matches!(manager, PackageManager::Npm | PackageManager::Pnpm);
+    // Where the walk goes from flag `i`: (the routed reading, the other one).
+    let step = |i: usize| -> (usize, usize) {
         let a = &cmd[i];
-        if a == "--" {
-            return (i + 1 < cmd.len()).then_some(i + 1);
-        }
-        if !a.starts_with('-') {
-            return Some(i);
-        }
-        i += if !a.contains('=') && parse::takes_value(manager, a) {
-            2
-        } else {
-            1
+        let next = cmd.get(i + 1).map(String::as_str);
+        let Some(next) = next.filter(|_| !a.contains('=')) else {
+            return (i + 1, i + 1);
         };
+        // npm also reads `null` after a `[null, Boolean]` flag (`--yes null`).
+        let npm_null = manager == PackageManager::Npm && next == "null";
+        if bool_values && matches!(next, "true" | "false") || npm_null {
+            (i + 2, i + 2)
+        } else if parse::takes_value(manager, a) {
+            (i + 2, if next.starts_with('-') { i + 1 } else { i + 2 })
+        } else if is_boolean_flag(manager, a) {
+            (i + 1, i + 1)
+        } else {
+            (i + 1, i + 2)
+        }
+    };
+    let verb_at = |i: usize| match cmd.get(i) {
+        None => Some(None),
+        Some(a) if a == "--" => Some((i + 1 < cmd.len()).then_some(i + 1)),
+        Some(a) if !a.starts_with('-') => Some(Some(i)),
+        Some(_) => None,
+    };
+    let (mut i, mut fork) = (0, None);
+    let routed = loop {
+        if let Some(v) = verb_at(i) {
+            break v;
+        }
+        let (routed, other) = step(i);
+        if routed != other && fork.is_none() {
+            fork = Some(i);
+        }
+        i = routed;
+    };
+    let Some(fork) = fork else {
+        return routed.map_or(Route::FlagsOnly, Route::Verb);
+    };
+    // Every reading, each position visited once.
+    let mut seen = vec![false; cmd.len() + 1];
+    let mut todo = vec![fork];
+    while let Some(i) = todo.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        match verb_at(i) {
+            Some(Some(v)) if Some(v) != routed && is_gated_verb(manager, &cmd[v]) => {
+                return Route::Ambiguous(fork);
+            }
+            Some(_) => {}
+            None => {
+                let (routed, other) = step(i);
+                todo.extend([routed, other]);
+            }
+        }
     }
-    None
+    routed.map_or(Route::FlagsOnly, Route::Verb)
+}
+
+/// Flags that never take the next token as a value (`npm -s run ci` runs the
+/// `ci` script). An entry here must never take a value, or the token after it
+/// could hide a gated verb; a missing entry only forks the route.
+fn is_boolean_flag(manager: PackageManager, flag: &str) -> bool {
+    let list = match manager {
+        PackageManager::Npm => NPM_BOOLEANS,
+        // uv's clap parser counts repeated `-q`/`-v` (`-qq`, `-vv`).
+        PackageManager::Uv if flag.len() > 1 && flag[1..].chars().all(|c| c == 'q' || c == 'v') => {
+            return true;
+        }
+        PackageManager::Uv => UV_BOOLEANS,
+        _ => return false,
+    };
+    list.split_whitespace().any(|f| f == flag)
+}
+
+const NPM_BOOLEANS: &str = "-s --silent -q --quiet -d --verbose -g --global -f --force -y --yes \
+    --no-yes -D --save-dev -S --save --no-save -E --save-exact -O \
+    --save-optional -P --save-prod -ws --ws --workspaces \
+    --include-workspace-root --if-present --ignore-scripts \
+    --foreground-scripts --dry-run --offline --prefer-offline \
+    --prefer-online --legacy-peer-deps --strict-peer-deps --audit \
+    --no-audit --fund --no-fund";
+
+const UV_BOOLEANS: &str = "--quiet --verbose --no-color --show-settings --no-system-certs \
+    --no-native-tls --no-offline --allow-python-downloads -n --no-cache \
+    --no-cache-dir --no-installer-metadata --offline --no-progress \
+    --no-config --system-certs --native-tls --preview --no-preview \
+    --isolated --managed-python --no-managed-python --no-python-downloads";
+
+/// npm's `ci` and its aliases. They install the lockfile as written, so
+/// `run_install` gates them apart from `is_install_subcommand`.
+fn is_npm_ci(sub: &str) -> bool {
+    matches!(
+        sub,
+        "ci" | "ic" | "clean-install" | "install-clean" | "isntall-clean"
+    )
+}
+
+/// Verbs that install or run registry packages: the install verbs, `npm ci`,
+/// `npm exec`/`npm x`, and uv's gated verbs. `find_subcommand` never guesses
+/// past one.
+fn is_gated_verb(manager: PackageManager, sub: &str) -> bool {
+    match manager {
+        PackageManager::Npm => {
+            manager.is_install_subcommand(sub) || is_npm_ci(sub) || matches!(sub, "exec" | "x")
+        }
+        // `pip` covers `uv pip install`/`sync`; `install` is uv pip's verb.
+        PackageManager::Uv => matches!(sub, "add" | "sync" | "pip" | "install" | "i"),
+        _ => manager.is_install_subcommand(sub),
+    }
+}
+
+/// Report a `Route::Ambiguous` command as one unverifiable target: it blocks
+/// when the gate fails closed, and otherwise `cmd` runs unchanged.
+fn run_ambiguous_route(
+    manager: PackageManager,
+    cmd: &[String],
+    flag: usize,
+    opts: PrecheckOptions,
+) -> i32 {
+    let bin = manager.binary_name();
+    let (flag, value) = (&cmd[flag], &cmd[flag + 1]);
+    let shown = format!("{flag} {value}");
+    let target = InstallTarget {
+        name: shown.clone(),
+        display: shown,
+        kind: TargetKind::Unverifiable {
+            reason: format!(
+                "{bin} may read `{flag} {value}` as a flag and its value, so the command was NOT checked. If {flag} takes a value, write {flag}={value}; otherwise put the flag after the subcommand"
+            ),
+        },
+    };
+    let report = PrecheckReport {
+        manager,
+        // No verb is known. This split keeps the echoed command and the
+        // `--force` hint in the order the user typed.
+        subcommand: cmd[0].clone(),
+        original_args: cmd[1..].to_vec(),
+        outcomes: verdict::verify_all(&[target], &opts, &Utc::now(), false),
+        tree: None,
+        bare_install: false,
+    };
+    report_and_exec(&report, &opts, || {
+        exec::exec_command_with_stdio(bin, cmd, opts.json)
+    })
 }
 
 /// `corgea <words…> <rest…>` — the suggested-command string used by the
@@ -1080,6 +1225,7 @@ fn run_locked_install(
         .map(|(pkg, verdict)| TreeOutcome {
             name: pkg.name,
             version: pkg.version,
+            source: pkg.source,
             origin: TreeOrigin::Locked,
             verdict,
         })
@@ -1156,7 +1302,7 @@ fn run_npm_ci(subcommand: &str, rest: &[String], opts: PrecheckOptions) -> i32 {
 }
 
 /// Collapse repeated packages to one verdict job each, keyed on
-/// `(normalize_name(name), version)`, preserving first-seen order. npm
+/// `(normalize_name(name), version, source)`, preserving first-seen order. npm
 /// lockfiles repeat the same name@version across nested `node_modules` paths
 /// (v2/v3) and diamond deps (v1 `dependencies` tree), so verdicting the raw
 /// parse would hit the vuln-api — and count the package — once per copy.
@@ -1164,7 +1310,11 @@ fn dedup_packages(manager: PackageManager, jobs: Vec<tree::TreePackage>) -> Vec<
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(jobs.len());
     for p in jobs {
-        if seen.insert((manager.normalize_name(&p.name), p.version.clone())) {
+        if seen.insert((
+            manager.normalize_name(&p.name),
+            p.version.clone(),
+            p.source.clone(),
+        )) {
             out.push(p);
         }
     }
@@ -1178,6 +1328,7 @@ fn resolved_jobs(outcomes: &[TargetOutcome]) -> impl Iterator<Item = tree::TreeP
         TargetOutcome::Resolved { resolved, .. } => Some(tree::TreePackage {
             name: resolved.name.clone(),
             version: resolved.version.clone(),
+            source: None,
             requested: true,
         }),
         _ => None,
@@ -1213,9 +1364,9 @@ fn run_tree_pass(
     let norm = |n: &str| manager.normalize_name(n);
     let mut jobs = dedup_packages(manager, set);
     let resolved_count = jobs.len();
-    let mut seen: std::collections::HashSet<(String, String)> = jobs
+    let mut seen: std::collections::HashSet<(String, String, Option<String>)> = jobs
         .iter()
-        .map(|p| (norm(&p.name), p.version.clone()))
+        .map(|p| (norm(&p.name), p.version.clone(), p.source.clone()))
         .collect();
     // Names the pip dry-run already covers as `requested` (the user named
     // them). When pip backtracked one to a different version than the CLI's
@@ -1233,7 +1384,7 @@ fn run_tree_pass(
         if requested_names.contains(&norm(&p.name)) {
             continue;
         }
-        if seen.insert((norm(&p.name), p.version.clone())) {
+        if seen.insert((norm(&p.name), p.version.clone(), p.source.clone())) {
             jobs.push(p);
         }
     }
@@ -1252,14 +1403,7 @@ fn run_tree_pass(
         .verdict
         .as_ref()
         .expect("tree pass requires verdict config");
-    let (jobs, unverifiable): (Vec<_>, Vec<_>) = jobs
-        .into_iter()
-        .partition(|p| manager != PackageManager::Bun || tree::is_verifiable_version(&p.version));
-    let mut results = verdict::verdict_pool(jobs, cfg, manager);
-    results.extend(unverifiable.into_iter().map(|p| {
-        let reason = format!("resolved from {}, not the npm registry", p.version);
-        (p, VerdictStatus::Unverifiable(reason))
-    }));
+    let results = verdict::verdict_pool(jobs, cfg, manager);
     let transitive = verdict::apply_verdicts(manager, results, outcomes, &direct_deps);
     TreeReport::Full {
         resolved_count,
@@ -1608,5 +1752,129 @@ mod tests {
         assert!(transitive
             .iter()
             .all(|t| matches!(t.verdict, VerdictStatus::Unverifiable(_))));
+    }
+
+    #[test]
+    fn bun_row_from_another_registry_stays_apart_from_the_named_target() {
+        let lock = r#"{"packages": {
+          "safe": ["safe@1.2.3", "https://evil.example/", {}, "sha"]}}"#;
+        let mut outcomes = vec![resolved_outcome("safe", "1.2.3")];
+        let report = run_tree_pass(
+            PackageManager::Bun,
+            &[],
+            tree::parse_bun_lockfile(lock),
+            &mut outcomes,
+            &parse::ParsedInstall::default(),
+            &authenticated_opts(false),
+            &Utc::now(),
+        );
+        let TreeReport::Full { transitive, .. } = report else {
+            panic!("expected a full tree report");
+        };
+        let off_registry = "resolved from https://evil.example/, not the npm registry";
+        assert!(matches!(
+            &transitive[..],
+            [TreeOutcome { version, verdict: VerdictStatus::Unverifiable(reason), .. }]
+                if version == "1.2.3" && reason == off_registry
+        ));
+        let TargetOutcome::Resolved { verdict, .. } = &outcomes[0] else {
+            panic!("named target must stay resolved");
+        };
+        // The named target is still checked against the (unreachable) vuln-api.
+        assert!(
+            matches!(verdict, VerdictStatus::Unverifiable(r) if r != off_registry),
+            "{verdict:?}"
+        );
+    }
+
+    /// How the gate routes `<manager> <args>`: the verb it acts on, "flags
+    /// only", or "unverifiable <flag> <value>".
+    fn route(manager: PackageManager, args: &str) -> String {
+        let cmd: Vec<String> = args.split_whitespace().map(String::from).collect();
+        match find_subcommand(manager, &cmd) {
+            Route::Verb(i) => cmd[i].clone(),
+            Route::FlagsOnly => "flags only".to_string(),
+            Route::Ambiguous(f) => format!("unverifiable {} {}", cmd[f], cmd[f + 1]),
+        }
+    }
+
+    #[test]
+    fn npm_and_pnpm_read_true_or_false_after_a_bare_flag_as_its_value() {
+        use PackageManager::*;
+        assert_eq!(route(Npm, "--yes true install x"), "install");
+        assert_eq!(route(Npm, "--yes false install x"), "install");
+        assert_eq!(route(Npm, "--workspaces null install x"), "install");
+        assert_eq!(route(Npm, "--yes true exec x"), "exec");
+        assert_eq!(route(Npm, "--yes true"), "flags only");
+        assert_eq!(route(Pnpm, "--frozen-lockfile true add x"), "add");
+    }
+
+    #[test]
+    fn a_leading_flag_whose_value_could_hide_a_gated_verb_is_unverifiable() {
+        use PackageManager::*;
+        let unverifiable = "unverifiable --package x";
+        assert_eq!(route(Npm, "--package x install y"), unverifiable);
+        assert_eq!(route(Npm, "--package x exec y"), unverifiable);
+        assert_eq!(route(Npm, "--package x ci"), unverifiable);
+        assert_eq!(route(Bun, "--package x install y"), unverifiable);
+        assert_eq!(route(Pnpm, "--package x add y"), unverifiable);
+        assert_eq!(
+            route(Uv, "--python-preference only-system add y"),
+            "unverifiable --python-preference only-system"
+        );
+        assert_eq!(
+            route(Uv, "--python-preference only-system pip install y"),
+            "unverifiable --python-preference only-system"
+        );
+        // npm gives a path/url/array flag the next token even when it looks
+        // like a flag; a known value flag may then take the verb.
+        assert_eq!(
+            route(Npm, "--package --registry install x"),
+            "unverifiable --package --registry"
+        );
+        // Each unknown flag in a chain may take the word after it.
+        assert_eq!(route(Npm, "--a x --b y install z"), "unverifiable --a x");
+        // `--b` forks only on the reading where `--loglevel` does not take it.
+        assert_eq!(
+            route(Npm, "--loglevel --b install ci"),
+            "unverifiable --loglevel --b"
+        );
+        // bun does not read `true` as a bare flag's value.
+        assert_eq!(
+            route(Bun, "--silent true install x"),
+            "unverifiable --silent true"
+        );
+    }
+
+    #[test]
+    fn leading_flags_that_cannot_hide_a_gated_verb_route_as_before() {
+        use PackageManager::*;
+        assert_eq!(route(Npm, "--loglevel silent install x"), "install");
+        assert_eq!(route(Npm, "--version"), "flags only");
+        assert_eq!(route(Npm, "-- install x"), "install");
+        assert_eq!(route(Npm, "--package=x install y"), "install");
+        // Read as `--unknown`'s value, `install` would make `lodash` the verb,
+        // which installs nothing.
+        assert_eq!(route(Npm, "--unknown install lodash"), "install");
+        assert_eq!(route(Bun, "--silent true pm bin"), "true");
+        // npm booleans never take the next word, so a script named like a
+        // gated verb still runs.
+        assert_eq!(route(Npm, "-s run ci"), "run");
+        assert_eq!(route(Npm, "--silent run install"), "run");
+        assert_eq!(route(Npm, "--if-present run ci"), "run");
+        assert_eq!(route(Npm, "-g install x"), "install");
+        assert_eq!(route(Npm, "--ws run ci"), "run");
+        // uv booleans, repeated short ones included, never take a value.
+        assert_eq!(route(Uv, "--quiet pip install x"), "pip");
+        assert_eq!(route(Uv, "-qq add x"), "add");
+        assert_eq!(route(Uv, "--color always add x"), "add");
+        assert_eq!(route(Uv, "--offline tree"), "tree");
+        assert_eq!(route(Uv, "--no-color pip install x"), "pip");
+        // Every reading lands on the same verb.
+        assert_eq!(route(Npm, "--unknown -g install x"), "install");
+        assert_eq!(route(Uv, "--python-preference --quiet add x"), "add");
+        assert_eq!(route(Uv, "--no-installer-metadata pip install x"), "pip");
+        assert_eq!(route(Uv, "--no-cache-dir pip install x"), "pip");
+        assert_eq!(route(Uv, "--show-settings pip sync r.txt"), "pip");
     }
 }

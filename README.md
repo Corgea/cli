@@ -103,6 +103,16 @@ Which requests get retried depends on which it is:
 
 Writes still retry network errors, where nothing reached Corgea at all.
 
+### Uploading over a slow connection
+`corgea scan` sends the project archive in 50 MB chunks, and each chunk has to
+arrive within 150 seconds. On a connection that cannot do that, the upload
+stops partway with `Failed to send request`. Set `CORGEA_UPLOAD_CHUNK_SIZE_MB`
+to a whole number from 1 to 50 to send smaller chunks:
+
+```
+CORGEA_UPLOAD_CHUNK_SIZE_MB=10 corgea scan
+```
+
 `corgea upload` treats any of these on a source upload — a gateway error, or a
 rate limit that outlived its retries — as the platform being unavailable rather than one bad
 file, and reports the remaining paths as unsent instead of collecting the same

@@ -13,56 +13,66 @@ const VERDICT_CONCURRENCY: usize = 8;
 
 /// Bounded worker pool over the verdict jobs. On client/request failure every
 /// job comes back `Unverifiable`; `block_reason` decides whether that
-/// fails closed for the selected mode. Order is preserved: result `i`
-/// belongs to job `i`.
+/// fails closed for the selected mode. A job with a `source` never reaches the
+/// vuln-api: its name@version would score the npm package, not what installs.
+/// Order is preserved: result `i` belongs to job `i`.
 pub(super) fn verdict_pool(
     jobs: Vec<tree::TreePackage>,
     cfg: &VerdictConfig,
     manager: PackageManager,
 ) -> Vec<(tree::TreePackage, VerdictStatus)> {
+    let off_registry = |job: &tree::TreePackage| {
+        job.source.as_ref().map(|source| {
+            VerdictStatus::Unverifiable(format!("resolved from {source}, not the npm registry"))
+        })
+    };
     let client = match crate::vuln_api::http_client() {
         Ok(c) => c,
         Err(e) => {
             return jobs
                 .into_iter()
-                .map(|j| (j, VerdictStatus::Unverifiable(e.clone())))
+                .map(|j| {
+                    let verdict =
+                        off_registry(&j).unwrap_or_else(|| VerdictStatus::Unverifiable(e.clone()));
+                    (j, verdict)
+                })
                 .collect();
         }
     };
 
-    if !jobs.is_empty() {
-        let n = jobs.len();
+    let n = jobs.iter().filter(|j| j.source.is_none()).count();
+    if n > 0 {
         let noun = if n == 1 { "package" } else { "packages" };
         eprintln!("checking {n} {noun} against Corgea vuln-api…");
     }
 
     let ecosystem = manager.ecosystem();
-    let verdicts =
-        pooled_map(
-            &jobs,
-            VERDICT_CONCURRENCY,
-            |job| match crate::vuln_api::check_package_version(
-                &client,
-                &cfg.base_url,
-                cfg.mode.auth_token(),
-                ecosystem,
-                &job.name,
-                &job.version,
-            ) {
-                Ok(resp) if resp.is_vulnerable => {
-                    // Any malicious match makes the whole verdict Malicious:
-                    // the stronger claim wins for mixed advisory sets, and
-                    // the payload keeps ALL matches so nothing is dropped.
-                    if resp.matches.iter().any(|m| m.is_malicious()) {
-                        VerdictStatus::Malicious(resp.matches)
-                    } else {
-                        VerdictStatus::Vulnerable(resp.matches)
-                    }
+    let verdicts = pooled_map(&jobs, VERDICT_CONCURRENCY, |job| {
+        if let Some(verdict) = off_registry(job) {
+            return verdict;
+        }
+        match crate::vuln_api::check_package_version(
+            &client,
+            &cfg.base_url,
+            cfg.mode.auth_token(),
+            ecosystem,
+            &job.name,
+            &job.version,
+        ) {
+            Ok(resp) if resp.is_vulnerable => {
+                // Any malicious match makes the whole verdict Malicious:
+                // the stronger claim wins for mixed advisory sets, and
+                // the payload keeps ALL matches so nothing is dropped.
+                if resp.matches.iter().any(|m| m.is_malicious()) {
+                    VerdictStatus::Malicious(resp.matches)
+                } else {
+                    VerdictStatus::Vulnerable(resp.matches)
                 }
-                Ok(_) => VerdictStatus::Clean,
-                Err(e) => VerdictStatus::Unverifiable(e.to_string()),
-            },
-        );
+            }
+            Ok(_) => VerdictStatus::Clean,
+            Err(e) => VerdictStatus::Unverifiable(e.to_string()),
+        }
+    });
     jobs.into_iter().zip(verdicts).collect()
 }
 
@@ -168,7 +178,13 @@ pub(super) fn apply_verdicts(
 
     let mut transitive = Vec::new();
     for (pkg, verdict) in results {
-        if let Some(indices) = named.get(&(norm(&pkg.name), pkg.version.clone())) {
+        // Named targets resolve against the npm registry, so a row from
+        // another source is a different artifact even at the same version.
+        let exact = match pkg.source {
+            None => named.get(&(norm(&pkg.name), pkg.version.clone())),
+            Some(_) => None,
+        };
+        if let Some(indices) = exact {
             for &i in indices {
                 if let TargetOutcome::Resolved { verdict: v, .. } = &mut outcomes[i] {
                     *v = verdict.clone();
@@ -211,6 +227,7 @@ pub(super) fn apply_verdicts(
             transitive.push(TreeOutcome {
                 name: pkg.name,
                 version: pkg.version,
+                source: pkg.source,
                 origin,
                 verdict,
             });
@@ -558,6 +575,7 @@ mod tests {
             transitive: vec![TreeOutcome {
                 name: "evildep".to_string(),
                 version: "0.4.2".to_string(),
+                source: None,
                 origin: TreeOrigin::Transitive,
                 verdict: VerdictStatus::Vulnerable(vec![]),
             }],
@@ -583,6 +601,7 @@ mod tests {
         let tree_vulnerable = |origin| TreeOutcome {
             name: "dep".to_string(),
             version: "1.0.0".to_string(),
+            source: None,
             verdict: VerdictStatus::Vulnerable(vec![vm("A-1", None)]),
             origin,
         };
@@ -634,6 +653,7 @@ mod tests {
                 transitive: vec![TreeOutcome {
                     name: "evildep".to_string(),
                     version: "0.4.2".to_string(),
+                    source: None,
                     origin: TreeOrigin::PreExisting,
                     verdict,
                 }],
@@ -666,6 +686,7 @@ mod tests {
             transitive: vec![TreeOutcome {
                 name: "stickydep".to_string(),
                 version: "1.0.0".to_string(),
+                source: None,
                 verdict: VerdictStatus::Vulnerable(vec![vm("A-2", None)]),
                 origin: TreeOrigin::PreExisting,
             }],
@@ -840,6 +861,7 @@ mod tests {
             .map(|n| tree::TreePackage {
                 name: n.to_string(),
                 version: "1.0.0".to_string(),
+                source: None,
                 requested: false,
             })
             .collect();
@@ -865,6 +887,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn verdict_pool_never_scores_an_off_registry_row_from_its_npm_twin() {
+        let stub = crate::vuln_api_stub::spawn_with_statuses(
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        );
+        let cfg = VerdictConfig {
+            base_url: stub.base_url.clone(),
+            mode: super::super::VerdictMode::Authenticated {
+                token: "test-token".to_string(),
+            },
+            public_hint: None,
+            fail_closed_without_token: false,
+        };
+        let pkg = |source: Option<&str>| tree::TreePackage {
+            name: "safe".to_string(),
+            version: "1.2.3".to_string(),
+            source: source.map(str::to_string),
+            requested: false,
+        };
+        let results = verdict_pool(
+            vec![pkg(Some("https://evil.example/")), pkg(None)],
+            &cfg,
+            PackageManager::Bun,
+        );
+        let verdicts: Vec<_> = results.iter().map(|(_, v)| v).collect();
+        assert!(
+            matches!(
+                verdicts[..],
+                [VerdictStatus::Unverifiable(reason), VerdictStatus::Clean]
+                    if reason == "resolved from https://evil.example/, not the npm registry"
+            ),
+            "{verdicts:?}"
+        );
+    }
+
     /// `pooled_map` maps every item and preserves order at any concurrency
     /// (1 = serial, 8 > item count = all workers spawn but some drain empty).
     #[test]
@@ -887,6 +945,7 @@ mod tests {
         let pkg = |name: &str, requested: bool| tree::TreePackage {
             name: name.to_string(),
             version: "1.0.0".to_string(),
+            source: None,
             requested,
         };
         let results = vec![
@@ -914,6 +973,7 @@ mod tests {
         tree::TreePackage {
             name: name.to_string(),
             version: version.to_string(),
+            source: None,
             requested,
         }
     }

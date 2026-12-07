@@ -304,7 +304,10 @@ block (fail-closed) unless `--force`. In public mode those same specs are
 noted, not blocked (unless `install_gate_fail_closed` is on, see below), and
 everything else passes through with the package manager's own exit code. The install verb
 is found behind global flags (`npm --loglevel silent install x` is still
-gated). Bare `npm install` (zero specs, project `package.json` found like npm
+gated). A leading flag the gate does not know, followed by a word that
+could be its value and hide an install verb (`npm --package x install y`),
+makes the command unverifiable: write `--package=x` or put the flag after
+the verb. Bare `npm install` (zero specs, project `package.json` found like npm
 finds it — nearest ancestor) is gated too: the full lockfile-resolved tree is
 verdicted, so a vulnerable lockfile blocks. `npm ci` (and aliases) is gated
 from the project lockfile directly.
@@ -398,8 +401,10 @@ corgea pip list                       # non-install subcommands pass straight th
 `"none"` can only appear for library callers that disable verdicts)
 and a `tree` object: `null` when no tree pass ran; otherwise `mode` is
 `"full"` (transitive checked) or `"named-only"` (with a `reason`), plus
-`resolved_count` and a `transitive[]` array of `{name, version, origin,
-verdict}` for packages beyond the named targets. Vulnerable `verdict`
+`resolved_count` and a `transitive[]` array of `{name, version, source,
+origin, verdict}` for packages beyond the named targets (`source` is the
+redacted origin of a bun package not from the npm registry, else `null`).
+Vulnerable `verdict`
 objects carry a `remediation` field: the safe version covering every
 advisory, or `null` when any advisory has no known fix. Known-malicious
 packages report a distinct verdict `status` of `malicious` (matches carry a
@@ -527,3 +532,4 @@ corgea scan --out-format sarif --out-file report.sarif --sbom bom.json  # SARIF 
 - **"token invalid" or authentication errors**: The user needs to authenticate with Corgea. Ask them to run `corgea login` (browser OAuth) or `corgea login <API_TOKEN>` to set up credentials. For single-tenant instances, use `corgea login --url https://<instance>.corgea.app <TOKEN>`. Tokens can also be set via the `CORGEA_API_TOKEN` environment variable.
 - **Third-party scanner not found**: `semgrep` or `snyk` must be installed and on `PATH`.
 - **Upload failures**: The CLI retries 3 times per file. Check file paths and permissions.
+- **`corgea scan` upload stops partway with "Failed to send request"**: The archive goes up in 50 MB chunks and each has 150 seconds to arrive, which a slow connection or VPN can miss. Set `CORGEA_UPLOAD_CHUNK_SIZE_MB` to a whole number from 1 to 50 (for example `CORGEA_UPLOAD_CHUNK_SIZE_MB=10 corgea scan`) to send smaller chunks.
