@@ -43,6 +43,7 @@ fn transitive_vuln() -> HashMap<PackageKey, String> {
 fn exec_and_npx_block_a_vulnerable_transitive_before_anything_runs() {
     for args in [
         &["npm", "exec", "oldpkg@1.0.0", "--", "--help"][..],
+        &["npm", "exe", "oldpkg@1.0.0", "--", "--help"],
         &[
             "npm",
             "x",

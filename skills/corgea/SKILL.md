@@ -309,7 +309,7 @@ finds it — nearest ancestor) is gated too: the full lockfile-resolved tree is
 verdicted, so a vulnerable lockfile blocks. `npm ci` (and aliases) is gated
 from the project lockfile directly.
 
-`corgea npm exec` (`x`) and `corgea npx` gate what npm would fetch before it
+`corgea npm exec` (`exe`, `x`) and `corgea npx` gate what npm would fetch before it
 runs: the `--package`/`-p` specs, or else the command spec itself. Each is
 checked like `npm install -g <spec>`, transitive dependencies included, so a
 flagged package blocks before anything downloads or runs; a clean one runs

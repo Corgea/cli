@@ -502,7 +502,8 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
         return run_npm_ci(subcommand, rest, opts);
     }
 
-    if manager == PackageManager::Npm && matches!(subcommand.as_str(), "exec" | "x") {
+    // npm runs any unique prefix of a command name: `exe` is exec's only one.
+    if manager == PackageManager::Npm && matches!(subcommand.as_str(), "exec" | "exe" | "x") {
         let json = opts.json;
         return run_npm_exec(subcommand, rest, false, opts, || {
             exec::exec_install_with_args(manager, subcommand, rest, json)
