@@ -49,6 +49,7 @@ pub(super) fn run_uv(cmd: &[String], opts: PrecheckOptions) -> i32 {
                 PackageManager::Uv,
                 "pip install",
                 install_args,
+                install_args,
                 parsed,
                 exec,
                 opts,
@@ -68,6 +69,7 @@ pub(super) fn run_uv(cmd: &[String], opts: PrecheckOptions) -> i32 {
                 PackageManager::Uv,
                 "pip sync",
                 sync_args,
+                sync_args,
                 parsed,
                 exec,
                 opts,
@@ -85,7 +87,15 @@ pub(super) fn run_uv(cmd: &[String], opts: PrecheckOptions) -> i32 {
                     return super::refuse_guard(&opts, message, 1);
                 }
             }
-            super::run_parsed_install(PackageManager::Uv, "add", add_args, parsed, exec, opts)
+            super::run_parsed_install(
+                PackageManager::Uv,
+                "add",
+                add_args,
+                add_args,
+                parsed,
+                exec,
+                opts,
+            )
         }
         parse::UvCommand::Sync => run_uv_sync(sub, opts, exec),
         parse::UvCommand::Ambiguous { flag } => {

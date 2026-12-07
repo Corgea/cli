@@ -420,6 +420,8 @@ enum Commands {
     },
     /// Wrap `npm` commands: gate install targets on Corgea's vuln verdicts, then run npm.
     Npm(InstallWrapArgs),
+    /// Wrap `npx`: gate the packages it would fetch on Corgea's vuln verdicts, then run npx.
+    Npx(InstallWrapArgs),
     /// Wrap `bun` commands: gate install targets on Corgea's vuln verdicts, then run bun.
     Bun(InstallWrapArgs),
     /// Wrap `yarn` commands: gate install targets on Corgea's vuln verdicts, then run yarn.
@@ -430,7 +432,7 @@ enum Commands {
     Pip(InstallWrapArgs),
     /// Wrap `uv` commands: gate install targets on Corgea's vuln verdicts, then run uv.
     Uv(InstallWrapArgs),
-    /// Send plain npm, yarn, pnpm, pip, pip3 and uv in your shell through the install gate
+    /// Send plain npm, npx, bun, yarn, pnpm, pip, pip3 and uv in your shell through the install gate
     Shims {
         #[command(subcommand)]
         command: ShimsCommands,
@@ -572,7 +574,7 @@ fn install_wrap(
 ) -> Option<(corgea::precheck::PackageManager, &InstallWrapArgs)> {
     use corgea::precheck::PackageManager as M;
     match command {
-        Commands::Npm(args) => Some((M::Npm, args)),
+        Commands::Npm(args) | Commands::Npx(args) => Some((M::Npm, args)),
         Commands::Yarn(args) => Some((M::Yarn, args)),
         Commands::Pnpm(args) => Some((M::Pnpm, args)),
         Commands::Pip(args) => Some((M::Pip, args)),
@@ -1214,6 +1216,10 @@ fn main() {
         // `install_gate_fail_closed` is on.
         Some(Commands::Npm(args)) => {
             run_install_wrap_command(corgea::precheck::PackageManager::Npm, args, &corgea_config)
+        }
+        Some(Commands::Npx(args)) => {
+            let opts = install_wrap_options(args, &corgea_config);
+            std::process::exit(corgea::precheck::run_npx(&args.cmd, opts));
         }
         Some(Commands::Bun(args)) => {
             run_install_wrap_command(corgea::precheck::PackageManager::Bun, args, &corgea_config)

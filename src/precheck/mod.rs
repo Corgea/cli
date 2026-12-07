@@ -500,6 +500,14 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
         return run_npm_ci(subcommand, rest, opts);
     }
 
+    // npm runs any unique prefix of a command name: `exe` is exec's only one.
+    if manager == PackageManager::Npm && matches!(subcommand.as_str(), "exec" | "exe" | "x") {
+        let json = opts.json;
+        return run_npm_exec(subcommand, rest, false, opts, || {
+            exec::exec_install_with_args(manager, subcommand, rest, json)
+        });
+    }
+
     if !manager.is_install_subcommand(subcommand) {
         // Non-install subcommand: transparent passthrough, args untouched —
         // but `yarn global add` installs from the registry, so disclose
@@ -543,10 +551,64 @@ pub fn run_install(manager: PackageManager, cmd: &[String], opts: PrecheckOption
         manager,
         subcommand,
         rest,
+        rest,
         parsed,
         || exec::exec_install_with_args(manager, subcommand, rest, json),
         opts,
     )
+}
+
+pub fn run_npx(cmd: &[String], opts: PrecheckOptions) -> i32 {
+    let json = opts.json;
+    run_npm_exec("exec", cmd, true, opts, || {
+        exec::exec_command_with_stdio("npx", cmd, json)
+    })
+}
+
+/// npm exec fetches the `--package` specs, or else the command; check them as
+/// `npm install -g`. An installed bin's registry version is checked, not its copy.
+/// An argv outside `parse_exec_args`'s grammar is one unverifiable target.
+fn run_npm_exec(
+    subcommand: &str,
+    args: &[String],
+    npx: bool,
+    opts: PrecheckOptions,
+    exec: impl FnOnce() -> i32,
+) -> i32 {
+    let manager = PackageManager::Npm;
+    let targets = match parse::parse_exec_args(args, npx) {
+        Ok(targets) => targets,
+        Err(token) => {
+            let target = InstallTarget {
+                name: token.clone(),
+                display: format!("{token:?}"),
+                kind: TargetKind::Unverifiable {
+                    reason: "npm may read this argument another way, so the command was NOT checked. Write it as npx --package=<pkg> -- <cmd>".to_string(),
+                },
+            };
+            let report = PrecheckReport {
+                manager,
+                subcommand: subcommand.to_string(),
+                original_args: args.to_vec(),
+                outcomes: verdict::verify_all(&[target], &opts, &Utc::now(), false),
+                tree: None,
+                bare_install: false,
+            };
+            return report_and_exec(&report, &opts, exec);
+        }
+    };
+    let rest = &targets.argv;
+    if targets.specs.is_empty() {
+        return proceed_ungated(manager, subcommand, rest, false, &opts, exec);
+    }
+    let mut tree_args = vec!["-g".to_string()];
+    tree_args.extend(targets.registry_flags.into_iter().chain(targets.specs));
+    let parsed = match parse::parse_install_args(manager, &tree_args) {
+        Ok(p) => p,
+        Err(e) => return refuse_guard(&opts, format!("failed to parse exec args: {e}"), 2),
+    };
+    warn_registry_override(manager, rest, None);
+    run_parsed_install(manager, subcommand, rest, &tree_args, parsed, exec, opts)
 }
 
 /// A non-install passthrough produces no Corgea report, so the wrapper's
@@ -990,6 +1052,7 @@ fn run_parsed_install(
     manager: PackageManager,
     subcommand_label: &str,
     rest: &[String],
+    tree_args: &[String],
     parsed: parse::ParsedInstall,
     exec: impl FnOnce() -> i32,
     opts: PrecheckOptions,
@@ -1049,7 +1112,7 @@ fn run_parsed_install(
     }
     let (mut outcomes, tree_resolution) = std::thread::scope(|s| {
         let tree = tree_eligible
-            .then(|| s.spawn(|| tree::resolve_tree(manager, subcommand_label, rest, &parsed)));
+            .then(|| s.spawn(|| tree::resolve_tree(manager, subcommand_label, tree_args, &parsed)));
         let outcomes = verdict::verify_all(&parsed.targets, &opts, &now, parsed.allow_prerelease);
         (
             outcomes,
@@ -1060,7 +1123,7 @@ fn run_parsed_install(
     let tree = if let Some(resolution) = tree_resolution {
         Some(run_tree_pass(
             manager,
-            rest,
+            tree_args,
             resolution,
             &mut outcomes,
             &parsed,
@@ -1494,6 +1557,7 @@ mod tests {
         let code = run_parsed_install(
             PackageManager::Pip,
             "install",
+            &rest,
             &rest,
             parsed,
             || {
