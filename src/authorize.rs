@@ -9,6 +9,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -27,14 +28,7 @@ pub fn run(scope: Option<String>, url: Option<String>) -> Result<(), Box<dyn std
         _ => "https://www.corgea.app".to_string(),
     };
 
-    // Find available port starting from default
-    let port = find_available_port(DEFAULT_PORT)?;
-    let callback_url = format!("http://localhost:{}", port);
-    let auth_url = format!(
-        "{}/authorize?callback={}",
-        base_domain,
-        urlencoding::encode(&callback_url)
-    );
+    let (port, auth_url) = authorization_url(&base_domain)?;
 
     println!("Opening browser to authorize Corgea CLI...");
     println!("Authorization URL: {}", auth_url);
@@ -89,6 +83,41 @@ pub fn run(scope: Option<String>, url: Option<String>) -> Result<(), Box<dyn std
             Err(e)
         }
     }
+}
+
+/// The address to open in a browser to authorize the CLI on `base_domain`,
+/// and the local port the answer comes back to.
+pub fn authorization_url(base_domain: &str) -> Result<(u16, String), Box<dyn std::error::Error>> {
+    // Find available port starting from default
+    let port = find_available_port(DEFAULT_PORT)?;
+    let callback_url = format!("http://localhost:{}", port);
+    let auth_url = format!(
+        "{}/authorize?callback={}",
+        base_domain,
+        urlencoding::encode(&callback_url)
+    );
+    Ok((port, auth_url))
+}
+
+/// Wait for the browser to deliver the authorization code to `port`, giving
+/// up once `cancelled` is set. Prints nothing, for a caller that owns the
+/// screen.
+pub fn wait_for_code(
+    port: u16,
+    cancelled: &AtomicBool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        let until_cancelled = async {
+            while !cancelled.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            code = start_callback_server(port, Arc::new(Mutex::new(None))) => code,
+            _ = until_cancelled => Err("The login was cancelled.".into()),
+        }
+    })
 }
 
 fn find_available_port(start_port: u16) -> Result<u16, Box<dyn std::error::Error>> {
