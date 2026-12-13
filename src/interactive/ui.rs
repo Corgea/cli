@@ -512,7 +512,77 @@ fn draw_home(frame: &mut Frame, app: &App, area: Rect) {
         let (label, detail) = home_item_text(app, *item);
         lines.push(menu_line(index == cursor, label, &detail));
     }
+    // The dog stands in the bottom right corner, when no line of the text
+    // on its rows reaches that far.
+    let rows_above = usize::from(area.height.saturating_sub(DOG_HEIGHT));
+    let widest_beside = lines
+        .iter()
+        .skip(rows_above)
+        .map(Line::width)
+        .max()
+        .unwrap_or(0);
+    let text_and_dog = widest_beside + 2 + usize::from(DOG_WIDTH);
     frame.render_widget(Paragraph::new(lines), area);
+    if usize::from(area.width) >= text_and_dog && area.height >= DOG_HEIGHT {
+        let dog = Rect {
+            x: area.right() - DOG_WIDTH,
+            y: area.bottom() - DOG_HEIGHT,
+            width: DOG_WIDTH,
+            height: DOG_HEIGHT,
+        };
+        draw_dog(frame, dog);
+    }
+}
+
+/// The head of the Corgea logo for the home screen: `o` is an orange dot,
+/// `w` a white one. Two rows of dots make one row of the terminal, drawn with
+/// half blocks.
+const DOG: [&str; 20] = [
+    "......o.............",
+    ".....ooo...o........",
+    ".....oooo.ooo.......",
+    ".....oooo.ooo.......",
+    "....ooooo.ooo.......",
+    "....ooo.....oo......",
+    "....oooooooooowwww..",
+    "....ooooooooowwwwwww",
+    "...oooooooo.owwwwwww",
+    "...ooooooooowwwwwww.",
+    "...ooooooowwwwwwww..",
+    "..ooooooowwwwww.....",
+    ".oooooooowwwww......",
+    ".ooooooowwwwww......",
+    "..oooooowwwww.......",
+    "...ooooowwwww.......",
+    "....oooowwwww.......",
+    ".....ooowwwww.......",
+    "......oowwwww.......",
+    ".........www........",
+];
+const DOG_WIDTH: u16 = 20;
+const DOG_HEIGHT: u16 = 10;
+
+fn draw_dog(frame: &mut Frame, area: Rect) {
+    let colour = |dot: u8| match dot {
+        b'o' => Some(ORANGE),
+        b'w' => Some(BRIGHT),
+        _ => None,
+    };
+    let rows: Vec<Line> = DOG
+        .chunks(2)
+        .map(|pair| {
+            let cells = pair[0].bytes().zip(pair[1].bytes()).map(|(top, bottom)| {
+                match (colour(top), colour(bottom)) {
+                    (Some(top), Some(bottom)) => Span::styled("▀", Style::new().fg(top).bg(bottom)),
+                    (Some(top), None) => Span::styled("▀", Style::new().fg(top)),
+                    (None, Some(bottom)) => Span::styled("▄", Style::new().fg(bottom)),
+                    (None, None) => Span::raw(" "),
+                }
+            });
+            Line::from(cells.collect::<Vec<_>>())
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), area);
 }
 
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
@@ -2085,6 +2155,43 @@ mod tests {
         assert_shows(&screen, "  Run a scan");
         assert_shows(&screen, "  Settings");
         assert_shows(&screen, "↑↓ move   Enter open");
+    }
+
+    fn dog_cells(app: &mut App, width: u16, height: u16) -> Vec<(Color, Color)> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        buffer
+            .content()
+            .iter()
+            .filter(|cell| matches!(cell.symbol(), "▀" | "▄"))
+            .map(|cell| (cell.fg, cell.bg))
+            .collect()
+    }
+
+    #[test]
+    fn home_draws_the_logo_dog_in_orange_and_white() {
+        let mut app = loaded_app(vec![]);
+        let cells = dog_cells(&mut app, 80, 24);
+        // Orange on top of the window's background, orange all through, and
+        // the white of the muzzle and chest.
+        assert!(cells.contains(&(ORANGE, BACKGROUND)), "{cells:?}");
+        assert!(cells.contains(&(ORANGE, ORANGE)));
+        assert!(cells.contains(&(BRIGHT, BRIGHT)));
+        assert!(cells.contains(&(ORANGE, BRIGHT)));
+    }
+
+    #[test]
+    fn the_dog_has_the_size_it_is_drawn_at() {
+        assert_eq!(DOG.len(), usize::from(DOG_HEIGHT) * 2);
+        assert!(DOG.iter().all(|row| row.len() == usize::from(DOG_WIDTH)));
+    }
+
+    #[test]
+    fn home_leaves_the_dog_out_where_it_would_cover_the_menu() {
+        let mut app = loaded_app(vec![]);
+        assert_eq!(dog_cells(&mut app, MIN_WIDTH, MIN_HEIGHT), vec![]);
+        assert_shows(&screen_sized(&mut app, MIN_WIDTH, MIN_HEIGHT), "    Quit");
     }
 
     #[test]
