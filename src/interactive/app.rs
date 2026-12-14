@@ -1109,6 +1109,10 @@ impl App {
         self.wanted = None;
         self.home_cursor = 0;
         self.home_choice = None;
+        // A search or a severity is about the project it was typed for, and
+        // so is the record of the fixes applied.
+        self.filters = IssueFilters::default();
+        self.applied.clear();
     }
 
     fn load_project(&mut self) -> Vec<Command> {
@@ -3275,6 +3279,9 @@ mod tests {
     #[test]
     fn switching_project_shows_the_other_project_and_drops_this_ones_loads() {
         let mut app = loaded_app(vec![issue("i1", "HI", no_fix())]);
+        // A search and an applied fix are about this project only.
+        app.filters.search = "sql".to_string();
+        app.applied.insert("i1".to_string());
         let commands = choose(&mut app, HomeItem::SwitchProject);
         let [Command::LoadProjects {
             request,
@@ -3297,6 +3304,7 @@ mod tests {
         assert_eq!(app.context.project, "billing");
         assert_eq!(app.screen(), Screen::Home);
         assert!(app.issues.rows.is_empty() && app.details.is_empty());
+        assert!(app.filters.is_empty() && app.applied.is_empty());
 
         // Counts that were on their way for the project left are dropped.
         app.on_event(Event::Counts {

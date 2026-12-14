@@ -164,6 +164,9 @@ impl Jobs {
         // the loads that follow it must already be about the new one.
         match &command {
             Command::StopScan => return self.stop_scan(),
+            // Before the thread starts, so a stop that follows at once is not
+            // undone by it.
+            Command::StartScan => self.scan.stopped.store(false, Ordering::SeqCst),
             Command::CancelBrowserLogin => {
                 return self
                     .login_cancelled
@@ -324,7 +327,15 @@ impl Jobs {
         if target.token.is_empty() {
             return Err(Disconnected::SignedOut(None));
         }
-        utils::api::set_auth_token(&target.token);
+        // A logout or a change of server since this began has taken the
+        // token out of use, and this must not put it back.
+        {
+            let current = self.target.read().unwrap();
+            if current.token != target.token || current.url != target.url {
+                return Err(Disconnected::SignedOut(None));
+            }
+            utils::api::set_auth_token(&target.token);
+        }
         token_is_accepted(&target.url)?;
         let selector = ProjectSelector {
             name: target.named_project.clone(),
@@ -346,7 +357,8 @@ impl Jobs {
     fn log_in_with_token(&self, target: &Target, token: String) -> Result<String, String> {
         utils::api::set_auth_token(&token);
         if let Err(refusal) = token_is_accepted(&target.url) {
-            utils::api::set_auth_token(&target.token);
+            // Back to the token in use now, which a logout may have emptied.
+            utils::api::set_auth_token(&self.target.read().unwrap().token);
             return Err(match refusal {
                 Disconnected::SignedOut(_) => {
                     format!("{} did not accept that token.", target.url)
@@ -364,10 +376,14 @@ impl Jobs {
         *self.login_cancelled.lock().unwrap() = cancelled.clone();
         let (port, address) =
             authorize::authorization_url(&target.url).map_err(|e| e.to_string())?;
-        let _ = self.events.send(Event::LoginUrl(address.clone()));
-        // When no browser opens, the address is on screen to open by hand.
-        let _ = open::that(&address);
-        let code = authorize::wait_for_code(port, &cancelled).map_err(|e| e.to_string())?;
+        // The browser is opened once the port is listening: one that is
+        // already signed in comes back at once.
+        let code = authorize::wait_for_code(port, &cancelled, || {
+            let _ = self.events.send(Event::LoginUrl(address.clone()));
+            // When no browser opens, the address is on screen to open by hand.
+            let _ = open::that(&address);
+        })
+        .map_err(|e| e.to_string())?;
         let token = utils::api::exchange_code_for_token(&target.url, &code)
             .map_err(|e| format!("The login did not complete: {e}"))?;
         if cancelled.load(Ordering::SeqCst) {
@@ -398,8 +414,8 @@ impl Jobs {
 
     fn log_out(&self) -> Result<(), String> {
         save_config(|config| config.set_token(String::new()))?;
-        utils::api::set_auth_token("");
         let mut target = self.target.write().unwrap();
+        utils::api::set_auth_token("");
         target.token.clear();
         target.named_project = target.given_project.clone();
         Ok(())
@@ -427,7 +443,6 @@ impl Jobs {
 
     /// Run `corgea scan` to its end, sending what it prints a line at a time.
     fn run_scan(&self, target: &Target) -> Result<i32, String> {
-        self.scan.stopped.store(false, Ordering::SeqCst);
         let corgea = std::env::current_exe()
             .map_err(|e| format!("Could not find the corgea executable: {e}"))?;
         // One pipe for both streams keeps their lines in the order written.
@@ -455,7 +470,14 @@ impl Jobs {
         // The command holds the pipe's write ends; while it does, reading
         // never ends.
         drop(command);
-        *self.scan.child.lock().unwrap() = Some(child);
+        {
+            let mut running = self.scan.child.lock().unwrap();
+            let child = running.insert(child);
+            // Asked to stop while the scan was being started.
+            if self.scan.stopped.load(Ordering::SeqCst) {
+                let _ = child.kill();
+            }
+        }
 
         for line in BufReader::new(output).split(b'\n') {
             let Ok(line) = line else { break };
@@ -484,8 +506,11 @@ impl Jobs {
     }
 
     fn stop_scan(&self) {
-        if let Some(child) = self.scan.child.lock().unwrap().as_mut() {
-            self.scan.stopped.store(true, Ordering::SeqCst);
+        // The lock orders this with a scan that is storing its child: it
+        // either finds the child here, or sees the flag once it is stored.
+        let mut running = self.scan.child.lock().unwrap();
+        self.scan.stopped.store(true, Ordering::SeqCst);
+        if let Some(child) = running.as_mut() {
             let _ = child.kill();
         }
     }
@@ -950,7 +975,7 @@ fn count_issues(
             .ok_or_else(|| "The server did not say how many issues there are.".to_string())
     };
     // The other two groups' counts in one request: their issues by CWE.
-    let logic_and_secrets = || {
+    let other_groups = || {
         let asked = BucketsAsked {
             group: Group::Sast,
             status,
@@ -979,23 +1004,23 @@ fn count_issues(
         Family::Code => {
             // Unnarrowed, the SAST request counts all three groups.
             let all = code(Group::Sast);
-            let (logic, secrets) = match logic_and_secrets() {
-                Ok((logic, secrets)) => (Ok(logic), Ok(secrets)),
+            let (logic, hardcoded) = match other_groups() {
+                Ok((logic, hardcoded)) => (Ok(logic), Ok(hardcoded)),
                 // A server from before it grouped issues: one request each.
                 Err(_) => (code(Group::LogicAuth), code(Group::Secrets)),
             };
-            let sast = match (&all, &logic, &secrets) {
-                (Ok(all), Ok(logic), Ok(secrets)) => Ok(all.saturating_sub(logic + secrets)),
+            let sast = match (&all, &logic, &hardcoded) {
+                (Ok(all), Ok(logic), Ok(hardcoded)) => Ok(all.saturating_sub(logic + hardcoded)),
                 _ => Err(all
                     .err()
                     .or(logic.clone().err())
-                    .or(secrets.clone().err())
+                    .or(hardcoded.clone().err())
                     .unwrap_or_default()),
             };
             vec![
                 (Group::Sast, status, sast),
                 (Group::LogicAuth, status, logic),
-                (Group::Secrets, status, secrets),
+                (Group::Secrets, status, hardcoded),
             ]
         }
         Family::CodeQuality => vec![(Group::CodeQuality, status, code(Group::CodeQuality))],
@@ -1046,7 +1071,8 @@ pub fn checkout() -> Option<Checkout> {
     let repo = git2::Repository::discover(".").ok()?;
     let head = repo.head().ok()?;
     let branch = if head.is_branch() {
-        head.shorthand().ok().map(str::to_string)
+        // A branch can be named with escape sequences in it.
+        head.shorthand().ok().map(printable)
     } else {
         None
     };
@@ -1082,6 +1108,26 @@ pub fn printable(text: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_connect_begun_before_a_logout_does_not_bring_its_token_back() {
+        let (events, _window) = std::sync::mpsc::channel();
+        let before = Target {
+            url: "http://127.0.0.1:9".to_string(),
+            token: "the-token-logged-out".to_string(),
+            project: String::new(),
+            named_project: None,
+            given_project: None,
+        };
+        let logged_out = Target {
+            token: String::new(),
+            ..before.clone()
+        };
+        let jobs = Jobs::new(logged_out, Vec::new(), events);
+
+        // It ends before the token is put in use or anything is sent.
+        assert_eq!(jobs.connect(&before), Err(Disconnected::SignedOut(None)));
+    }
 
     #[test]
     fn a_classification_names_its_cwe_however_it_is_written() {

@@ -9,6 +9,7 @@
 use super::patch;
 use crate::utils::generic::GIT_LOCAL_ENV_VARS;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -45,59 +46,71 @@ pub struct AppliedFix {
 }
 
 /// Apply `request` to its file under the first of `roots` where the file
-/// exists and the patch fits, then commit it. `Err` means no file was changed.
+/// exists, then commit it. `Err` means no file was changed.
 pub fn apply_fix(roots: &[PathBuf], request: &FixRequest) -> Result<AppliedFix, String> {
     let relative = project_relative(&request.file_path)?;
-    // The window shows a diff without its control characters, so a diff
-    // that has any would write something other than what was shown.
+    // The window shows a diff without its control characters, and a terminal
+    // draws nothing for a zero-width character and reorders text around a
+    // direction mark, so a diff that has any of these would write something
+    // other than what was shown.
     let mut after_carriage_return = false;
     for character in request.diff.chars() {
+        let invisible = matches!(
+            character,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        );
         let hidden = (character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+            || invisible
             || (after_carriage_return && character != '\n');
         if hidden {
             return Err(
-                "Refusing to apply this fix: its diff has control characters in it.".to_string(),
+                "Refusing to apply this fix: its diff has control or invisible characters in it."
+                    .to_string(),
             );
         }
         after_carriage_return = character == '\r';
     }
     let patch = patch::parse(&request.diff).map_err(|e| e.to_string())?;
 
-    let mut first_conflict = None;
     for root in roots {
         let Some(file) = file_inside(root, &relative)? else {
             continue;
         };
         let original = fs::read_to_string(&file)
             .map_err(|e| format!("Could not read {}: {}", file.display(), e))?;
-        match patch::apply(&original, &patch) {
-            Ok(fixed) => {
-                let commit = write_and_commit(&file, &fixed, request)?;
-                let shown = if roots.first() == Some(root) {
-                    relative
-                } else {
-                    root.join(&relative)
-                };
-                return Ok(AppliedFix {
-                    file: shown,
-                    commit,
-                });
-            }
-            Err(e) => first_conflict = first_conflict.or(Some((root.join(&relative), e))),
-        }
+        // The first file of that name is the one the fix is for. When the
+        // patch does not fit it, a file of the same name under a later root
+        // is a different file, and is left alone.
+        let fixed = patch::apply(&original, &patch).map_err(|error| {
+            format!(
+                "{} was not changed: {}. It differs from the code that was scanned; run a new scan to get a fix for the current code.",
+                root.join(&relative).display(),
+                error
+            )
+        })?;
+        let commit = write_and_commit(&file, &fixed, request)?;
+        let shown = if roots.first() == Some(root) {
+            relative
+        } else {
+            root.join(&relative)
+        };
+        return Ok(AppliedFix {
+            file: shown,
+            commit,
+        });
     }
-
-    match first_conflict {
-        Some((file, error)) => Err(format!(
-            "{} was not changed: {}. It differs from the code that was scanned; run a new scan to get a fix for the current code.",
-            file.display(),
-            error
-        )),
-        None => Err(format!(
-            "{} was not found here. Run corgea interactive from the directory the scan was run in.",
-            request.file_path
-        )),
-    }
+    Err(format!(
+        "{} was not found here. Run corgea interactive from the directory the scan was run in.",
+        request.file_path
+    ))
 }
 
 /// The scan's path for a file, as a path that cannot leave the directory it
@@ -125,11 +138,26 @@ fn project_relative(path: &str) -> Result<PathBuf, String> {
 }
 
 /// The file `relative` names under `root`, or None when there is none. A path
-/// that resolves outside `root` through a symlink is an error, not a miss.
+/// that goes through a symbolic link is an error, not a miss.
 fn file_inside(root: &Path, relative: &Path) -> Result<Option<PathBuf>, String> {
     let candidate = root.join(relative);
     if !candidate.is_file() {
         return Ok(None);
+    }
+    // A link can lead anywhere, git's own hooks included, and the window
+    // shows only the path the fix names, not where a link takes it.
+    let mut walked = root.to_path_buf();
+    for part in relative.components() {
+        walked.push(part);
+        let is_link =
+            fs::symlink_metadata(&walked).is_ok_and(|found| found.file_type().is_symlink());
+        if is_link {
+            return Err(format!(
+                "Refusing to change {}: {} is a symbolic link.",
+                candidate.display(),
+                walked.display()
+            ));
+        }
     }
     let resolved = fs::canonicalize(&candidate)
         .map_err(|e| format!("Could not resolve {}: {}", candidate.display(), e))?;
@@ -150,12 +178,12 @@ fn write_and_commit(
     request: &FixRequest,
 ) -> Result<CommitOutcome, String> {
     if !request.commit {
-        fs::write(file, fixed).map_err(|e| format!("Could not write {}: {}", file.display(), e))?;
+        replace_content(file, fixed)?;
         return Ok(CommitOutcome::NotAsked);
     }
     // Asked before the write: afterwards every file looks changed.
     let state = git_state(file);
-    fs::write(file, fixed).map_err(|e| format!("Could not write {}: {}", file.display(), e))?;
+    replace_content(file, fixed)?;
     let commit = match state {
         GitState::Clean => commit_file(file, request),
         GitState::NotARepository => CommitOutcome::NotARepository,
@@ -167,6 +195,19 @@ fn write_and_commit(
         GitState::Unknown(reason) => CommitOutcome::Skipped(reason),
     };
     Ok(commit)
+}
+
+/// Give the file new content in one step: it is written beside the file and
+/// moved over it, so a write that fails leaves the file as it was.
+fn replace_content(file: &Path, content: &str) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("Could not write {}: {}", file.display(), e);
+    let directory = file.parent().unwrap_or(Path::new("."));
+    let mut beside = tempfile::NamedTempFile::new_in(directory).map_err(failed)?;
+    beside.write_all(content.as_bytes()).map_err(failed)?;
+    let permissions = fs::metadata(file).map_err(failed)?.permissions();
+    fs::set_permissions(beside.path(), permissions).map_err(failed)?;
+    beside.persist(file).map_err(|e| failed(e.error))?;
+    Ok(())
 }
 
 enum GitState {
@@ -546,13 +587,35 @@ mod tests {
             let mut request = request("app/db.py");
             request.diff.push_str(hidden);
             let error = apply_fix(&roots(&dir), &request).unwrap_err();
-            assert!(error.contains("control characters"), "{hidden:?}: {error}");
+            assert!(
+                error.contains("control or invisible"),
+                "{hidden:?}: {error}"
+            );
         }
+        // Neither would one that reorders what is drawn, or draws nothing.
+        for unseen in [
+            "+a\u{202E}b\n",
+            "+a\u{200B}b\n",
+            "+\u{FEFF}a\n",
+            "+a\u{2066}b\n",
+        ] {
+            let mut request = request("app/db.py");
+            request.diff.push_str(unseen);
+            let error = apply_fix(&roots(&dir), &request).unwrap_err();
+            assert!(
+                error.contains("control or invisible"),
+                "{unseen:?}: {error}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join("app/db.py")).unwrap(),
+            FILE
+        );
         // Windows line endings and tabs are ordinary.
         let mut request = request("app/db.py");
         request.diff = request.diff.replace('\n', "\r\n");
         if let Err(error) = apply_fix(&roots(&dir), &request) {
-            assert!(!error.contains("control characters"), "{error}");
+            assert!(!error.contains("control or invisible"), "{error}");
         }
     }
 
@@ -567,10 +630,75 @@ mod tests {
 
         let error = apply_fix(&roots(&dir), &request("app/link.py")).unwrap_err();
 
-        assert!(error.contains("outside the project"), "{error}");
+        assert!(error.contains("is a symbolic link"), "{error}");
         assert_eq!(
             fs::read_to_string(outside.path().join("db.py")).unwrap(),
             FILE
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlink_into_the_git_directory() {
+        let dir = project(true);
+        let hook = dir.path().join(".git/hooks/pre-commit");
+        fs::write(&hook, FILE).unwrap();
+        fs::create_dir(dir.path().join("hooks")).unwrap();
+        std::os::unix::fs::symlink(&hook, dir.path().join("hooks/pre-commit")).unwrap();
+        // A linked directory on the way to the file is no different.
+        std::os::unix::fs::symlink(dir.path().join(".git/hooks"), dir.path().join("linked"))
+            .unwrap();
+
+        for path in ["hooks/pre-commit", "linked/pre-commit"] {
+            let error = apply_fix(&roots(&dir), &request(path)).unwrap_err();
+            assert!(error.contains("is a symbolic link"), "{path}: {error}");
+        }
+        assert_eq!(fs::read_to_string(&hook).unwrap(), FILE);
+    }
+
+    #[test]
+    fn a_file_the_patch_does_not_fit_is_not_passed_over_for_one_further_up() {
+        // The window was opened in a directory of the repository, and both
+        // have a file of this name.
+        let dir = project(false);
+        let nearer = dir.path().join("crate");
+        fs::create_dir_all(nearer.join("app")).unwrap();
+        fs::write(nearer.join("app/db.py"), "something else\n").unwrap();
+        let roots = vec![nearer.clone(), dir.path().to_path_buf()];
+
+        let error = apply_fix(&roots, &request("app/db.py")).unwrap_err();
+
+        assert!(error.contains("was not changed"), "{error}");
+        assert!(error.contains("crate"), "{error}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("app/db.py")).unwrap(),
+            FILE
+        );
+        assert_eq!(
+            fs::read_to_string(nearer.join("app/db.py")).unwrap(),
+            "something else\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_fixed_file_keeps_its_permissions_and_nothing_is_left_beside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = project(false);
+        let file = dir.path().join("app/db.py");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+
+        apply_fix(&roots(&dir), &request("app/db.py")).unwrap();
+
+        assert_eq!(fs::read_to_string(&file).unwrap(), FIXED);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        let beside: Vec<_> = fs::read_dir(dir.path().join("app"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(beside, ["db.py"]);
     }
 }

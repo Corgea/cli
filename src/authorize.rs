@@ -100,21 +100,25 @@ pub fn authorization_url(base_domain: &str) -> Result<(u16, String), Box<dyn std
 }
 
 /// Wait for the browser to deliver the authorization code to `port`, giving
-/// up once `cancelled` is set. Prints nothing, for a caller that owns the
-/// screen.
+/// up once `cancelled` is set. `listening` is called once the port is open,
+/// which is when the browser can be sent to it. Prints nothing, for a caller
+/// that owns the screen.
 pub fn wait_for_code(
     port: u16,
     cancelled: &AtomicBool,
+    listening: impl FnOnce(),
 ) -> Result<String, Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
+        let listener = bind_callback_port(port).await?;
+        listening();
         let until_cancelled = async {
             while !cancelled.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
         tokio::select! {
-            code = start_callback_server(port, Arc::new(Mutex::new(None))) => code,
+            code = serve_callback(listener, Arc::new(Mutex::new(None))) => code,
             _ = until_cancelled => Err("The login was cancelled.".into()),
         }
     })
@@ -159,14 +163,21 @@ async fn start_callback_server(
     port: u16,
     auth_code: Arc<Mutex<Option<String>>>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let addr = format!("127.0.0.1:{}", port);
-    let listener = match TcpListener::bind(&addr).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            return Err(format!("Failed to bind to {}: {}", addr, e).into());
-        }
-    };
+    let listener = bind_callback_port(port).await?;
+    serve_callback(listener, auth_code).await
+}
 
+async fn bind_callback_port(port: u16) -> Result<TcpListener, Box<dyn std::error::Error>> {
+    let addr = format!("127.0.0.1:{}", port);
+    TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("Failed to bind to {}: {}", addr, e).into())
+}
+
+async fn serve_callback(
+    listener: TcpListener,
+    auth_code: Arc<Mutex<Option<String>>>,
+) -> Result<String, Box<dyn std::error::Error>> {
     loop {
         tokio::select! {
             accept_result = listener.accept() => {
@@ -710,6 +721,24 @@ mod tests {
         .expect("callback server should return code");
 
         assert_eq!(returned_code, "test-code");
+    }
+
+    #[test]
+    fn wait_for_code_is_listening_when_it_says_so() {
+        let port = {
+            let _guard = lock_ports();
+            reserve_ephemeral_port()
+        };
+        let cancelled = AtomicBool::new(false);
+        let mut reached = false;
+
+        let result = wait_for_code(port, &cancelled, || {
+            reached = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+            cancelled.store(true, Ordering::SeqCst);
+        });
+
+        assert!(reached, "the port was not open when the browser would be");
+        assert_eq!(result.unwrap_err().to_string(), "The login was cancelled.");
     }
 
     #[test]

@@ -217,8 +217,9 @@ Container, dependency and IaC findings have no fix to apply here.
 
 **Apply a fix.** `a` asks whether to apply and commit, or to apply without
 committing, then patches the file in the working tree. The patch has to match
-the file exactly; if the file has changed since the scan, nothing is written and
-the window says so. When you chose to commit, and git tracks the file and it had
+the file: the lines it changes must be where the scan found them, or have moved
+to one other place in the file. Otherwise nothing is written and the window
+says so. When you chose to commit, and git tracks the file and it had
 no uncommitted changes, the fix is committed on its own with `git commit`, so
 your hooks, identity and signing apply, and anything else you have staged stays
 staged. Otherwise the file is fixed and left uncommitted, with the reason shown:

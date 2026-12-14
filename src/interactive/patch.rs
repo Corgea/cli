@@ -5,7 +5,8 @@
 //! reader accepts exactly that: optional `diff --git`/`index`/`---`/`+++`
 //! headers followed by `@@` hunks for a single file. A hunk is placed where
 //! its context and removed lines match the file exactly, at the line it names
-//! or the nearest place they still occur, and nowhere when they do not.
+//! or at the one other place they occur, and nowhere when they occur in none
+//! or in several.
 
 use std::fmt;
 
@@ -213,7 +214,10 @@ fn split_lines(content: &str) -> Vec<FileLine<'_>> {
         .collect()
 }
 
-/// Where `wanted` occurs in `lines` at or after `from`, nearest to `target`.
+/// Where `wanted` occurs in `lines` at or after `from`: at `target` when it is
+/// there, and otherwise at the one other place it occurs. None when it occurs
+/// nowhere, and when it occurs in several places away from `target`, where
+/// nothing says which of them was meant.
 fn locate(lines: &[FileLine], wanted: &[&str], from: usize, target: usize) -> Option<usize> {
     let last_start = lines.len().checked_sub(wanted.len())?;
     let matches_at = |start: usize| {
@@ -222,20 +226,12 @@ fn locate(lines: &[FileLine], wanted: &[&str], from: usize, target: usize) -> Op
             .zip(&lines[start..])
             .all(|(want, have)| *want == have.text)
     };
-    let target = target.clamp(from.min(last_start), last_start);
-    for distance in 0..=lines.len() {
-        let below = target + distance;
-        if below <= last_start && below >= from && matches_at(below) {
-            return Some(below);
-        }
-        if distance > 0 && distance <= target {
-            let above = target - distance;
-            if above >= from && matches_at(above) {
-                return Some(above);
-            }
-        }
+    if (from..=last_start).contains(&target) && matches_at(target) {
+        return Some(target);
     }
-    None
+    let mut elsewhere = (from..=last_start).filter(|start| matches_at(*start));
+    let only = elsewhere.next()?;
+    elsewhere.next().is_none().then_some(only)
 }
 
 /// The file's content with the patch applied, or the first hunk that does not
@@ -365,6 +361,30 @@ def find_user(conn, name):
         assert_eq!(
             apply_diff(&moved, DIFF).unwrap(),
             format!("# a comment\n# another\n{FIXED}")
+        );
+    }
+
+    #[test]
+    fn does_not_choose_between_two_places_the_code_could_have_moved_to() {
+        let diff = "@@ -1,2 +1,2 @@\n safe();\n-vuln();\n+fixed();\n";
+        // The lines the hunk names were edited, and what it looks for is
+        // further down, once.
+        let once = "safe();\nalready_fixed();\nsafe();\nvuln();\n";
+        assert_eq!(
+            apply_diff(once, diff).unwrap(),
+            "safe();\nalready_fixed();\nsafe();\nfixed();\n"
+        );
+        // Twice: nothing says which of the two the fix was made for.
+        let twice = format!("{once}safe();\nvuln();\n");
+        assert!(matches!(
+            apply_diff(&twice, diff),
+            Err(PatchError::Conflict { hunk: 1, .. })
+        ));
+        // At the line it names, a second copy further down changes nothing.
+        let named = "safe();\nvuln();\nsafe();\nvuln();\n";
+        assert_eq!(
+            apply_diff(named, diff).unwrap(),
+            "safe();\nfixed();\nsafe();\nvuln();\n"
         );
     }
 
