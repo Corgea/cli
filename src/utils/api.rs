@@ -2495,9 +2495,22 @@ pub fn verify_token(corgea_url: &str) -> Result<bool, Box<dyn Error>> {
 
         Ok(body.get("status").map(|s| s == "ok").unwrap_or(false))
     } else {
-        Err(format!("Request failed with status: {}", response.status()).into())
+        Err(StatusError(response.status()).into())
     }
 }
+
+/// The server answered, with a status that is not a success. A caller that
+/// treats some statuses differently reads the status here, not the message.
+#[derive(Debug)]
+pub struct StatusError(pub StatusCode);
+
+impl std::fmt::Display for StatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Request failed with status: {}", self.0)
+    }
+}
+
+impl Error for StatusError {}
 
 /// The version the webapp at `corgea_url` reports for itself.
 ///
@@ -2788,40 +2801,6 @@ pub struct IacLocation {
     pub start_line: Option<u32>,
 }
 
-/// One page of a scan's dependency or container findings: `scan_id`'s, or
-/// those of `project`'s latest scan.
-pub fn get_package_issues(
-    url: &str,
-    kind: FindingKind,
-    project: &str,
-    scan_id: Option<&str>,
-    filters: &FindingFilters,
-    page: u16,
-    page_size: u16,
-) -> Result<FindingsResponse<SCAIssue>, Box<dyn std::error::Error>> {
-    get_findings(url, kind, project, scan_id, filters, page, page_size)
-}
-
-/// One page of a scan's IaC findings, chosen as `get_package_issues` does.
-pub fn get_iac_issues(
-    url: &str,
-    project: &str,
-    scan_id: Option<&str>,
-    filters: &FindingFilters,
-    page: u16,
-    page_size: u16,
-) -> Result<FindingsResponse<IacIssue>, Box<dyn std::error::Error>> {
-    get_findings(
-        url,
-        FindingKind::Iac,
-        project,
-        scan_id,
-        filters,
-        page,
-        page_size,
-    )
-}
-
 fn findings_request(
     url: &str,
     kind: FindingKind,
@@ -2856,7 +2835,10 @@ fn findings_request(
     (endpoint, query_params)
 }
 
-fn get_findings<T: serde::de::DeserializeOwned>(
+/// One page of a scan's findings of `kind`: `scan_id`'s, or those of
+/// `project`'s latest scan. Dependency and container findings are
+/// `SCAIssue`s, IaC findings `IacIssue`s.
+pub fn get_findings<T: serde::de::DeserializeOwned>(
     url: &str,
     kind: FindingKind,
     project: &str,

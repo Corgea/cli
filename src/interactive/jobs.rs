@@ -19,6 +19,7 @@ use crate::utils::api::{
     IssueGroupsQuery, IssueGroupsResponse, ProjectIssuesResponse, ProjectSelector, SCAIssue,
 };
 use regex::Regex;
+use reqwest::StatusCode;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -270,7 +271,9 @@ impl Jobs {
                     Event::Findings {
                         request,
                         page,
-                        result: load_findings(&target, group, status, scan_id, &filters, page),
+                        result: findings_page(
+                            &target, group, status, scan_id, &filters, page, PAGE_SIZE,
+                        ),
                     }
                 }
             }
@@ -527,11 +530,17 @@ fn token_is_accepted(url: &str) -> Result<(), Disconnected> {
         Ok(true) => Ok(()),
         Ok(false) => Err(refused()),
         Err(error) => {
-            let error = error.to_string();
-            if error.contains("401") || error.contains("403") {
+            let answered = error
+                .downcast_ref::<utils::api::StatusError>()
+                .map(|answer| answer.0);
+            let token_refused = matches!(
+                answered,
+                Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            );
+            if token_refused {
                 Err(refused())
             } else {
-                Err(Disconnected::Unreachable(error))
+                Err(Disconnected::Unreachable(error.to_string()))
             }
         }
     }
@@ -832,17 +841,6 @@ fn findings_error(error: String) -> String {
     }
 }
 
-fn load_findings(
-    target: &Target,
-    group: Group,
-    status: &str,
-    scan_id: Option<&str>,
-    narrowed: &IssueFilters,
-    page: u16,
-) -> Result<Page<Finding>, String> {
-    findings_page(target, group, status, scan_id, narrowed, page, PAGE_SIZE)
-}
-
 fn findings_page(
     target: &Target,
     group: Group,
@@ -855,26 +853,32 @@ fn findings_page(
     let filters = finding_filters(status, narrowed);
     let (url, project) = (&target.url, &target.project);
     let found = if group == Group::Iac {
-        utils::api::get_iac_issues(url, project, scan_id, &filters, page, page_size).map(
-            |response| Page {
-                rows: response.issues.into_iter().map(iac_finding).collect(),
-                total_pages: response.total_pages,
-                total_rows: Some(response.total_issues),
-            },
+        utils::api::get_findings::<IacIssue>(
+            url,
+            FindingKind::Iac,
+            project,
+            scan_id,
+            &filters,
+            page,
+            page_size,
         )
+        .map(|response| Page {
+            rows: response.issues.into_iter().map(iac_finding).collect(),
+            total_pages: response.total_pages,
+            total_rows: Some(response.total_issues),
+        })
     } else {
         let kind = if group == Group::Container {
             FindingKind::Container
         } else {
             FindingKind::Dependencies
         };
-        utils::api::get_package_issues(url, kind, project, scan_id, &filters, page, page_size).map(
-            |response| Page {
+        utils::api::get_findings::<SCAIssue>(url, kind, project, scan_id, &filters, page, page_size)
+            .map(|response| Page {
                 rows: response.issues.into_iter().map(package_finding).collect(),
                 total_pages: response.total_pages,
                 total_rows: Some(response.total_issues),
-            },
-        )
+            })
     };
     found.map_err(|e| findings_error(e.to_string()))
 }

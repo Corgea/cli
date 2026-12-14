@@ -51,32 +51,38 @@ pub fn apply_fix(roots: &[PathBuf], request: &FixRequest) -> Result<AppliedFix, 
     let relative = project_relative(&request.file_path)?;
     // The window shows a diff without its control characters, and a terminal
     // draws nothing for a zero-width character and reorders text around a
-    // direction mark, so a diff that has any of these would write something
-    // other than what was shown.
-    let mut after_carriage_return = false;
-    for character in request.diff.chars() {
-        let invisible = matches!(
-            character,
-            '\u{00AD}'
-                | '\u{061C}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{E0000}'..='\u{E007F}'
-        );
-        let hidden = (character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
-            || invisible
-            || (after_carriage_return && character != '\n');
-        if hidden {
-            return Err(
-                "Refusing to apply this fix: its diff has control or invisible characters in it."
-                    .to_string(),
-            );
+    // direction mark, so a line added with any of these would write something
+    // other than what was shown. The lines a fix keeps or removes are the
+    // file's own, and may have them.
+    let mut in_hunk = false;
+    for (index, line) in request.diff.split('\n').enumerate() {
+        in_hunk |= line.starts_with("@@");
+        if !in_hunk || !line.starts_with('+') {
+            continue;
         }
-        after_carriage_return = character == '\r';
+        let added = line.strip_suffix('\r').unwrap_or(line);
+        let unseen = added.chars().find(|character| {
+            let invisible = matches!(
+                character,
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+                    | '\u{E0000}'..='\u{E007F}'
+            );
+            invisible || (character.is_control() && *character != '\t')
+        });
+        if let Some(character) = unseen {
+            return Err(format!(
+                "Refusing to apply this fix: line {} of its diff adds the character U+{:04X}, which does not show on screen.",
+                index + 1,
+                u32::from(character)
+            ));
+        }
     }
     let patch = patch::parse(&request.diff).map_err(|e| e.to_string())?;
 
@@ -159,17 +165,7 @@ fn file_inside(root: &Path, relative: &Path) -> Result<Option<PathBuf>, String> 
             ));
         }
     }
-    let resolved = fs::canonicalize(&candidate)
-        .map_err(|e| format!("Could not resolve {}: {}", candidate.display(), e))?;
-    let resolved_root = fs::canonicalize(root)
-        .map_err(|e| format!("Could not resolve {}: {}", root.display(), e))?;
-    if !resolved.starts_with(&resolved_root) {
-        return Err(format!(
-            "Refusing to change {}: it links to a file outside the project.",
-            candidate.display()
-        ));
-    }
-    Ok(Some(resolved))
+    Ok(Some(candidate))
 }
 
 fn write_and_commit(
@@ -583,29 +579,24 @@ mod tests {
     #[test]
     fn refuses_a_diff_that_would_not_show_as_it_is() {
         let dir = project(false);
-        for hidden in ["+evil()\r+ fine()\n", "+a\x1b[2Kb\n", "+a\x08b\n"] {
+        let lines = DIFF.lines().count();
+        // Added lines that write over themselves, hide in an escape sequence,
+        // reorder what is drawn, or draw nothing.
+        for (hidden, named) in [
+            ("+evil()\r+ fine()\n", "U+000D"),
+            ("+a\x1b[2Kb\n", "U+001B"),
+            ("+a\x08b\n", "U+0008"),
+            ("+a\u{202E}b\n", "U+202E"),
+            ("+a\u{200B}b\n", "U+200B"),
+            ("+\u{FEFF}a\n", "U+FEFF"),
+            ("+a\u{2066}b\n", "U+2066"),
+        ] {
             let mut request = request("app/db.py");
             request.diff.push_str(hidden);
             let error = apply_fix(&roots(&dir), &request).unwrap_err();
-            assert!(
-                error.contains("control or invisible"),
-                "{hidden:?}: {error}"
-            );
-        }
-        // Neither would one that reorders what is drawn, or draws nothing.
-        for unseen in [
-            "+a\u{202E}b\n",
-            "+a\u{200B}b\n",
-            "+\u{FEFF}a\n",
-            "+a\u{2066}b\n",
-        ] {
-            let mut request = request("app/db.py");
-            request.diff.push_str(unseen);
-            let error = apply_fix(&roots(&dir), &request).unwrap_err();
-            assert!(
-                error.contains("control or invisible"),
-                "{unseen:?}: {error}"
-            );
+            // It says which line of the diff, and which character.
+            let expected = format!("line {} of its diff adds the character {named}", lines + 1);
+            assert!(error.contains(&expected), "{hidden:?}: {error}");
         }
         assert_eq!(
             fs::read_to_string(dir.path().join("app/db.py")).unwrap(),
@@ -613,10 +604,34 @@ mod tests {
         );
         // Windows line endings and tabs are ordinary.
         let mut request = request("app/db.py");
-        request.diff = request.diff.replace('\n', "\r\n");
-        if let Err(error) = apply_fix(&roots(&dir), &request) {
-            assert!(!error.contains("control or invisible"), "{error}");
-        }
+        request.commit = false;
+        request.diff = request.diff.replace('\n', "\r\n").replace("    ", "\t");
+        fs::write(dir.path().join("app/db.py"), FILE.replace("    ", "\t")).unwrap();
+        apply_fix(&roots(&dir), &request).unwrap();
+    }
+
+    #[test]
+    fn a_file_with_unseen_characters_of_its_own_can_take_a_fix() {
+        // A byte order mark and a form feed in a line the fix keeps, and a
+        // zero-width non-joiner in the one it removes.
+        let dir = project(false);
+        let file = dir.path().join("app/db.py");
+        let with_marks = |text: &str| {
+            text.replacen("def find", "\u{FEFF}\u{0C}def find", 1)
+                .replacen("% name", "%\u{200C} name", 1)
+        };
+        fs::write(&file, with_marks(FILE)).unwrap();
+        let mut request = request("app/db.py");
+        request.commit = false;
+        request.diff = with_marks(DIFF);
+        assert_ne!(request.diff, DIFF);
+
+        apply_fix(&roots(&dir), &request).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            FIXED.replacen("def find", "\u{FEFF}\u{0C}def find", 1)
+        );
     }
 
     #[cfg(unix)]

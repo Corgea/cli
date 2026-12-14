@@ -9,6 +9,7 @@
 //! the screen that asked.
 
 use super::fix::{AppliedFix, FixRequest};
+use crate::scanners::summary::Severity;
 use crate::utils::api::{Issue, IssueFilters, IssueGrouping, ProjectSummary, ScanResponse};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
@@ -73,11 +74,12 @@ pub struct Bucket {
     pub urgencies: [u32; 4],
 }
 
+/// The urgencies of a code issue, as (the server's code, the name).
 pub const URGENCIES: [(&str, &str); 4] = [
-    ("CR", "Critical"),
-    ("HI", "High"),
-    ("ME", "Medium"),
-    ("LO", "Low"),
+    (Severity::Critical.code(), Severity::Critical.label()),
+    (Severity::High.code(), Severity::High.label()),
+    (Severity::Medium.code(), Severity::Medium.label()),
+    (Severity::Low.code(), Severity::Low.label()),
 ];
 
 /// The statuses of a code issue and their names, in the order the web app's
@@ -2099,8 +2101,11 @@ impl App {
                     ),
                     Err(error) => self.say(NoticeKind::Error, error.clone()),
                 }
+                let made_a_scan = result == Ok(0);
                 self.scan_run.state = ScanState::Finished(result);
-                if self.connection == Connection::Ready {
+                // A scan that failed or was stopped left nothing new to show,
+                // and what the user is reading stays as it is.
+                if made_a_scan && self.connection == Connection::Ready {
                     // The scan the user was waiting for is the new latest one.
                     self.issues_scan = None;
                     return self.load_project();
@@ -2157,6 +2162,16 @@ impl App {
                 if std::mem::take(&mut detail.asked_for_fix) && detail.diff().is_none() {
                     detail.fix_note =
                         Some("Corgea could not generate a fix for this issue.".to_string());
+                }
+            }
+            // The issue on screen is worth more than the news that it could
+            // not be read again: it stays, with what it said of its fix.
+            Err(error) if matches!(detail.issue, Loaded::Ready(_)) => {
+                if in_view {
+                    self.say(
+                        NoticeKind::Error,
+                        format!("Could not read the issue again: {error}. Press r to retry."),
+                    );
                 }
             }
             Err(error) => {
@@ -2936,6 +2951,45 @@ mod tests {
     }
 
     #[test]
+    fn an_issue_on_screen_stays_when_it_cannot_be_read_again() {
+        let mut app = app_with_open_issue(no_fix());
+        press(&mut app, "g");
+        app.on_event(issue_event("issue-1", json!({"status": "generating"})));
+
+        // One check on the fix fails.
+        let commands = app.on_event(Event::Issue {
+            id: "issue-1".to_string(),
+            result: Err("Request failed with status: 502 Bad Gateway".to_string()),
+        });
+
+        assert_eq!(commands, vec![]);
+        let detail = app.focused_detail().unwrap();
+        assert!(matches!(detail.issue, Loaded::Ready(_)));
+        assert!(detail.generating && !detail.pending);
+        assert_eq!(
+            notice(&app),
+            "Could not read the issue again: Request failed with status: 502 Bad Gateway. Press r to retry."
+        );
+        // The fix is still being generated, and g says that.
+        assert_eq!(press(&mut app, "g"), vec![]);
+        assert_eq!(notice(&app), "A fix is already being generated.");
+    }
+
+    #[test]
+    fn an_issue_that_never_loaded_shows_why() {
+        let mut app = app_with_open_issue(no_fix());
+        app.details.get_mut("issue-1").unwrap().issue = Loaded::Loading;
+
+        app.on_event(Event::Issue {
+            id: "issue-1".to_string(),
+            result: Err("timed out".to_string()),
+        });
+
+        let detail = app.focused_detail().unwrap();
+        assert!(matches!(&detail.issue, Loaded::Failed(why) if why == "timed out"));
+    }
+
+    #[test]
     fn says_so_when_asking_for_a_fix_produced_none() {
         let mut app = app_with_open_issue(no_fix());
         press(&mut app, "g");
@@ -2988,6 +3042,23 @@ mod tests {
             .iter()
             .any(|load| matches!(load, Command::LoadScans { page: 1, .. })));
         assert!(commands.contains(&Command::LoadCounts { epoch: 1 }));
+    }
+
+    #[test]
+    fn a_scan_that_failed_or_was_stopped_leaves_what_is_shown_alone() {
+        for result in [Ok(1), Err("Scan stopped.".to_string())] {
+            let mut app = app_with_open_issue(no_fix());
+            let issues_before = app.issues.rows.len();
+            let screen_before = app.screen();
+
+            let commands = app.on_event(Event::ScanFinished(result.clone()));
+
+            assert_eq!(commands, vec![], "{result:?}");
+            assert_eq!(app.scan_run.state, ScanState::Finished(result));
+            assert_eq!(app.screen(), screen_before);
+            assert_eq!(app.issues.rows.len(), issues_before);
+            assert!(app.focused_detail().is_some());
+        }
     }
 
     #[test]
