@@ -1180,13 +1180,15 @@ fn main() {
             verify_token_and_exit_when_fail(&corgea_config);
             inspect::run(
                 &corgea_config,
-                issue,
-                json,
-                summary,
-                fix,
-                diff,
-                *include_reachability,
-                id,
+                inspect::InspectArgs {
+                    issues: issue,
+                    json,
+                    summary,
+                    fix_explanation: fix,
+                    fix_diff: diff,
+                    include_reachability: *include_reachability,
+                    id,
+                },
             )
         }
         Some(Commands::SetupHooks { default_config }) => {

@@ -2,16 +2,26 @@ use crate::config::Config;
 use crate::scanners;
 use crate::utils;
 use std::time::SystemTime;
-pub fn run(
-    config: &Config,
-    issues: &bool,
-    json: &bool,
-    summary: &bool,
-    fix_explanation: &bool,
-    fix_diff: &bool,
-    include_reachability: bool,
-    id: &String,
-) {
+pub struct InspectArgs<'a> {
+    pub issues: &'a bool,
+    pub json: &'a bool,
+    pub summary: &'a bool,
+    pub fix_explanation: &'a bool,
+    pub fix_diff: &'a bool,
+    pub include_reachability: bool,
+    pub id: &'a String,
+}
+
+pub fn run(config: &Config, args: InspectArgs) {
+    let InspectArgs {
+        issues,
+        json,
+        summary,
+        fix_explanation,
+        fix_diff,
+        include_reachability,
+        id,
+    } = args;
     fn print_section(title: &str, value: impl ToString) {
         println!("{:<15}: {}", title, value.to_string());
         println!("-------------------------");
