@@ -18,9 +18,9 @@ use crate::utils::api::{
     FindingFilters, FindingKind, IacIssue, IssueFilters, IssueGroup, IssueGrouping,
     IssueGroupsQuery, IssueGroupsResponse, ProjectIssuesResponse, ProjectSelector, SCAIssue,
 };
+use crate::version_check::extract_version;
 use regex::Regex;
 use reqwest::StatusCode;
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
@@ -30,9 +30,9 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::thread;
 
 const PAGE_SIZE: u16 = 30;
-/// The most issues the server gives at a time. A page of SAST issues has rows
-/// taken out of it, so it is asked for at this size to need fewer of them.
-const LARGEST_PAGE_SIZE: u16 = 50;
+/// The oldest Corgea web version the window works with: the first whose issue
+/// listing can leave CWEs out (`cwe_exclude`), which the SAST tab needs.
+const INTERACTIVE_WEBAPP_VERSION: &str = "v1.91.0";
 /// How many of the tabs' counts are asked of the server at a time. Opening
 /// the issue list asks for ten of them at once, each one or two requests.
 const COUNTS_AT_A_TIME: usize = 2;
@@ -68,13 +68,7 @@ pub struct Jobs {
     /// The number of the newest counts asked for: older ones still waiting
     /// their turn are for tabs no longer shown, and are not asked for.
     newest_counts: Arc<AtomicU64>,
-    /// What `outside_sast_by_file` answered for the list of files being
-    /// loaded, kept so each further page of the list does not ask again.
-    outside_sast: Arc<Mutex<Option<(u64, ByFile)>>>,
 }
-
-/// Buckets by the path of the file each is of.
-type ByFile = Arc<HashMap<String, Bucket>>;
 
 /// Lets a limited number of threads through at a time.
 struct Gate {
@@ -126,33 +120,7 @@ impl Jobs {
             login_cancelled: Arc::default(),
             counts: Arc::new(Gate::new(COUNTS_AT_A_TIME)),
             newest_counts: Arc::default(),
-            outside_sast: Arc::default(),
         }
-    }
-
-    /// How many secrets and logic & auth issues each file has: what a file's
-    /// count of security issues holds that is not SAST. Asked of the server
-    /// once for all the pages of a list of files.
-    fn outside_sast_by_file(
-        &self,
-        request: u64,
-        target: &Target,
-        asked: &BucketsAsked,
-    ) -> Result<ByFile, String> {
-        let mut kept = self.outside_sast.lock().unwrap();
-        if let Some((_, by_file)) = kept.as_ref().filter(|(kept, _)| *kept == request) {
-            return Ok(by_file.clone());
-        }
-        let by_file: HashMap<String, Bucket> = outside_sast_buckets(target, asked)?
-            .into_iter()
-            .filter_map(|bucket| match &bucket.key {
-                BucketKey::File(path) => Some((path.clone(), bucket)),
-                BucketKey::Cwe(_) => None,
-            })
-            .collect();
-        let by_file = Arc::new(by_file);
-        *kept = Some((request, by_file.clone()));
-        Ok(by_file)
     }
 
     fn target(&self) -> Target {
@@ -243,11 +211,10 @@ impl Jobs {
                     scan_id: scan_id.as_deref(),
                     narrowed: &filters,
                 };
-                let outside_sast = || self.outside_sast_by_file(request, &target, &asked);
                 Event::Buckets {
                     request,
                     page,
-                    result: load_buckets(&target, &asked, page, outside_sast),
+                    result: load_buckets(&target, &asked, page),
                 }
             }
             Command::LoadIssues {
@@ -340,6 +307,18 @@ impl Jobs {
             utils::api::set_auth_token(&target.token);
         }
         token_is_accepted(&target.url)?;
+        // A server that does not say which version it runs is let through,
+        // as the check before every other command lets it.
+        if let Ok(Some(running)) = utils::api::get_webapp_version(&target.url) {
+            let needed = extract_version(INTERACTIVE_WEBAPP_VERSION);
+            let too_old = extract_version(&running).is_some_and(|running| Some(running) < needed);
+            if too_old {
+                return Err(Disconnected::Unsupported {
+                    running,
+                    needed: INTERACTIVE_WEBAPP_VERSION.to_string(),
+                });
+            }
+        }
         let selector = ProjectSelector {
             name: target.named_project.clone(),
             repo: None,
@@ -368,6 +347,9 @@ impl Jobs {
                 }
                 Disconnected::Unreachable(error) => {
                     format!("Could not check the token with {}: {}", target.url, error)
+                }
+                Disconnected::Unsupported { .. } => {
+                    unreachable!("checking a token does not look at the version")
                 }
             });
         }
@@ -599,16 +581,23 @@ fn code_filters(
     narrowed: &IssueFilters,
     within: Option<&BucketKey>,
 ) -> IssueFilters {
-    let cwes: &[&str] = match group {
-        Group::Secrets => &SECRETS_CWES,
-        Group::LogicAuth => &LOGIC_AUTH_CWES,
-        _ => &[],
+    let named = |cwes: &[&str]| cwes.iter().map(|cwe| cwe.to_string()).collect::<Vec<_>>();
+    // SAST is the security issues of neither of the other two groups.
+    let (cwes, cwes_excluded) = match group {
+        Group::Secrets => (named(&SECRETS_CWES), Vec::new()),
+        Group::LogicAuth => (named(&LOGIC_AUTH_CWES), Vec::new()),
+        Group::Sast => (
+            Vec::new(),
+            [named(&SECRETS_CWES), named(&LOGIC_AUTH_CWES)].concat(),
+        ),
+        _ => (Vec::new(), Vec::new()),
     };
     let mut filters = IssueFilters {
         search: narrowed.search.clone(),
         urgencies: narrowed.urgencies.clone(),
         statuses: vec![status.to_string()],
-        cwes: cwes.iter().map(|cwe| cwe.to_string()).collect(),
+        cwes,
+        cwes_excluded,
         file: None,
     };
     match within {
@@ -668,75 +657,13 @@ fn bucket_of(group: IssueGroup) -> Option<Bucket> {
     })
 }
 
-/// The secrets and the logic & auth issues `asked`'s filters leave, by what
-/// `asked` groups by: one request for each hundred groups of them.
-fn outside_sast_buckets(target: &Target, asked: &BucketsAsked) -> Result<Vec<Bucket>, String> {
-    let mut filters = code_filters(Group::Sast, asked.status, asked.narrowed, None);
-    filters.cwes = SECRETS_CWES
-        .iter()
-        .chain(&LOGIC_AUTH_CWES)
-        .map(|cwe| cwe.to_string())
-        .collect();
-    let mut buckets = Vec::new();
-    let mut page = 1;
-    loop {
-        let response = groups_page(target, asked, &filters, page)?;
-        buckets.extend(response.groups.into_iter().filter_map(bucket_of));
-        if u32::from(page) >= response.total_pages {
-            return Ok(buckets);
-        }
-        page += 1;
-    }
-}
-
-/// A bucket without the issues counted in `other`; None when none are left.
-fn without(mut bucket: Bucket, other: Option<&Bucket>) -> Option<Bucket> {
-    if let Some(other) = other {
-        bucket.count = bucket.count.saturating_sub(other.count);
-        for (left, taken) in bucket.urgencies.iter_mut().zip(other.urgencies) {
-            *left = left.saturating_sub(taken);
-        }
-    }
-    (bucket.count > 0).then_some(bucket)
-}
-
-fn load_buckets(
-    target: &Target,
-    asked: &BucketsAsked,
-    page: u16,
-    outside_sast_by_file: impl FnOnce() -> Result<ByFile, String>,
-) -> Result<Page<Bucket>, String> {
+fn load_buckets(target: &Target, asked: &BucketsAsked, page: u16) -> Result<Page<Bucket>, String> {
     let filters = code_filters(asked.group, asked.status, asked.narrowed, None);
     let response = groups_page(target, asked, &filters, page)?;
-    let mut rows: Vec<Bucket> = response.groups.into_iter().filter_map(bucket_of).collect();
-    let mut total_rows = Some(response.total_groups);
-    if asked.group == Group::Sast {
-        // The server groups every security issue, so what belongs to the
-        // other two groups is taken out here, and its total is not SAST's.
-        total_rows = None;
-        rows = match asked.grouping {
-            IssueGrouping::Cwe => rows
-                .into_iter()
-                .filter(|bucket| !matches!(&bucket.key, BucketKey::Cwe(id) if outside_sast(id)))
-                .collect(),
-            IssueGrouping::FilePath => {
-                let others = outside_sast_by_file()?;
-                rows.into_iter()
-                    .filter_map(|bucket| {
-                        let other = match &bucket.key {
-                            BucketKey::File(path) => others.get(path),
-                            BucketKey::Cwe(_) => None,
-                        };
-                        without(bucket, other)
-                    })
-                    .collect()
-            }
-        };
-    }
     Ok(Page {
-        rows,
+        rows: response.groups.into_iter().filter_map(bucket_of).collect(),
         total_pages: response.total_pages.max(1),
-        total_rows,
+        total_rows: Some(response.total_groups),
     })
 }
 
@@ -776,17 +703,6 @@ fn cwe_number(classification: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// Whether a security issue belongs under Secrets or Logic & Auth, not SAST.
-fn outside_sast(classification: &str) -> bool {
-    let Some(number) = cwe_number(classification) else {
-        return false;
-    };
-    SECRETS_CWES
-        .iter()
-        .chain(&LOGIC_AUTH_CWES)
-        .any(|cwe| cwe_number(cwe) == Some(number))
-}
-
 fn load_issues(
     target: &Target,
     group: Group,
@@ -794,24 +710,11 @@ fn load_issues(
     filters: &IssueFilters,
     page: u16,
 ) -> Result<Page<utils::api::Issue>, String> {
-    let page_size = if group == Group::Sast {
-        LARGEST_PAGE_SIZE
-    } else {
-        PAGE_SIZE
-    };
-    let response = code_page(target, group, scan_id, filters, page, page_size)?;
-    let mut rows = response.issues.unwrap_or_default();
-    let mut total_rows = response.total_issues;
-    if group == Group::Sast {
-        // The security listing cannot leave CWEs out, so the other two
-        // groups' issues are dropped here, and its total is not SAST's.
-        rows.retain(|issue| !outside_sast(&issue.classification.id));
-        total_rows = None;
-    }
+    let response = code_page(target, group, scan_id, filters, page, PAGE_SIZE)?;
     Ok(Page {
-        rows,
+        rows: response.issues.unwrap_or_default(),
         total_pages: response.total_pages.unwrap_or(1),
-        total_rows,
+        total_rows: response.total_issues,
     })
 }
 
@@ -987,7 +890,13 @@ fn count_issues(
             scan_id,
             narrowed: &nothing,
         };
-        let buckets = outside_sast_buckets(target, &asked)?;
+        let mut filters = code_filters(Group::Sast, status, &nothing, None);
+        filters.cwes = std::mem::take(&mut filters.cwes_excluded);
+        let buckets: Vec<Bucket> = groups_page(target, &asked, &filters, 1)?
+            .groups
+            .into_iter()
+            .filter_map(bucket_of)
+            .collect();
         let count = |cwes: &[&str]| {
             buckets
                 .iter()
@@ -1143,17 +1052,6 @@ mod tests {
     }
 
     #[test]
-    fn secrets_and_logic_issues_are_kept_out_of_sast() {
-        assert!(outside_sast("CWE-798"));
-        assert!(outside_sast("CWE-0862"));
-        assert!(!outside_sast("CWE-89"));
-        // Not CWE-79 because it starts like CWE-798, nor the other way round.
-        assert!(!outside_sast("CWE-79"));
-        assert!(!outside_sast("CWE-7980"));
-        assert!(!outside_sast("no cwe at all"));
-    }
-
-    #[test]
     fn a_code_tab_asks_for_its_status_and_its_groups_cwes() {
         let narrowed = IssueFilters {
             search: "login".to_string(),
@@ -1171,13 +1069,26 @@ mod tests {
                 .len(),
             6
         );
-        // SAST is what is left of the listing, and code quality has its own.
-        assert!(code_filters(Group::Sast, "open", &narrowed, None)
-            .cwes
-            .is_empty());
-        assert!(code_filters(Group::CodeQuality, "open", &narrowed, None)
-            .cwes
-            .is_empty());
+        assert!(secrets.cwes_excluded.is_empty());
+        // SAST is what the other two groups leave, which the server is asked
+        // to leave out; code quality has its own listing.
+        let sast = code_filters(Group::Sast, "open", &narrowed, None);
+        assert!(sast.cwes.is_empty());
+        assert_eq!(
+            sast.cwes_excluded,
+            ["CWE-798", "CWE-639", "CWE-862", "CWE-306", "CWE-284", "CWE-287", "CWE-285"]
+        );
+        let quality = code_filters(Group::CodeQuality, "open", &narrowed, None);
+        assert!(quality.cwes.is_empty() && quality.cwes_excluded.is_empty());
+    }
+
+    #[test]
+    fn a_category_or_file_of_sast_still_leaves_the_other_groups_out() {
+        let nothing = IssueFilters::default();
+        let file = BucketKey::File("app/db.py".to_string());
+        let filters = code_filters(Group::Sast, "open", &nothing, Some(&file));
+        assert_eq!(filters.file.as_deref(), Some("app/db.py"));
+        assert_eq!(filters.cwes_excluded.len(), 7);
     }
 
     #[test]
@@ -1220,29 +1131,6 @@ mod tests {
         assert_eq!(file.urgencies, [0; 4]);
 
         assert_eq!(bucket_of(group(json!({"issue_count": 1}))), None);
-    }
-
-    #[test]
-    fn a_files_sast_count_leaves_out_its_secrets_and_logic_issues() {
-        let file = |count, urgencies| Bucket {
-            key: BucketKey::File("app/settings.py".to_string()),
-            name: String::new(),
-            count,
-            urgencies,
-        };
-        assert_eq!(
-            without(file(5, [1, 2, 2, 0]), Some(&file(2, [1, 1, 0, 0]))),
-            Some(file(3, [0, 1, 2, 0]))
-        );
-        assert_eq!(
-            without(file(5, [1, 2, 2, 0]), None),
-            Some(file(5, [1, 2, 2, 0]))
-        );
-        // A file with nothing but secrets is not a SAST file.
-        assert_eq!(
-            without(file(2, [2, 0, 0, 0]), Some(&file(2, [2, 0, 0, 0]))),
-            None
-        );
     }
 
     #[test]

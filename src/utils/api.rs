@@ -1069,6 +1069,8 @@ pub struct IssueFilters {
     /// CWE ids such as `CWE-798`; an issue of any of them matches. Empty
     /// means every classification.
     pub cwes: Vec<String>,
+    /// CWE ids whose issues are left out. An issue with no CWE is kept.
+    pub cwes_excluded: Vec<String>,
     /// The path of the one file whose issues are wanted, matched whole.
     pub file: Option<String>,
 }
@@ -1079,6 +1081,7 @@ impl IssueFilters {
             && self.urgencies.is_empty()
             && self.statuses.is_empty()
             && self.cwes.is_empty()
+            && self.cwes_excluded.is_empty()
             && self.file.is_none()
     }
 
@@ -1102,6 +1105,9 @@ impl IssueFilters {
         }
         if !self.cwes.is_empty() {
             params.push(("cwe", self.cwes.join(",")));
+        }
+        if !self.cwes_excluded.is_empty() {
+            params.push(("cwe_exclude", self.cwes_excluded.join(",")));
         }
         if let Some(file) = &self.file {
             params.push(("file_path_exact", file.clone()));
@@ -3333,6 +3339,7 @@ mod tests {
             urgencies: vec!["CR".to_string(), "HI".to_string()],
             statuses: vec!["open".to_string(), "false_positive".to_string()],
             cwes: vec!["CWE-798".to_string(), "CWE-862".to_string()],
+            cwes_excluded: vec!["CWE-89".to_string(), "CWE-79".to_string()],
             file: Some("app/db.py".to_string()),
         };
         assert_eq!(
@@ -3342,6 +3349,7 @@ mod tests {
                 ("urgency", "CR,HI".to_string()),
                 ("status", "open,false_positive".to_string()),
                 ("cwe", "CWE-798,CWE-862".to_string()),
+                ("cwe_exclude", "CWE-89,CWE-79".to_string()),
                 ("file_path_exact", "app/db.py".to_string()),
             ]
         );

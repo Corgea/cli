@@ -205,6 +205,8 @@ corgea interactive --project-name NAME         # Project by name
 
 It opens on a menu: Review issues, Run a scan, Scan history, Switch project, Settings (server URL, log in with the browser or a token, log out). It works without a prior `corgea login`: the menu offers the login.
 
+It needs Corgea webapp v1.91.0 or newer (read from `GET /api/version`): on an older one the home screen says the web version does not support `corgea interactive`, and nothing is listed. A server that does not report a version is let through.
+
 The Issues screen has two rows of tabs, as the web app has. Groups, each with its count: SAST, Logic & Auth, Secrets, Container, Dependencies, Code Quality, IaC. Statuses of the open group, each with its count: Open, Fixed, False positive, Accepted risk, Fix in progress, Duplicate (Container and Dependencies have no Fix in progress; IaC has one tab for all). The selected finding is shown under the list.
 
 | Key | Action |

@@ -163,7 +163,8 @@ files this run would have skipped — over-reporting, never under-reporting.
 
 `corgea interactive` opens a full-screen window on the project of the current
 directory. It needs a terminal. It does not need a login first: the window can
-log you in, and change the server it talks to.
+log you in, and change the server it talks to. It needs Corgea web version
+v1.91.0 or later, and says so when the server runs an older one.
 
 ```bash
 corgea interactive                          # the project of this repository or directory

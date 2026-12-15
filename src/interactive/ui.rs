@@ -408,6 +408,28 @@ fn home_status(app: &App, width: usize) -> Vec<Line<'static>> {
                 dim(),
             );
         }
+        Connection::Unsupported { running, needed } => {
+            lines.push(Line::from(vec![
+                Span::styled("✗ ", Style::new().fg(RED).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "Your Corgea web version does not support corgea interactive",
+                    bold(),
+                ),
+            ]));
+            let versions = format!(
+                "{} runs {}; corgea interactive needs {} or later.",
+                host(app),
+                printable(running),
+                needed
+            );
+            wrapped(&mut lines, &versions, width, dim());
+            wrapped(
+                &mut lines,
+                "The other corgea commands work as before.",
+                width,
+                dim(),
+            );
+        }
         Connection::Ready if app.has_no_scans() => {
             lines.push(signed_in(Span::styled("● signed in", green())));
             lines.push(Line::default());
@@ -597,6 +619,10 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         Connection::Connecting => vec![Span::styled(format!("{} checking", spinner()), dim())],
         Connection::Unreachable(_) => vec![Span::styled(
             "✗ the server could not be reached",
+            Style::new().fg(RED),
+        )],
+        Connection::Unsupported { .. } => vec![Span::styled(
+            "✗ the server's version is too old for this window",
             Style::new().fg(RED),
         )],
         Connection::SignedOut(Some(why)) => {
@@ -2236,6 +2262,25 @@ mod tests {
             "The saved token was not accepted.".to_string(),
         )));
         assert_shows(&screen(&mut app), "The saved token was not accepted.");
+    }
+
+    #[test]
+    fn home_says_when_the_servers_version_is_too_old_for_the_window() {
+        let mut app = disconnected(Disconnected::Unsupported {
+            running: "v1.90.0".to_string(),
+            needed: "v1.91.0".to_string(),
+        });
+        let screen = screen(&mut app);
+        assert_shows(
+            &screen,
+            "✗ Your Corgea web version does not support corgea interactive",
+        );
+        assert_shows(
+            &screen,
+            "corgea.example runs v1.90.0; corgea interactive needs v1.91.0 or later.",
+        );
+        assert_hides(&screen, "Review issues");
+        assert_shows(&screen, "❯ Try again");
     }
 
     #[test]

@@ -213,9 +213,6 @@ pub const PREVIEW_DELAY: Duration = Duration::from_millis(150);
 
 /// A list fetches its next page when the selection is this close to the end.
 const LOAD_AHEAD_ROWS: usize = 5;
-/// How many pages in a row are fetched unasked to fill a list that has rows
-/// taken out of its pages. More are fetched as the user moves down it.
-const MOST_FILLS: u8 = 4;
 
 /// Lines of scan output kept; older ones are dropped.
 const SCAN_OUTPUT_LIMIT: usize = 5000;
@@ -250,6 +247,11 @@ pub enum Connection {
     /// No token, or one the server refused, with what the server made of it.
     SignedOut(Option<String>),
     Unreachable(String),
+    /// The server's version, and the oldest one the window works with.
+    Unsupported {
+        running: String,
+        needed: String,
+    },
     Ready,
 }
 
@@ -258,6 +260,11 @@ pub enum Connection {
 pub enum Disconnected {
     SignedOut(Option<String>),
     Unreachable(String),
+    /// The server runs a version older than the window needs.
+    Unsupported {
+        running: String,
+        needed: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,17 +565,6 @@ impl<T> Paged<T> {
         Some((self.request, page))
     }
 
-    /// The page to fetch now when the list holds fewer than `rows` rows and
-    /// there is more: a page can arrive with rows left out of it.
-    fn page_to_fill(&mut self, rows: usize) -> Option<(u64, u16)> {
-        if self.loading || self.rows.len() >= rows {
-            return None;
-        }
-        let page = self.next_page?;
-        self.loading = true;
-        Some((self.request, page))
-    }
-
     /// Up, down, page and home/end keys. True when the key moved the list.
     fn navigate(&mut self, key: KeyCode, page_rows: usize) -> bool {
         let page = page_rows.max(1) as isize;
@@ -826,8 +822,6 @@ pub struct App {
     pub issues: Paged<Issue>,
     pub findings: Paged<Finding>,
     pub finding_scroll: usize,
-    /// The pages fetched to fill the list since the user last pressed a key.
-    fills: u8,
     pub view: View,
     /// The categories or files of the open group, when the view gathers.
     pub buckets: Paged<Bucket>,
@@ -879,7 +873,6 @@ impl App {
             issues: Paged::new(),
             findings: Paged::new(),
             finding_scroll: 0,
-            fills: 0,
             view: View::All,
             buckets: Paged::new(),
             bucket: None,
@@ -936,7 +929,7 @@ impl App {
                 HomeItem::Settings,
                 HomeItem::Quit,
             ],
-            Connection::Unreachable(_) => {
+            Connection::Unreachable(_) | Connection::Unsupported { .. } => {
                 vec![HomeItem::TryAgain, HomeItem::Settings, HomeItem::Quit]
             }
             Connection::Ready if self.has_no_scans() => vec![
@@ -1164,7 +1157,6 @@ impl App {
             .retain(|_, detail| !matches!(detail.issue, Loaded::Failed(_)));
         self.wanted = None;
         self.finding_scroll = 0;
-        self.fills = 0;
         // A question about the fix of the issue that was selected is not
         // one about the issue the new list selects.
         let asks_to_apply = matches!(
@@ -1536,7 +1528,6 @@ impl App {
 
     fn on_issues_key(&mut self, key: KeyEvent) -> Vec<Command> {
         let holds_code = self.group.holds_code();
-        self.fills = 0;
         if let Some(grouping) = self.view.grouping().filter(|_| self.lists_buckets()) {
             if self.buckets.navigate(key.code, self.page_rows) {
                 let next = self.buckets.page_to_load();
@@ -1560,12 +1551,8 @@ impl App {
         };
         if moved {
             self.want_detail();
-            let rows = self.page_rows + LOAD_AHEAD_ROWS;
             let next = if holds_code {
-                // A list still short of a screenful has no end to come near.
-                self.issues
-                    .page_to_load()
-                    .or_else(|| self.issues.page_to_fill(rows))
+                self.issues.page_to_load()
             } else {
                 self.findings.page_to_load()
             };
@@ -1924,6 +1911,9 @@ impl App {
                     Err(Disconnected::Unreachable(error)) => {
                         self.connection = Connection::Unreachable(error)
                     }
+                    Err(Disconnected::Unsupported { running, needed }) => {
+                        self.connection = Connection::Unsupported { running, needed }
+                    }
                 }
             }
             Event::LoginUrl(url) => {
@@ -2009,18 +1999,6 @@ impl App {
                     );
                 }
                 self.want_detail();
-                // A page of security issues arrives without the ones that
-                // belong to the other two groups, so it can be short.
-                let rows = self.page_rows + LOAD_AHEAD_ROWS;
-                // Not after a page that failed: it would be asked for again
-                // at once, and again for as long as it fails.
-                let filling = self.issues.error.is_none() && self.fills < MOST_FILLS;
-                if self.group == Group::Sast && filling {
-                    if let Some((request, page)) = self.issues.page_to_fill(rows) {
-                        self.fills += 1;
-                        return vec![self.load_issues_page(request, page)];
-                    }
-                }
             }
             Event::Buckets {
                 request,
@@ -2029,16 +2007,6 @@ impl App {
             } => {
                 if let Some(error) = self.buckets.receive(request, page, result) {
                     self.say(NoticeKind::Error, format!("Could not load more: {error}"));
-                }
-                // Rows are left out of a page of SAST, so it can be short.
-                let rows = self.page_rows + LOAD_AHEAD_ROWS;
-                let grouping = self.view.grouping().filter(|_| self.lists_buckets());
-                let filling = self.buckets.error.is_none() && self.fills < MOST_FILLS;
-                if let Some(grouping) = grouping.filter(|_| filling) {
-                    if let Some((request, page)) = self.buckets.page_to_fill(rows) {
-                        self.fills += 1;
-                        return vec![self.load_buckets_page(request, grouping, page)];
-                    }
                 }
             }
             Event::Findings {
@@ -3594,7 +3562,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_page_of_sast_issues_is_topped_up() {
+    fn a_page_of_sast_issues_is_the_servers_and_no_more_is_asked_unasked() {
         let (mut app, loads) = connected();
         let request = loads
             .iter()
@@ -3603,21 +3571,16 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        // Two rows were left of a page once the other groups' were taken out.
+        // The server leaves the other groups' issues out, so a page that has
+        // few rows is a list that has few.
         let rows = vec![issue("i1", "HI", no_fix()), issue("i2", "HI", no_fix())];
         let commands = app.on_event(Event::Issues {
             request,
             page: 1,
             result: Ok(page(rows, 3)),
         });
-        assert!(matches!(
-            &commands[..],
-            [Command::LoadIssues {
-                group: Group::Sast,
-                page: 2,
-                ..
-            }]
-        ));
+        assert_eq!(commands, vec![]);
+        assert_eq!(app.issues.rows.len(), 2);
     }
 
     fn app_with_dependencies() -> App {
@@ -3857,38 +3820,6 @@ mod tests {
     }
 
     #[test]
-    fn a_short_sast_list_is_topped_up_a_few_pages_then_waits_for_the_user() {
-        let (mut app, loads) = connected();
-        let mut request_page = loads.iter().find_map(|load| match load {
-            Command::LoadIssues { request, page, .. } => Some((*request, *page)),
-            _ => None,
-        });
-        // Every page comes back with all of its rows taken out.
-        let mut pages = 0;
-        while let Some((request, page_number)) = request_page {
-            pages += 1;
-            let commands = app.on_event(Event::Issues {
-                request,
-                page: page_number,
-                result: Ok(page(vec![], 100)),
-            });
-            request_page = commands.iter().find_map(|load| match load {
-                Command::LoadIssues { request, page, .. } => Some((*request, *page)),
-                _ => None,
-            });
-        }
-        assert_eq!(pages, 1 + usize::from(MOST_FILLS));
-
-        // Moving down the list asks for more.
-        choose(&mut app, HomeItem::ReviewIssues);
-        let commands = app.on_key(key(KeyCode::Down));
-        assert!(matches!(
-            &commands[..],
-            [Command::LoadIssues { page, .. }] if usize::from(*page) == pages + 1
-        ));
-    }
-
-    #[test]
     fn waiting_for_a_fix_stops_after_five_minutes_of_asking() {
         let mut app = app_with_open_issue(serde_json::json!({"status": "generating"}));
         let id = app.focus().unwrap();
@@ -3927,11 +3858,14 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let more = app.on_event(Event::Issues {
+        app.on_event(Event::Issues {
             request,
             page: 1,
             result: Ok(page(vec![issue("i1", "HI", no_fix())], 3)),
         });
+        // Near the end of what is loaded, moving asks for the next page.
+        choose(&mut app, HomeItem::ReviewIssues);
+        let more = app.on_key(key(KeyCode::Down));
         assert!(matches!(&more[..], [Command::LoadIssues { page: 2, .. }]));
         let again = app.on_event(Event::Issues {
             request,
