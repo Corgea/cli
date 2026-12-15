@@ -9,6 +9,7 @@ pub fn run(
     summary: &bool,
     fix_explanation: &bool,
     fix_diff: &bool,
+    include_reachability: bool,
     id: &String,
 ) {
     fn print_section(title: &str, value: impl ToString) {
@@ -18,7 +19,8 @@ pub fn run(
     println!();
     if *issues {
         let show_everything = !*summary && !*fix_explanation && !*fix_diff;
-        let issue_details = match utils::api::get_issue(&config.get_url(), id) {
+        let issue_details = match utils::api::get_issue(&config.get_url(), id, include_reachability)
+        {
             Ok(issue) => issue,
             Err(e) => {
                 log::error!(
@@ -77,6 +79,9 @@ pub fn run(
                     println!("  {:<13}: {}", key, value);
                 }
                 println!("-------------------------");
+            }
+            if include_reachability {
+                print_reachability(issue_details.issue.reachability.as_ref());
             }
         }
         if let Some(ref details) = issue_details.issue.details {
@@ -158,4 +163,51 @@ pub fn run(
             print_section("Total Issues", total_issues);
         };
     }
+}
+
+/// The reachability block of `inspect --issue --include-reachability`: whether
+/// an endpoint reaches the issue, how many do, and which.
+fn print_reachability(reachability: Option<&serde_json::Value>) {
+    let Some(reachability) = reachability else {
+        println!("{:<15}: N/A", "Reachable");
+        println!("-------------------------");
+        return;
+    };
+    let is_reachable = reachability
+        .get("is_reachable")
+        .and_then(|value| value.as_bool());
+    let endpoints = reachability
+        .get("endpoints")
+        .and_then(|value| value.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    println!(
+        "{:<15}: {}",
+        "Reachable",
+        is_reachable.map_or("N/A".to_string(), |value| value.to_string())
+    );
+    println!("-------------------------");
+    println!("{:<15}: {}", "Endpoint Count", endpoints.len());
+    println!("-------------------------");
+    if endpoints.is_empty() {
+        return;
+    }
+    println!("Endpoints:");
+    for endpoint in endpoints {
+        let text = |field: &str| endpoint.get(field).and_then(|value| value.as_str());
+        let mut line = format!(
+            "  {} {}",
+            text("method").unwrap_or("?"),
+            text("path").unwrap_or("?")
+        );
+        if let Some(file_path) = text("file_path") {
+            line.push_str(&format!(" ({file_path}"));
+            if let Some(line_number) = endpoint.get("line_number").and_then(|v| v.as_u64()) {
+                line.push_str(&format!(":{line_number}"));
+            }
+            line.push(')');
+        }
+        println!("{line}");
+    }
+    println!("-------------------------");
 }

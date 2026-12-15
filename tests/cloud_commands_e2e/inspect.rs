@@ -212,3 +212,79 @@ fn inspect_issue_exits_one_on_invalid_contract() {
     assert!(stderr.contains(issue_id), "{context}");
     assert!(stderr.contains("Failed to parse response"), "{context}");
 }
+
+fn inspect_issue_with_reachability(args: &[&str]) -> (std::process::Output, String) {
+    let project = TempDir::new().expect("create inspect project");
+    let issue_id = "inspect-reachable-issue";
+    let issue_path = format!("/api/v1/issue/{issue_id}");
+    let mut issue = regular_issue(issue_id, "inspect-scan-123", "inspect-project", "HI");
+    issue["reachability"] = json!({
+        "is_reachable": true,
+        "endpoints": [
+            {
+                "path": "/api/users",
+                "method": "POST",
+                "file_path": "src/views.py",
+                "line_number": 12,
+                "pathways": []
+            },
+            {
+                "path": "/api/orders",
+                "method": "GET",
+                "file_path": "src/orders.py",
+                "line_number": 40,
+                "pathways": []
+            }
+        ]
+    });
+    let api = ApiStub::start(vec![
+        verify_request(),
+        expected_request(
+            "inspect issue with reachability",
+            move |request| {
+                assert_authenticated_request(request, Method::GET, &issue_path)?;
+                assert_query(request, "include_metadata", "true")?;
+                assert_query(request, "include_reachability", "true")
+            },
+            json_response(json!({"status": "ok", "issue": issue})),
+        ),
+    ]);
+    let (mut command, _home) = cloud_command(&api, project.path());
+    command
+        .args(["inspect", "--issue", "--include-reachability"])
+        .args(args)
+        .arg(issue_id);
+
+    let output = run_with_timeout(command, &api);
+    let transcript = api.assert_finished();
+    let context = output_context(&output, &transcript);
+    assert_eq!(output.status.code(), Some(0), "{context}");
+    (output, transcript)
+}
+
+#[test]
+fn inspect_issue_include_reachability_json_passes_the_object_through() {
+    let (output, transcript) = inspect_issue_with_reachability(&["--json"]);
+    let body = parse_output_json(&output, &transcript);
+    assert_eq!(body["issue"]["reachability"]["is_reachable"], true);
+    assert_eq!(
+        body["issue"]["reachability"]["endpoints"][1]["path"],
+        "/api/orders"
+    );
+}
+
+#[test]
+fn inspect_issue_include_reachability_summary_lists_the_endpoints() {
+    let (output, _transcript) = inspect_issue_with_reachability(&["--summary"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Reachable      : true"), "stdout: {stdout}");
+    assert!(stdout.contains("Endpoint Count : 2"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("POST /api/users (src/views.py:12)"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("GET /api/orders (src/orders.py:40)"),
+        "stdout: {stdout}"
+    );
+}

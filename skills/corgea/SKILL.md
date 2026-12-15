@@ -158,6 +158,8 @@ for blocking rules to be evaluated, and exit 1 if that runs out; override with
 corgea ls                                      # List scans
 corgea ls --issues --scan-id SCAN_ID           # Issues for a scan
 corgea ls --sca-issues                         # SCA (dependency) issues
+corgea ls --issues --scan-id SCAN_ID --include-reachability  # Adds Reachable and Endpoints columns
+corgea ls --sca-issues --include-reachability  # Adds a Reachability status column
 corgea ls --code-quality                       # Code quality issues
 corgea ls --issues --page 2 --page-size 10     # Pagination
 corgea ls --issues --scan-id SCAN_ID --json    # JSON output
@@ -169,6 +171,7 @@ corgea ls --issues --scan-id SCAN_ID --json    # JSON output
 | `--sca-issues` | `-c` | List SCA issues |
 | `--code-quality` | `-q` | List code quality issues (alias `--quality`) |
 | `--scan-id` | `-s` | Filter to a scan |
+| `--include-reachability` | | With `--issues` or `--sca-issues`: add reachability columns; in `--json` each issue gains a `reachability` object |
 | `--page` | `-p` | Page number |
 | `--page-size` | | Items per page |
 | `--json` | | JSON output |
@@ -182,6 +185,7 @@ corgea inspect --issue --summary ISSUE_ID      # Summary only
 corgea inspect --issue --fix ISSUE_ID          # Fix explanation only
 corgea inspect --issue --diff ISSUE_ID         # Diff only
 corgea inspect --issue --json ISSUE_ID         # JSON output
+corgea inspect --issue --include-reachability ISSUE_ID  # Adds whether it is reachable and from which endpoints
 ```
 
 Issue summaries include a "Scanner Metadata" section when the originating scanner reported identifiers (for Fortify: `instance_id`, `class_id`, `kingdom`, `category`, `analyzer`, `build_id`). With `--json` they appear under `issue.metadata` (the issue's scanner identifiers) and `issue.scanner_metadata` (the fix analysis copy).

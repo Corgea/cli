@@ -1001,6 +1001,7 @@ pub fn get_all_issues(
             Some(30),
             scan_id.clone(),
             false_positives == FalsePositives::Include,
+            false,
         ) {
             Ok(response) => response,
             Err(e) => return Err(format!("Failed to get scan issues: {}", e).into()),
@@ -1032,6 +1033,7 @@ pub fn get_scan_issues(
     page_size: Option<u16>,
     scan_id: Option<String>,
     show_false_positives: bool,
+    include_reachability: bool,
 ) -> Result<ProjectIssuesResponse, Box<dyn std::error::Error>> {
     // Project names can contain `&`/`?`/`#`, so use `query`, not `format!`.
     let (url, mut query_params) = match scan_id {
@@ -1050,6 +1052,9 @@ pub fn get_scan_issues(
     query_params.push(("page_size", page_size.unwrap_or(30).to_string()));
     if show_false_positives {
         query_params.push(("show_false_positives", "true".to_string()));
+    }
+    if include_reachability {
+        query_params.push(("include_reachability", "true".to_string()));
     }
     let client = http_client();
 
@@ -1349,8 +1354,15 @@ pub fn get_scan_report(
     }
 }
 
-pub fn get_issue(url: &str, issue: &str) -> Result<FullIssueResponse, Box<dyn std::error::Error>> {
-    let url = format!("{}{}/issue/{}?include_metadata=true", url, API_BASE, issue);
+pub fn get_issue(
+    url: &str,
+    issue: &str,
+    include_reachability: bool,
+) -> Result<FullIssueResponse, Box<dyn std::error::Error>> {
+    let mut url = format!("{}{}/issue/{}?include_metadata=true", url, API_BASE, issue);
+    if include_reachability {
+        url.push_str("&include_reachability=true");
+    }
     let client = http_client();
     debug(&format!("Sending request to URL: {}", url));
     let response = match client.get(&url).send() {
@@ -2308,6 +2320,7 @@ pub fn get_sca_issues(
     page_size: Option<u16>,
     scan_id: Option<String>,
     project: Option<&str>,
+    include_reachability: bool,
 ) -> Result<SCAIssuesResponse, Box<dyn std::error::Error>> {
     let client = http_client();
     let mut query_params = vec![];
@@ -2321,6 +2334,9 @@ pub fn get_sca_issues(
     // reads `project`); the scan route already keys off the scan.
     if let Some(project) = project {
         query_params.push(("project", project.to_string()));
+    }
+    if include_reachability {
+        query_params.push(("include_reachability", "true".to_string()));
     }
 
     let endpoint = if let Some(scan_id) = scan_id {
@@ -2393,6 +2409,7 @@ pub fn get_all_sca_issues(
             Some(30),
             scan_id.clone(),
             None,
+            false,
         ) {
             Ok(response) => response,
             Err(e) => return Err(format!("Failed to get SCA issues: {}", e).into()),
@@ -2576,6 +2593,12 @@ pub struct Issue {
     /// is fetched with `include_metadata=true`.
     #[serde(default, skip_serializing)]
     pub metadata: Option<serde_json::Map<String, Value>>,
+    /// Sent only when the request carried `include_reachability=true`. A
+    /// listing gives `is_reachable` and `endpoint_count`; a single issue gives
+    /// `is_reachable` and the `endpoints` with their call pathways. Kept as
+    /// the server sent it so JSON output passes it through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachability: Option<Value>,
 }
 
 impl Issue {
@@ -2613,6 +2636,8 @@ pub struct IssueWithBlockingRules {
     pub details: Option<Details>,
     pub auto_triage: AutoTriage,
     pub auto_fix_suggestion: Option<AutoFixSuggestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachability: Option<Value>,
     pub blocked: bool,
     pub blocking_rules: Option<Vec<String>>,
 }
@@ -2820,6 +2845,10 @@ pub struct SCAIssue {
     pub status: Option<Option<String>>,
     pub package: SCAPackage,
     pub location: SCALocation,
+    /// `status` and `description` of the dependency's reachability, sent only
+    /// when the request carried `include_reachability=true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachability: Option<Value>,
 }
 
 /// Wraps a field that is in the payload, `null` included, so an absent key
