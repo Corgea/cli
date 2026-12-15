@@ -172,7 +172,7 @@ corgea ls --issues --scan-id SCAN_ID --json    # JSON output
 | `--code-quality` | `-q` | List code quality issues (alias `--quality`) |
 | `--scan-id` | `-s` | Filter to a scan |
 | `--branch` | | Scans of this branch only (exact name; scan listing only) |
-| `--scan-type` | | `full` or `partial` scans only (scan listing only) |
+| `--scan-type` | | `full` or `partial` scans only (scan listing only). Partial means the scan covered a list of files, such as a pull request scan. Not the `--scan-type` of `corgea scan`: a `corgea scan --scan-type secrets` run covers the whole project and is listed as full |
 | `--page` | `-p` | Page number |
 | `--page-size` | | Items per page |
 | `--json` | | JSON output |

@@ -340,7 +340,7 @@ enum Commands {
             value_enum,
             value_name = "TYPE",
             conflicts_with_all = ["issues", "sca_issues", "code_quality", "scan_id"],
-            help = "List only full scans or only partial scans (scans of a list of files)."
+            help = "List only full scans or only partial scans. A partial scan is one that covered a list of files, such as a pull request scan. This is not the --scan-type of corgea scan: a scan limited to some scan types, such as secrets, still covers the whole project and is listed as full."
         )]
         list_scan_type: Option<utils::api::ScanTypeFilter>,
 

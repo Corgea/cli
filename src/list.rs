@@ -377,9 +377,11 @@ pub fn run(config: &Config, args: ListArgs) {
         // caller's own exact name is the better authority.
         if scans.is_empty() && !resolved.confirmed && selector.name.is_none() {
             // With --branch or --scan-type the empty page may only mean the
-            // filter matched nothing, so the project is asked for any scan at
-            // all before it is called missing.
-            let filtered = branch.is_some() || scan_type.is_some();
+            // filter matched nothing, and a page past the first may only be
+            // past the end, so the project is asked for any scan at all
+            // before it is called missing.
+            let filtered =
+                branch.is_some() || scan_type.is_some() || page.is_some_and(|page| page > 1);
             let has_scans_outside_the_filter = filtered
                 && match utils::api::query_scan_list(
                     &config.get_url(),

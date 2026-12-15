@@ -637,3 +637,53 @@ fn list_empty_later_page_names_the_page() {
     assert!(stdout.contains("Page 2 has no scans."), "stdout: {stdout}");
     assert!(!stdout.contains("has no full scans"), "stdout: {stdout}");
 }
+
+/// `/scans` with one scan on page 1 and nothing on any later page.
+fn spawn_stub_with_one_page_of_scans(projects: String, first_page: String) -> (String, Hits) {
+    let routes = Routes {
+        projects: Some(projects),
+        ..Default::default()
+    };
+    common::spawn_recording_http_stub(move |path| {
+        if !path.starts_with("/api/v1/scans?") {
+            routes.answer(path)
+        } else if path.contains("page=1&") {
+            ("200 OK", first_page.clone())
+        } else {
+            (
+                "200 OK",
+                r#"{"status":"ok","page":2,"total_pages":1,"scans":[]}"#.to_string(),
+            )
+        }
+    })
+}
+
+#[test]
+fn list_page_past_the_end_of_an_unconfirmed_project_names_the_page() {
+    // No filter: the repo lookup found nothing, page 2 is empty, but the
+    // project has a scan on page 1, so it is not missing.
+    let (url, _hits) = spawn_stub_with_one_page_of_scans(projects_empty(), scans_one(CANON));
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--page", "2"], &url, &repo);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("Page 2 has no scans."), "stdout: {stdout}");
+}
+
+#[test]
+fn list_page_past_the_end_of_a_project_that_was_not_found_exits_one() {
+    let (url, _hits) = spawn_stub_with_one_page_of_scans(projects_empty(), scans_empty());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--page", "2"], &url, &repo);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr.contains("No Corgea project found"),
+        "stderr: {stderr}"
+    );
+}
