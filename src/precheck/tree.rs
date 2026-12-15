@@ -411,8 +411,7 @@ fn resolve_pip_tree(
     if !output.status.success() {
         // Probed only here, so pip 22.2 and later never pay for it. An
         // unknown version counts as new: the dry-run error stands.
-        if let Some(version) = pip_version(&resolved).filter(|v| *v < (22, 2)) {
-            let (major, minor) = version;
+        if let Some((major, minor)) = pip_version(&resolved).filter(|v| *v < (22, 2)) {
             return resolve_pip_tree_by_download(&resolved, install_args, parsed)
                 .map_err(|reason| format!("pip {major}.{minor} has no --dry-run; {reason}"));
         }
@@ -431,7 +430,9 @@ const WHEEL_METADATA_MAX_BYTES: u64 = 4 * 1024 * 1024;
 fn pip_version(pip: &std::path::Path) -> Option<(u32, u32)> {
     let mut cmd = Command::new(pip);
     cmd.arg("--version");
-    let output = run_bounded(cmd, PIP_PROBE_TIMEOUT).ok()?;
+    let output = run_bounded(cmd, PIP_PROBE_TIMEOUT)
+        .ok()
+        .filter(|o| o.status.success())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let version = stdout.strip_prefix("pip ")?.split_whitespace().next()?;
     let mut parts = version.split('.').map(str::parse);
@@ -505,15 +506,29 @@ fn resolve_pip_tree_by_download(
     }
     // pip config's `[install]` and `[download]` sections each reach only one
     // run, and a constraint or requirement file named there or in `PIP_*` is
-    // one the scan above did not read.
+    // one the scan above did not read. `pip config list` takes its own
+    // `isolated`, `user`, `site`, `global` and `quiet` options from the
+    // environment or a config file, and any of them would hide keys that
+    // `pip download` reads; the environment outranks every file.
     let mut config = Command::new(pip);
-    config.args(["config", "list"]);
+    config.args(["config", "list"]).envs(
+        [
+            "PIP_ISOLATED",
+            "PIP_USER",
+            "PIP_SITE",
+            "PIP_GLOBAL",
+            "PIP_QUIET",
+        ]
+        .map(|k| (k, "0")),
+    );
     let config = run_bounded(config, PIP_PROBE_TIMEOUT)
         .ok()
         .filter(|o| o.status.success())
         .ok_or("pip config list failed")?;
     let listing = String::from_utf8_lossy(&config.stdout);
-    let keys: Vec<_> = (listing.lines().filter_map(|l| Some(l.split_once('=')?.0)))
+    let keys: Vec<_> = listing
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
         .filter(|k| {
             k.starts_with("install.")
                 || k.starts_with("download.")
@@ -572,7 +587,8 @@ fn wheel_name_version(
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
     let mut archive = zip::ZipArchive::new(std::fs::File::open(wheel)?)?;
     let names = archive.file_names().collect::<Result<Vec<_>, _>>()?;
-    let entries: Vec<String> = (names.iter())
+    let entries: Vec<String> = names
+        .iter()
         .filter(|n| {
             n.split_once('/')
                 .is_some_and(|(dir, rest)| dir.ends_with(".dist-info") && rest == "METADATA")
@@ -583,7 +599,8 @@ fn wheel_name_version(
         return Err(format!("{} top-level .dist-info/METADATA entries", entries.len()).into());
     };
     let mut text = String::new();
-    (archive.by_name(entry)?)
+    archive
+        .by_name(entry)?
         .take(WHEEL_METADATA_MAX_BYTES + 1)
         .read_to_string(&mut text)?;
     if text.len() as u64 > WHEEL_METADATA_MAX_BYTES {
@@ -591,7 +608,8 @@ fn wheel_name_version(
     }
     // Headers end at the first blank line, so the description cannot supply them.
     let header = |key: &str| {
-        (text.lines().take_while(|line| !line.trim().is_empty()))
+        text.lines()
+            .take_while(|line| !line.trim().is_empty())
             .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -1232,8 +1250,14 @@ mod tests {
     #[test]
     fn download_args_take_known_flags_and_plain_names_only() {
         #[rustfmt::skip]
-        let rows: [(&str, Result<&str, &str>); 9] = [
+        let rows: [(&str, Result<&str, &str>); 15] = [
             ("pkg==1.0 -r r.txt -c c.txt --pre --no-index", Ok("pkg==1.0 -r r.txt -c c.txt --pre --no-index")),
+            ("backports.zipfile", Ok("backports.zipfile")),
+            ("evil==1.0.tar.gz", Err("`evil==1.0.tar.gz`")),
+            ("pkg>=1.zip", Err("`pkg>=1.zip`")),
+            ("pkg===1.0.tar", Err("`pkg===1.0.tar`")),
+            ("pkg[x]==1.0.tgz", Err("`pkg[x]==1.0.tgz`")),
+            ("pkg==1.0+x.tar.gz", Err("`pkg==1.0+x.tar.gz`")),
             ("-i https://x --extra-index-url=https://y -f ./w", Ok("-i https://x --extra-index-url=https://y -f ./w")),
             ("--user -U --upgrade -t t --target=t --no-cache-dir pkg[x]>=1", Ok("--no-cache-dir pkg[x]>=1")),
             // `-i` takes `-t` as its value, so the path is a requirement.
@@ -1256,6 +1280,42 @@ mod tests {
                 Err(needle) => assert!(
                     got.as_ref().is_err_and(|e| e.contains(needle)),
                     "{args:?} -> {got:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_name_version_reads_the_one_top_level_metadata_header() {
+        use std::io::Write;
+        // (path, body) of each wheel entry.
+        type Entries = &'static [(&'static str, &'static str)];
+        const META: &str = "a-1.dist-info/METADATA";
+        #[rustfmt::skip]
+        let rows: [(Entries, Result<&str, &str>); 4] = [
+            (&[(META, "Name: A\nVersion: 1.0\n\nName: x\n"), ("a/_vendor/b-2.dist-info/METADATA", "Name: b\nVersion: 2\n")], Ok("A 1.0")),
+            (&[(META, "Name: a\nVersion: 1\n"), ("b-1.dist-info/METADATA", "Name: b\nVersion: 1\n")], Err("2 top-level")),
+            (&[(META, "Version: 1\n\nName: a\n")], Err("no Name: header")),
+            (&[(META, "Name: a\n")], Err("no Version: header")),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a-1-py3-none-any.whl");
+        for (entries, want) in rows {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("create"));
+            for (name, body) in entries {
+                zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                    .expect("start entry");
+                zip.write_all(body.as_bytes()).expect("write entry");
+            }
+            zip.finish().expect("finish wheel");
+            let got = wheel_name_version(&path)
+                .map(|(name, version)| format!("{name} {version}"))
+                .map_err(|e| e.to_string());
+            match want {
+                Ok(want) => assert_eq!(got.as_deref(), Ok(want)),
+                Err(needle) => assert!(
+                    got.as_ref().is_err_and(|e| e.contains(needle)),
+                    "{entries:?} -> {got:?}"
                 ),
             }
         }

@@ -65,8 +65,8 @@ fn alternate_pypi_spelling_hits_canonical_verdict() {
         ),
         _ => ("404 Not Found", common::NOT_FOUND_JSON.to_string()),
     });
-    // Like `pip_harness` (public mode): the tree dry-run exits 2 (old pip,
-    // no --report), so the block is the named verdict's doing and a
+    // Like `pip_harness` (public mode): the tree dry-run of a pip 22.2 or
+    // later exits 2, so the block is the named verdict's doing and a
     // recorded argv would mean the real install ran.
     let mut h = common::GateHarness::new()
         .fake_tree_pm("pip", common::RESOLUTION_FAILS, 0)
