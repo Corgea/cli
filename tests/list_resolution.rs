@@ -417,6 +417,293 @@ fn list_issues_with_scan_id_skips_project_resolution() {
     );
 }
 
+// --- --projects --------------------------------------------------------------
+
+fn projects_page() -> String {
+    r#"{"status":"ok","projects":[{"id":7,"name":"API service","description":null,"repo_url":"https://github.com/acme/api.git","tags":["team-a"],"created_at":"2026-01-01T00:00:00Z"},{"id":8,"name":"local-only","description":null,"repo_url":null,"tags":[],"created_at":"2026-01-02T00:00:00Z"}],"page":1,"total_pages":1,"total_projects":2}"#.to_string()
+}
+
+fn spawn_projects_stub(projects: String) -> (String, Hits) {
+    common::spawn_resolution_stub(Routes {
+        projects: Some(projects),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn list_projects_shows_name_and_short_repo() {
+    let (url, hits) = spawn_projects_stub(projects_page());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects"], &url, &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("Project"), "stdout: {stdout}");
+    // The name and the repo differ, so each cell is proven on its own.
+    assert!(stdout.contains("API service"), "stdout: {stdout}");
+    assert!(stdout.contains("acme/api"), "stdout: {stdout}");
+    assert!(!stdout.contains("api.git"), "stdout: {stdout}");
+    assert!(stdout.contains("local-only"), "stdout: {stdout}");
+    assert!(stdout.contains("N/A"), "stdout: {stdout}");
+    let hits = hits.lock().unwrap();
+    assert!(
+        hits.iter().any(|h| h.starts_with("/api/v1/projects?")),
+        "hits: {hits:?}"
+    );
+    assert!(
+        !hits.iter().any(|h| h.contains("repo_url=")),
+        "an unfiltered listing must not send repo_url; hits: {hits:?}"
+    );
+    assert!(
+        !hits.iter().any(|h| h.starts_with("/api/v1/scans")),
+        "hits: {hits:?}"
+    );
+}
+
+#[test]
+fn list_projects_repo_filter_sends_the_repo_path() {
+    // A full remote is cut down to its path, without host, `.git` or credential.
+    for repo in [
+        "acme/api",
+        "https://user:secret@github.com/Acme/API.git",
+        "git@github.com:acme/api.git",
+    ] {
+        let (url, hits) = spawn_projects_stub(projects_page());
+        let (_tmp, dir) = temp_plain_dir("whatever");
+        let out = run_list(&["--projects", "--repo", repo], &url, &dir);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let hits = hits.lock().unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.starts_with("/api/v1/projects?") && h.contains("repo_url=acme%2Fapi")),
+            "repo {repo}; hits: {hits:?}"
+        );
+        assert!(!hits.iter().any(|h| h.contains("secret")), "hits: {hits:?}");
+    }
+}
+
+#[test]
+fn list_projects_refuses_a_url_it_cannot_cut_down_to_a_path() {
+    // No org segment, so no path can be read from it; it must not be sent
+    // whole, since it carries a credential.
+    let (url, hits) = spawn_projects_stub(projects_page());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(
+        &[
+            "--projects",
+            "--repo",
+            "https://user:secret@git.example/api.git",
+        ],
+        &url,
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("No org/repo path found in --repo"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hits = hits.lock().unwrap();
+    assert!(
+        !hits.iter().any(|h| h.starts_with("/api/v1/projects")),
+        "hits: {hits:?}"
+    );
+}
+
+#[test]
+fn list_projects_json_is_the_api_response() {
+    let (url, _hits) = spawn_projects_stub(projects_page());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects", "--json"], &url, &dir);
+    assert_eq!(out.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout must be JSON");
+    let expected: serde_json::Value = serde_json::from_str(&projects_page()).unwrap();
+    assert_eq!(body, expected);
+}
+
+#[test]
+fn list_projects_sends_the_page_and_page_size() {
+    let (url, hits) = spawn_projects_stub(projects_page());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(
+        &["--projects", "--page", "2", "--page-size", "5"],
+        &url,
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let hits = hits.lock().unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.contains("page=2") && h.contains("page_size=5")),
+        "hits: {hits:?}"
+    );
+}
+
+#[test]
+fn list_projects_with_none_says_so_and_exits_zero() {
+    let (url, _hits) = spawn_projects_stub(projects_empty());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects", "--repo", "acme/none"], &url, &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        stdout.contains("No projects found with 'acme/none' in the repository URL."),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn list_projects_on_a_server_without_the_endpoint_exits_one() {
+    let (url, _hits) = common::spawn_resolution_stub(Routes::default());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects"], &url, &dir);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("does not offer the project listing"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn list_projects_conflicts_with_the_other_listings() {
+    let (url, _hits) = spawn_projects_stub(projects_page());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    for other in [
+        &["--issues"][..],
+        &["--sca-issues"],
+        &["--code-quality"],
+        &["--scan-id", "x"],
+        &["--branch", "x"],
+        &["--scan-type", "full"],
+        &["--project-name", "x"],
+    ] {
+        let mut args = vec!["--projects"];
+        args.extend_from_slice(other);
+        let out = run_list(&args, &url, &dir);
+        assert_eq!(out.status.code(), Some(2), "{other:?}");
+    }
+}
+
+#[test]
+fn list_branch_is_sent_to_the_scan_list() {
+    let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--branch", "release/1.2"], &url, &repo);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hits = hits.lock().unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.starts_with("/api/v1/scans?") && h.contains("branch=release%2F1.2")),
+        "hits: {hits:?}"
+    );
+}
+
+#[test]
+fn list_without_branch_sends_no_branch_filter() {
+    let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&[], &url, &repo);
+    assert_eq!(out.status.code(), Some(0));
+    let hits = hits.lock().unwrap();
+    assert!(
+        !hits.iter().any(|h| h.contains("branch=")),
+        "hits: {hits:?}"
+    );
+}
+
+#[test]
+fn list_branch_is_rejected_with_issue_listings() {
+    let (url, _hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--issues", "--branch", "main"], &url, &repo);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn list_projects_empty_later_page_names_the_page() {
+    let (url, _hits) = spawn_projects_stub(
+        r#"{"status":"ok","projects":[],"page":2,"total_pages":1,"total_projects":2}"#.to_string(),
+    );
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects", "--page", "2"], &url, &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        stdout.contains("Page 2 has no projects."),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("No projects found"), "stdout: {stdout}");
+}
+
+#[test]
+fn list_projects_server_error_is_not_reported_as_a_missing_endpoint() {
+    let (url, _hits) = common::spawn_recording_http_stub(|path| {
+        if path.starts_with("/api/v1/projects?") {
+            ("500 Internal Server Error", "{}".to_string())
+        } else {
+            Routes::default().answer(path)
+        }
+    });
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects"], &url, &dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr.contains("Unable to fetch projects"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("does not offer"), "stderr: {stderr}");
+}
+
+#[test]
+fn list_projects_answer_without_a_project_list_is_an_error() {
+    let (url, _hits) = spawn_projects_stub(r#"{"status":"error","message":"boom"}"#.to_string());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    for args in [&["--projects"][..], &["--projects", "--json"]] {
+        let out = run_list(args, &url, &dir);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "stdout: {stdout}");
+        assert!(!stdout.contains("No projects found"), "stdout: {stdout}");
+    }
+}
+
+#[test]
+fn list_repo_refuses_a_url_it_cannot_cut_down_to_a_path() {
+    // The same check as --projects: the scan listing must not send the URL,
+    // credential included, as a repo path or a project name either.
+    let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(
+        &["--repo", "https://user:secret@git.example/api.git"],
+        &url,
+        &dir,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr.contains("No org/repo path found in --repo"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("secret"), "stderr: {stderr}");
+    let hits = hits.lock().unwrap();
+    assert!(!hits.iter().any(|h| h.contains("secret")), "hits: {hits:?}");
+}
+
 // --- --include-reachability ------------------------------------------------
 
 /// A scan's issue page whose one issue carries the listing's reachability.
@@ -584,6 +871,23 @@ fn list_include_reachability_needs_an_issue_listing() {
 }
 
 #[test]
+fn list_projects_json_leaves_out_a_credential_stored_in_a_repo_url() {
+    let (url, _hits) = spawn_projects_stub(
+        r#"{"status":"ok","projects":[{"id":7,"name":"api","repo_url":"https://user:secret@github.com/acme/api"}],"page":1,"total_pages":1,"total_projects":1}"#.to_string(),
+    );
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects", "--json"], &url, &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!stdout.contains("secret"), "stdout: {stdout}");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout must be JSON");
+    assert_eq!(
+        body["projects"][0]["repo_url"],
+        "https://github.com/acme/api"
+    );
+}
+
+#[test]
 fn list_scan_type_is_sent_to_the_scan_list() {
     for scan_type in ["full", "partial"] {
         let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
@@ -626,48 +930,6 @@ fn list_scan_type_rejects_unknown_values_and_issue_listings() {
     let out = run_list(&["--issues", "--scan-type", "full"], &url, &repo);
     assert_eq!(out.status.code(), Some(2));
 }
-
-#[test]
-fn list_branch_is_sent_to_the_scan_list() {
-    let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
-    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
-    let out = run_list(&["--branch", "release/1.2"], &url, &repo);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let hits = hits.lock().unwrap();
-    assert!(
-        hits.iter()
-            .any(|h| h.starts_with("/api/v1/scans?") && h.contains("branch=release%2F1.2")),
-        "hits: {hits:?}"
-    );
-}
-
-#[test]
-fn list_without_branch_sends_no_branch_filter() {
-    let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
-    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
-    let out = run_list(&[], &url, &repo);
-    assert_eq!(out.status.code(), Some(0));
-    let hits = hits.lock().unwrap();
-    assert!(
-        !hits.iter().any(|h| h.contains("branch=")),
-        "hits: {hits:?}"
-    );
-}
-
-#[test]
-fn list_branch_is_rejected_with_issue_listings() {
-    let (url, _hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
-    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
-    let out = run_list(&["--issues", "--branch", "main"], &url, &repo);
-    assert_eq!(out.status.code(), Some(2));
-}
-
-// --- an empty filtered scan list ---------------------------------------------
 
 /// `/scans` that has one scan, which no `branch` or `scan_type` filter matches.
 fn spawn_stub_with_scans_only_outside_the_filter(projects: String) -> (String, Hits) {
