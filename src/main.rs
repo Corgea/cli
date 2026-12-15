@@ -326,6 +326,15 @@ enum Commands {
         #[arg(short, long, help = "Specify the scan id to list issues for.")]
         scan_id: Option<String>,
 
+        #[arg(
+            long = "scan-type",
+            value_enum,
+            value_name = "TYPE",
+            conflicts_with_all = ["issues", "sca_issues", "code_quality", "scan_id"],
+            help = "List only full scans or only partial scans (scans of a list of files)."
+        )]
+        list_scan_type: Option<utils::api::ScanTypeFilter>,
+
         #[arg(short, long, value_parser = clap::value_parser!(u16))]
         page: Option<u16>,
 
@@ -1109,6 +1118,7 @@ fn main() {
             page,
             page_size,
             scan_id,
+            list_scan_type,
             sca_issues,
             code_quality,
             project_name,
@@ -1141,6 +1151,7 @@ fn main() {
                     page: *page,
                     page_size: *page_size,
                     scan_id: scan_id.clone(),
+                    scan_type: *list_scan_type,
                     selector: utils::api::ProjectSelector {
                         name: project_naming::resolve(project_name.clone(), *project_naming_mode),
                         repo: repo.clone(),

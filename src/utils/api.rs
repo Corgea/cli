@@ -1459,11 +1459,29 @@ pub fn get_skill(
     Ok(Some(skill_response))
 }
 
+/// The `scan_type` filter of `GET /scans`: a partial scan covered a list of
+/// files, a full scan the whole project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ScanTypeFilter {
+    Full,
+    Partial,
+}
+
+impl ScanTypeFilter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScanTypeFilter::Full => "full",
+            ScanTypeFilter::Partial => "partial",
+        }
+    }
+}
+
 pub fn query_scan_list(
     url: &str,
     project: Option<&str>,
     page: Option<u16>,
     page_size: Option<u16>,
+    scan_type: Option<ScanTypeFilter>,
 ) -> Result<ScansResponse, Box<dyn Error>> {
     let page = page.unwrap_or(1);
     let mut query_params = vec![
@@ -1472,6 +1490,9 @@ pub fn query_scan_list(
     ];
     if let Some(project) = project {
         query_params.push(("project", project.to_string()));
+    }
+    if let Some(scan_type) = scan_type {
+        query_params.push(("scan_type", scan_type.as_str().to_string()));
     }
     request_scan_list(url, query_params)
 }

@@ -416,3 +416,64 @@ fn list_issues_with_scan_id_skips_project_resolution() {
         "list must not send enforce; hits: {hits:?}"
     );
 }
+
+#[test]
+fn list_scan_type_is_sent_to_the_scan_list() {
+    for scan_type in ["full", "partial"] {
+        let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+        let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+        let out = run_list(&["--scan-type", scan_type], &url, &repo);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let hits = hits.lock().unwrap();
+        assert!(
+            hits.iter().any(|h| h.starts_with("/api/v1/scans?")
+                && h.contains(&format!("scan_type={scan_type}"))),
+            "hits: {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn list_without_scan_type_sends_no_scan_type_filter() {
+    let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&[], &url, &repo);
+    assert_eq!(out.status.code(), Some(0));
+    let hits = hits.lock().unwrap();
+    assert!(
+        !hits.iter().any(|h| h.contains("scan_type=")),
+        "hits: {hits:?}"
+    );
+}
+
+#[test]
+fn list_scan_type_with_no_scans_names_the_type_and_exits_zero() {
+    // An unconfirmed project with an empty page is a miss without
+    // --scan-type; with it the empty page only says there are none of that kind.
+    let (url, _hits) = spawn_stub(projects_empty(), scans_empty(), issues_miss());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--scan-type", "partial"], &url, &repo);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("has no partial scans"), "stdout: {stdout}");
+}
+
+#[test]
+fn list_scan_type_rejects_unknown_values_and_issue_listings() {
+    let (url, _hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--scan-type", "incremental"], &url, &repo);
+    assert_eq!(out.status.code(), Some(2));
+    let out = run_list(&["--issues", "--scan-type", "full"], &url, &repo);
+    assert_eq!(out.status.code(), Some(2));
+}
