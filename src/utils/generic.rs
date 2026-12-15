@@ -646,6 +646,44 @@ pub fn extract_repo_path(url: &str) -> Option<String> {
     Some(split_remote(url)?[1..].join("/").to_lowercase())
 }
 
+/// The repository a `--repo` value names.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RepoArg {
+    /// What a `repo_url` query takes: the path after the host for a remote,
+    /// the value itself for a bare `org/repo`.
+    pub path: String,
+    /// The remote's host. None for a bare `org/repo`.
+    pub host: Option<String>,
+}
+
+/// Read a `--repo` value, a remote URL or a bare `org/repo`.
+///
+/// A value shaped like a URL that no path can be read from is refused, not
+/// passed on as a path: it would go into a query whole, with any credential
+/// it carries. The error does not repeat the value for the same reason.
+pub fn parse_repo_arg(value: &str) -> Result<RepoArg, String> {
+    let value = value.trim();
+    if let Some(path) = extract_repo_path(value) {
+        return Ok(RepoArg {
+            path,
+            host: extract_repo_host(value),
+        });
+    }
+    let looks_like_a_remote = value.contains("://") || value.contains('@');
+    let slug = value.trim_end_matches('/');
+    let slug = slug.strip_suffix(".git").unwrap_or(slug);
+    if looks_like_a_remote || slug.is_empty() {
+        return Err(
+            "No org/repo path found in --repo. Pass an org/repo slug, or a repository URL with an owner and a name such as https://github.com/org/repo."
+                .to_string(),
+        );
+    }
+    Ok(RepoArg {
+        path: slug.to_string(),
+        host: None,
+    })
+}
+
 /// `extract_repo_path` in the case the remote was written in, for display.
 pub fn repo_path_as_written(url: &str) -> Option<String> {
     Some(split_remote(url)?[1..].join("/"))
@@ -1234,6 +1272,52 @@ mod tests {
 
     /// A git origin can embed a token, and the settings lookup puts the remote
     /// in a query string and the debug log.
+    #[test]
+    fn parse_repo_arg_reads_remotes_and_slugs() {
+        for remote in [
+            "https://github.com/Acme/API.git",
+            "https://user:secret@github.com/acme/api/",
+            "git@github.com:acme/api.git",
+        ] {
+            assert_eq!(
+                parse_repo_arg(remote),
+                Ok(RepoArg {
+                    path: "acme/api".to_string(),
+                    host: Some("github.com".to_string()),
+                }),
+                "{remote}"
+            );
+        }
+        for slug in ["acme/api", " acme/api/ ", "acme/api.git"] {
+            assert_eq!(
+                parse_repo_arg(slug),
+                Ok(RepoArg {
+                    path: "acme/api".to_string(),
+                    host: None,
+                }),
+                "{slug}"
+            );
+        }
+        assert_eq!(
+            parse_repo_arg("group/subgroup/repo").unwrap().path,
+            "group/subgroup/repo"
+        );
+    }
+
+    #[test]
+    fn parse_repo_arg_refuses_a_url_with_no_path_and_does_not_repeat_it() {
+        for value in [
+            "https://user:secret@git.example/api.git",
+            "git@host",
+            "",
+            " / ",
+        ] {
+            let error = parse_repo_arg(value).unwrap_err();
+            assert!(error.contains("No org/repo path found"), "{value}: {error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
     #[test]
     fn strip_remote_credentials_removes_userinfo_from_scheme_urls() {
         assert_eq!(

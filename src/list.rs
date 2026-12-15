@@ -436,23 +436,12 @@ fn list_projects(
     // The server matches the text inside the stored repository URL, so a full
     // remote is cut down to its path: the stored form may differ in scheme,
     // host alias or `.git`, and a remote can carry a credential.
-    let repo_filter = repo.map(|repo| {
-        let repo = repo.trim();
-        if let Some(path) = utils::generic::extract_repo_path(repo) {
-            return path;
-        }
-        // Not a remote the CLI can read a path from. A plain `org/repo` is
-        // sent as it is; anything shaped like a URL is refused, because it
-        // would go out whole, credential included.
-        let looks_like_a_remote = repo.contains("://") || repo.contains('@');
-        if looks_like_a_remote {
-            log::error!(
-                "--repo must be an org/repo slug or a full repository URL such as https://github.com/org/repo."
-            );
+    let repo_filter = repo.map(|repo| match utils::generic::parse_repo_arg(repo) {
+        Ok(repo) => repo.path,
+        Err(message) => {
+            log::error!("{}", message);
             std::process::exit(1);
         }
-        let slug = repo.trim_end_matches('/');
-        slug.strip_suffix(".git").unwrap_or(slug).to_string()
     });
     let page = page.unwrap_or(1);
     let response = match utils::api::get_projects_page_json(
@@ -478,15 +467,19 @@ fn list_projects(
             std::process::exit(1);
         }
     };
+    // A 200 without the list is not an empty listing.
+    let Some(projects) = response
+        .get("projects")
+        .and_then(|projects| projects.as_array())
+    else {
+        debug(&format!("/projects response body: {}", response));
+        log::error!("Unable to fetch projects: the server's answer holds no project list.");
+        std::process::exit(1);
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&response).unwrap());
         return;
     }
-    let projects = response
-        .get("projects")
-        .and_then(|projects| projects.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or_default();
     if projects.is_empty() {
         // An empty page past the first says where the list ends, not that
         // there is nothing to list.
@@ -525,6 +518,8 @@ fn format_short_repo(repo: Option<&str>) -> String {
         return "N/A".to_string();
     };
     utils::generic::repo_path_as_written(repo).unwrap_or_else(|| {
+        // Shown as stored, less any credential in it.
+        let repo = utils::generic::strip_remote_credentials(repo);
         let slug = repo.trim_end_matches('/');
         slug.strip_suffix(".git").unwrap_or(slug).to_string()
     })
@@ -565,6 +560,11 @@ mod tests {
             assert_eq!(format_short_repo(Some(stored)), shown, "{stored}");
         }
         assert_eq!(format_short_repo(Some("  ")), "N/A");
+        // No path can be read from it, so it is shown whole, without the credential.
+        assert_eq!(
+            format_short_repo(Some("https://user:secret@git.example/api.git")),
+            "https://git.example/api"
+        );
     }
 
     #[test]

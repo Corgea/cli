@@ -2430,13 +2430,12 @@ pub fn resolve_project(
     }
 
     // --repo may be a bare path (`org/repo`, or a GitLab `group/subgroup/repo`)
-    // rather than a URL; `extract_repo_path` returns None for those, so the
-    // whole value is the path.
+    // rather than a URL; the whole value is then the path.
     let (repo_path, repo_host) = match repo_override {
-        Some(r) => match utils::generic::extract_repo_path(r) {
-            Some(path) => (Some(path), utils::generic::extract_repo_host(r)),
-            None => (Some(r.trim().to_string()), None),
-        },
+        Some(r) => {
+            let repo = utils::generic::parse_repo_arg(r)?;
+            (Some(repo.path), repo.host)
+        }
         None => match utils::generic::discover_repo_url() {
             Some(u) => (
                 utils::generic::extract_repo_path(&u),

@@ -505,7 +505,7 @@ fn list_projects_refuses_a_url_it_cannot_cut_down_to_a_path() {
     );
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("--repo must be"),
+        String::from_utf8_lossy(&out.stderr).contains("No org/repo path found in --repo"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -684,4 +684,38 @@ fn list_projects_server_error_is_not_reported_as_a_missing_endpoint() {
         "stderr: {stderr}"
     );
     assert!(!stderr.contains("does not offer"), "stderr: {stderr}");
+}
+
+#[test]
+fn list_projects_answer_without_a_project_list_is_an_error() {
+    let (url, _hits) = spawn_projects_stub(r#"{"status":"error","message":"boom"}"#.to_string());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    for args in [&["--projects"][..], &["--projects", "--json"]] {
+        let out = run_list(args, &url, &dir);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "stdout: {stdout}");
+        assert!(!stdout.contains("No projects found"), "stdout: {stdout}");
+    }
+}
+
+#[test]
+fn list_repo_refuses_a_url_it_cannot_cut_down_to_a_path() {
+    // The same check as --projects: the scan listing must not send the URL,
+    // credential included, as a repo path or a project name either.
+    let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(
+        &["--repo", "https://user:secret@git.example/api.git"],
+        &url,
+        &dir,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr.contains("No org/repo path found in --repo"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("secret"), "stderr: {stderr}");
+    let hits = hits.lock().unwrap();
+    assert!(!hits.iter().any(|h| h.contains("secret")), "hits: {hits:?}");
 }
