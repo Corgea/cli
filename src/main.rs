@@ -342,6 +342,15 @@ enum Commands {
         )]
         branch: Option<String>,
 
+        #[arg(
+            long = "scan-type",
+            value_enum,
+            value_name = "TYPE",
+            conflicts_with_all = ["issues", "sca_issues", "code_quality", "scan_id"],
+            help = "List only full scans or only partial scans. A partial scan is one that covered a list of files, such as a pull request scan. This is not the --scan-type of corgea scan: a scan limited to some scan types, such as secrets, still covers the whole project and is listed as full."
+        )]
+        list_scan_type: Option<utils::api::ScanTypeFilter>,
+
         #[arg(short, long, value_parser = clap::value_parser!(u16))]
         page: Option<u16>,
 
@@ -1144,6 +1153,7 @@ fn main() {
             scan_id,
             include_reachability,
             branch,
+            list_scan_type,
             sca_issues,
             code_quality,
             project_name,
@@ -1182,6 +1192,7 @@ fn main() {
                     scan_id: scan_id.clone(),
                     include_reachability: *include_reachability,
                     branch: branch.clone(),
+                    scan_type: *list_scan_type,
                     selector: utils::api::ProjectSelector {
                         name: project_naming::resolve(project_name.clone(), *project_naming_mode),
                         repo: repo.clone(),
