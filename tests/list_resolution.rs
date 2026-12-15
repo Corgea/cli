@@ -416,3 +416,147 @@ fn list_issues_with_scan_id_skips_project_resolution() {
         "list must not send enforce; hits: {hits:?}"
     );
 }
+
+// --- --projects --------------------------------------------------------------
+
+fn projects_page() -> String {
+    r#"{"status":"ok","projects":[{"id":7,"name":"acme/api","description":null,"repo_url":"https://github.com/acme/api","tags":["team-a"],"created_at":"2026-01-01T00:00:00Z"},{"id":8,"name":"local-only","description":null,"repo_url":null,"tags":[],"created_at":"2026-01-02T00:00:00Z"}],"page":1,"total_pages":1,"total_projects":2}"#.to_string()
+}
+
+fn spawn_projects_stub(projects: String) -> (String, Hits) {
+    common::spawn_resolution_stub(Routes {
+        projects: Some(projects),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn list_projects_shows_name_and_short_repo() {
+    let (url, hits) = spawn_projects_stub(projects_page());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects"], &url, &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("Project"), "stdout: {stdout}");
+    assert!(stdout.contains("acme/api"), "stdout: {stdout}");
+    assert!(stdout.contains("local-only"), "stdout: {stdout}");
+    assert!(stdout.contains("N/A"), "stdout: {stdout}");
+    let hits = hits.lock().unwrap();
+    assert!(
+        hits.iter().any(|h| h.starts_with("/api/v1/projects?")),
+        "hits: {hits:?}"
+    );
+    assert!(
+        !hits.iter().any(|h| h.contains("repo_url=")),
+        "an unfiltered listing must not send repo_url; hits: {hits:?}"
+    );
+    assert!(
+        !hits.iter().any(|h| h.starts_with("/api/v1/scans")),
+        "hits: {hits:?}"
+    );
+}
+
+#[test]
+fn list_projects_repo_filter_sends_the_repo_path() {
+    // A full remote is cut down to its path, without host, `.git` or credential.
+    for repo in [
+        "acme/api",
+        "https://user:secret@github.com/Acme/API.git",
+        "git@github.com:acme/api.git",
+    ] {
+        let (url, hits) = spawn_projects_stub(projects_page());
+        let (_tmp, dir) = temp_plain_dir("whatever");
+        let out = run_list(&["--projects", "--repo", repo], &url, &dir);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let hits = hits.lock().unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.starts_with("/api/v1/projects?") && h.contains("repo_url=acme%2Fapi")),
+            "repo {repo}; hits: {hits:?}"
+        );
+        assert!(!hits.iter().any(|h| h.contains("secret")), "hits: {hits:?}");
+    }
+}
+
+#[test]
+fn list_projects_json_is_the_api_response() {
+    let (url, _hits) = spawn_projects_stub(projects_page());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects", "--json"], &url, &dir);
+    assert_eq!(out.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout must be JSON");
+    let expected: serde_json::Value = serde_json::from_str(&projects_page()).unwrap();
+    assert_eq!(body, expected);
+}
+
+#[test]
+fn list_projects_sends_the_page_and_page_size() {
+    let (url, hits) = spawn_projects_stub(projects_page());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(
+        &["--projects", "--page", "2", "--page-size", "5"],
+        &url,
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let hits = hits.lock().unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.contains("page=2") && h.contains("page_size=5")),
+        "hits: {hits:?}"
+    );
+}
+
+#[test]
+fn list_projects_with_none_says_so_and_exits_zero() {
+    let (url, _hits) = spawn_projects_stub(projects_empty());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects", "--repo", "acme/none"], &url, &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        stdout.contains("No projects found for repo 'acme/none'."),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn list_projects_on_a_server_without_the_endpoint_exits_one() {
+    let (url, _hits) = common::spawn_resolution_stub(Routes::default());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects"], &url, &dir);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("does not offer the project listing"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn list_projects_conflicts_with_the_other_listings() {
+    let (url, _hits) = spawn_projects_stub(projects_page());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    for other in [
+        &["--issues"][..],
+        &["--sca-issues"],
+        &["--code-quality"],
+        &["--scan-id", "x"],
+        &["--project-name", "x"],
+    ] {
+        let mut args = vec!["--projects"];
+        args.extend_from_slice(other);
+        let out = run_list(&args, &url, &dir);
+        assert_eq!(out.status.code(), Some(2), "{other:?}");
+    }
+}

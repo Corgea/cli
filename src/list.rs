@@ -7,6 +7,8 @@ use std::path::Path;
 
 #[derive(Default)]
 pub struct ListArgs {
+    /// List the company's projects instead of one project's scans.
+    pub projects: bool,
     pub issues: bool,
     pub sca_issues: bool,
     pub code_quality: bool,
@@ -19,6 +21,7 @@ pub struct ListArgs {
 
 pub fn run(config: &Config, args: ListArgs) {
     let ListArgs {
+        projects,
         issues,
         sca_issues,
         code_quality,
@@ -29,7 +32,9 @@ pub fn run(config: &Config, args: ListArgs) {
         selector,
     } = args;
     println!();
-    if sca_issues {
+    if projects {
+        list_projects(config, selector.repo.as_deref(), page, page_size, json);
+    } else if sca_issues {
         // Only an explicit --project-name/--repo scopes the SCA listing: the
         // endpoint takes `project`, but unflagged `--sca-issues` has always
         // returned the company-wide latest scan and narrowing that silently is
@@ -394,29 +399,106 @@ pub fn run(config: &Config, args: ListArgs) {
         ]];
 
         for scan in &scans {
-            let formatted_repo = scan.repo.clone().unwrap_or("N/A".to_string());
-            let formatted_repo = if formatted_repo != "N/A" {
-                if let Some(repo_name) = formatted_repo.split('/').next_back() {
-                    let owner = formatted_repo.split('/').nth(3).unwrap_or("unknown");
-                    let repo_name = repo_name.strip_suffix(".git").unwrap_or(repo_name);
-                    format!("{}/{}", owner, repo_name)
-                } else {
-                    formatted_repo
-                }
-            } else {
-                formatted_repo
-            };
             table.push(vec![
                 scan.id.clone(),
                 scan.project.clone(),
                 scan.status.clone(),
-                formatted_repo,
+                format_short_repo(scan.repo.as_deref()),
                 scan.branch.clone().unwrap_or("N/A".to_string()),
                 format_short_sha(scan.git_sha.as_deref()),
             ]);
         }
 
         utils::terminal::print_table(table, page, total_pages);
+    }
+}
+
+/// `corgea list --projects`: one page of the projects the caller can see,
+/// narrowed to those of `repo` when given.
+fn list_projects(
+    config: &Config,
+    repo: Option<&str>,
+    page: Option<u16>,
+    page_size: Option<u16>,
+    json: bool,
+) {
+    // The server matches the text inside the stored repository URL, so a full
+    // remote is cut down to its path: the stored form may differ in scheme,
+    // host alias or `.git`, and a remote can carry a credential.
+    let repo_filter = repo.map(|repo| {
+        let repo = repo.trim();
+        let path = utils::generic::extract_repo_path(repo).unwrap_or_else(|| repo.to_string());
+        let path = path.trim_end_matches('/');
+        path.strip_suffix(".git").unwrap_or(path).to_string()
+    });
+    let response = match utils::api::list_projects(
+        &config.get_url(),
+        repo_filter.as_deref(),
+        page.unwrap_or(1),
+        page_size,
+    ) {
+        Ok(response) => response,
+        Err(e) => {
+            debug(&format!("Error Sending Request: {}", e));
+            if e.to_string().contains("404") {
+                log::error!("This Corgea server does not offer the project listing.");
+            } else {
+                log::error!(
+                    "Unable to fetch projects. Please check your connection and ensure that:\n\
+                    - The server URL is reachable.\n\
+                    - Your authentication token is valid.\n\n\
+                    Check out our docs at https://docs.corgea.app/install_cli#login-with-the-cli {}",
+                    e
+                );
+            }
+            std::process::exit(1);
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&response).unwrap());
+        return;
+    }
+    let projects = response
+        .get("projects")
+        .and_then(|projects| projects.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if projects.is_empty() {
+        match &repo_filter {
+            Some(repo) => println!("No projects found for repo '{}'.", repo),
+            None => println!("No projects found."),
+        }
+        return;
+    }
+    let mut table = vec![vec!["Project".to_string(), "Repo".to_string()]];
+    for project in projects {
+        let text = |field: &str| project.get(field).and_then(|value| value.as_str());
+        table.push(vec![
+            text("name").unwrap_or("N/A").to_string(),
+            format_short_repo(text("repo_url")),
+        ]);
+    }
+    let page_number = |field: &str| {
+        response
+            .get(field)
+            .and_then(|value| value.as_u64())
+            .and_then(|value| u32::try_from(value).ok())
+    };
+    utils::terminal::print_table(table, page_number("page"), page_number("total_pages"));
+}
+
+/// A repository URL as the list tables show it: `owner/repo`. Missing → "N/A".
+fn format_short_repo(repo: Option<&str>) -> String {
+    let Some(repo) = repo else {
+        return "N/A".to_string();
+    };
+    match repo.split('/').next_back() {
+        Some(repo_name) => {
+            let owner = repo.split('/').nth(3).unwrap_or("unknown");
+            let repo_name = repo_name.strip_suffix(".git").unwrap_or(repo_name);
+            format!("{}/{}", owner, repo_name)
+        }
+        None => repo.to_string(),
     }
 }
 
@@ -432,6 +514,19 @@ fn format_short_sha(git_sha: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_short_repo_is_owner_and_name() {
+        assert_eq!(format_short_repo(None), "N/A");
+        assert_eq!(
+            format_short_repo(Some("https://github.com/acme/api.git")),
+            "acme/api"
+        );
+        assert_eq!(
+            format_short_repo(Some("https://github.com/acme/api")),
+            "acme/api"
+        );
+    }
 
     #[test]
     fn format_short_sha_missing_or_blank_is_na() {

@@ -1907,6 +1907,45 @@ fn fetch_projects_page(
     }
 }
 
+/// One page of GET /api/v1/projects as the server sent it, for `corgea list
+/// --projects`. `repo` narrows it to projects whose repository URL contains
+/// that text.
+pub fn list_projects(
+    url: &str,
+    repo: Option<&str>,
+    page: u16,
+    page_size: Option<u16>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let request_url = format!("{}{}/projects", url, API_BASE);
+    let mut query_params = vec![
+        ("page", page.to_string()),
+        ("page_size", page_size.unwrap_or(30).to_string()),
+    ];
+    if let Some(repo) = repo {
+        query_params.push(("repo_url", repo.to_string()));
+    }
+    debug(&format!("Sending request to URL: {}", request_url));
+    debug(&format!("Query params: {:?}", query_params));
+    let response = http_client()
+        .get(&request_url)
+        .query(&query_params)
+        .send()
+        .map_err(|e| format!("Failed to send request: {}", e))?;
+    check_for_warnings(response.headers(), response.status());
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Request failed with status: {}", status).into());
+    }
+    let text = response.text()?;
+    serde_json::from_str(&text).map_err(|e| {
+        debug(&format!(
+            "Failed to parse response: {}. Response body: {}",
+            e, text
+        ));
+        format!("Failed to parse response: {}", e).into()
+    })
+}
+
 /// Resolve the canonical project for a repo path via GET /api/v1/projects?repo_url=…
 ///
 /// The backend filters `repo_url__icontains` over a paginated list, so the

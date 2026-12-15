@@ -156,6 +156,8 @@ for blocking rules to be evaluated, and exit 1 if that runs out; override with
 
 ```bash
 corgea ls                                      # List scans
+corgea ls --projects                           # List projects
+corgea ls --projects --repo org/repo           # Projects of one repository
 corgea ls --issues --scan-id SCAN_ID           # Issues for a scan
 corgea ls --sca-issues                         # SCA (dependency) issues
 corgea ls --code-quality                       # Code quality issues
@@ -165,6 +167,7 @@ corgea ls --issues --scan-id SCAN_ID --json    # JSON output
 
 | Flag | Short | Description |
 |------|-------|-------------|
+| `--projects` | | List projects (name and repo) instead of scans; `--repo` narrows to a repository; `--json` prints the API response |
 | `--issues` | `-i` | List code/SAST issues |
 | `--sca-issues` | `-c` | List SCA issues |
 | `--code-quality` | `-q` | List code quality issues (alias `--quality`) |

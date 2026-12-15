@@ -305,6 +305,13 @@ enum Commands {
     /// List something, by default it lists the scans
     #[command(alias = "ls")]
     List {
+        #[arg(
+            long,
+            conflicts_with_all = ["issues", "sca_issues", "code_quality", "scan_id", "project_name", "project_naming_mode"],
+            help = "List your Corgea projects instead of scans. Add --repo to show only the projects of that repository."
+        )]
+        projects: bool,
+
         #[arg(short, long, help = "List issues instead of scans")]
         issues: bool,
 
@@ -353,7 +360,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Resolve the project from this repo (org/repo slug or remote URL) instead of the git remote."
+            help = "Resolve the project from this repo (org/repo slug or remote URL) instead of the git remote. With --projects: show only the projects of this repo."
         )]
         repo: Option<String>,
     },
@@ -1104,6 +1111,7 @@ fn main() {
             );
         }
         Some(Commands::List {
+            projects,
             issues,
             json,
             page,
@@ -1134,6 +1142,7 @@ fn main() {
             list::run(
                 &corgea_config,
                 list::ListArgs {
+                    projects: *projects,
                     issues: *issues,
                     sca_issues: *sca_issues,
                     code_quality: *code_quality,
