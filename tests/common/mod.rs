@@ -250,8 +250,13 @@ pub fn write_fake_tree_pm(
         std::fs::write(&payload_path, payload).expect("write fake pm payload");
         format!("{}{redirect}; exit 0", emit(&payload_path))
     };
+    // After a failed dry-run the gate probes `pip --version`: print none.
+    let version = match binary.starts_with("pip") {
+        true => format!(" *\" --version \"*) exit {exit_code};;"),
+        false => String::new(),
+    };
     let script = format!(
-        "#!/bin/sh\ncase \" $* \" in *\" {tree_flag} \"*) {tree_branch};; esac\nprintf '%s' \"$*\" > '{marker}'\nexit {exit_code}\n",
+        "#!/bin/sh\ncase \" $* \" in *\" {tree_flag} \"*) {tree_branch};;{version} esac\nprintf '%s' \"$*\" > '{marker}'\nexit {exit_code}\n",
         marker = marker.display(),
     );
     write_script(dir, binary, &script);
@@ -406,6 +411,10 @@ impl GateHarness {
 
     pub fn recorded_argv(&self) -> Option<String> {
         std::fs::read_to_string(&self.marker).ok()
+    }
+
+    pub fn bin_dir(&self) -> &std::path::Path {
+        self._bin.path()
     }
 }
 

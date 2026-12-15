@@ -336,6 +336,165 @@ fn tree_pass_runs_via_pip3_when_pip_is_absent() {
     assert!(stdout.contains("evildep"), "stdout: {stdout}");
 }
 
+/// A wheel in `dir` whose file spells the name `stem` and whose top-level
+/// `METADATA` declares `name_version`, or that has no `METADATA`.
+fn wheel(dir: &std::path::Path, stem: &str, name_version: Option<(&str, &str)>) -> String {
+    use std::io::Write;
+    let path = dir.join(format!("{stem}-1.0-py3-none-any.whl"));
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("create wheel"));
+    let (entry, body) = match name_version {
+        Some((name, version)) => (
+            format!("{stem}-1.0.dist-info/METADATA"),
+            format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"),
+        ),
+        None => (format!("{stem}/x.py"), String::new()),
+    };
+    zip.start_file(entry, zip::write::SimpleFileOptions::default())
+        .expect("start wheel entry");
+    zip.write_all(body.as_bytes()).expect("write wheel entry");
+    zip.finish().expect("finish wheel");
+    format!("'{}'", path.display())
+}
+
+/// The only `pip3` is pip 21.2.4, which has no `--dry-run`. `download`
+/// records its argv to `download-argv.txt` and runs `download` (with
+/// `$dest` its `-d` dir); `config list` prints `$FAKE_PIP_CONFIG`; anything
+/// else is the install, argv to the marker. `authenticated` runs fail-closed.
+fn old_pip_harness(
+    download: String,
+    checks: HashMap<corgea::vuln_api_stub::PackageKey, String>,
+    authenticated: bool,
+) -> GateHarness {
+    let mut h = GateHarness::new()
+        .script_with_paths("pip3", move |bin, marker| {
+            format!(
+                "#!/bin/sh\ncase \" $* \" in\n  *\" --dry-run \"*) echo 'no such option: --dry-run' >&2; exit 2;;\n  *\" --version \"*) echo 'pip 21.2.4 from /x/pip (python 3.9)'; exit 0;;\n  \" config list \"*) echo \"$FAKE_PIP_CONFIG\"; exit 0;;\nesac\nif [ \"$1\" = download ]; then\n  printf '%s' \"$*\" > '{argv}'\n  dest=; prev=\n  for a in \"$@\"; do [ \"$prev\" = -d ] && dest=$a; prev=$a; done\n  {download}\n  exit 0\nfi\nprintf '%s' \"$*\" > '{marker}'\nexit 0\n",
+                argv = bin.join("download-argv.txt").display(),
+                marker = marker.display(),
+            )
+        })
+        .oldpkg_registry()
+        .vuln_checks(checks);
+    if authenticated {
+        h = h.token("test-token");
+        h.cmd.env("CORGEA_VULN_API_SEND_TOKEN_TO_CUSTOM_URL", "1");
+    }
+    h.build()
+}
+
+#[test]
+fn old_pip_checks_tree_by_download() {
+    // The tree comes from `pip download` with install-only flags dropped,
+    // named as each wheel's METADATA declares (`evil-dep`, though the file
+    // spells `evil_dep`): a clean tree installs in public and fail-closed
+    // mode alike, and a vulnerable transitive blocks.
+    let w = TempDir::new().expect("wheel dir");
+    let oldpkg = wheel(w.path(), "oldpkg", Some(("oldpkg", "1.0.0")));
+    let evil = wheel(w.path(), "evil_dep", Some(("evil-dep", "6.6.6")));
+    let mut checks = HashMap::new();
+    checks.insert(
+        key("pypi", "evil-dep", "6.6.6"),
+        vulnerable_body("pypi", "evil-dep", "6.6.6", "CVE-2024-0006", None),
+    );
+    let install = "install --target t -U oldpkg==1.0.0";
+    for (authenticated, blocks) in [(false, false), (true, false), (false, true)] {
+        let wheels = if blocks {
+            format!("{oldpkg} {evil}")
+        } else {
+            oldpkg.clone()
+        };
+        let checks = if blocks {
+            checks.clone()
+        } else {
+            HashMap::new()
+        };
+        let download = format!("/bin/cp {wheels} \"$dest\"/");
+        let mut h = old_pip_harness(download, checks, authenticated);
+        let out = h.cmd.arg("pip").args(install.split(' ')).output();
+        let out = out.expect("run corgea");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let argv = std::fs::read_to_string(h.bin_dir().join("download-argv.txt"));
+        let tail = argv
+            .expect("pip download ran")
+            .split(' ')
+            .skip(5)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(tail, "oldpkg==1.0.0 --only-binary :all:");
+        let want = if blocks {
+            (Some(1), None)
+        } else {
+            (Some(0), Some(install))
+        };
+        assert_eq!(
+            (out.status.code(), h.recorded_argv().as_deref()),
+            want,
+            "{stdout}"
+        );
+        let needle = if blocks {
+            "CVE-2024-0006"
+        } else {
+            "tree: 1 packages resolved"
+        };
+        assert!(stdout.contains(needle), "stdout: {stdout}");
+    }
+}
+
+#[test]
+fn old_pip_degrades_to_named_only_when_the_download_cannot_prove_the_tree() {
+    // Public mode warns with the reason and installs; fail-closed blocks.
+    // `pip download` builds a path requirement to read its metadata, so
+    // those rows never run it.
+    let w = TempDir::new().expect("wheel dir");
+    let oldpkg = wheel(w.path(), "oldpkg", Some(("oldpkg", "1.0.0")));
+    let bare = wheel(w.path(), "bare", None);
+    let copy = |files: &str| format!("/bin/cp {files} \"$dest\"/");
+    let sdist = format!("{oldpkg} '{}'", w.path().join("Cargo.toml").display());
+    std::fs::write(w.path().join("Cargo.toml"), "").expect("write non-wheel");
+    let fail = "echo 'ERROR: no match' >&2; exit 1".to_string();
+    let named = "oldpkg==1.0.0";
+    #[rustfmt::skip]
+    let rows = [
+        (copy(&sdist), "", named, "pip download produced a non-wheel file: Cargo.toml"),
+        (copy(&bare), "", named, "read bare-1.0-py3-none-any.whl: 0 top-level"),
+        (fail, "", named, "pip download failed: ERROR: no match"),
+        (copy(&oldpkg), "download.no-deps='y'\nglobal.x='1'\n:env:.constraint='c'", named, "pip config sets download.no-deps, :env:.constraint,"),
+        (copy(&oldpkg), "", "local/pkg", "`local/pkg` is not a plain package name"),
+        (copy(&oldpkg), "", "-r reqs.txt", "reqs.txt: `./local/pkg` is not a plain package name"),
+    ];
+    for (download, config, args, reason) in rows {
+        for authenticated in [false, true] {
+            let mut h = old_pip_harness(download.clone(), HashMap::new(), authenticated)
+                .with_project_file("reqs.txt", "oldpkg==1.0.0\n./local/pkg\n");
+            h.cmd.env("FAKE_PIP_CONFIG", config);
+            let out = h
+                .cmd
+                .args(["pip", "install"])
+                .args(args.split(' '))
+                .output();
+            let out = out.expect("run corgea");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let warning =
+                format!("transitive dependencies not checked (pip 21.2 has no --dry-run; {reason}");
+            assert!(stderr.contains(&warning), "stderr: {stderr}");
+            let install = format!("install {args}");
+            let want = if authenticated {
+                (Some(1), None)
+            } else {
+                (Some(0), Some(install.as_str()))
+            };
+            assert_eq!(
+                (out.status.code(), h.recorded_argv().as_deref()),
+                want,
+                "{reason}"
+            );
+            if reason.contains("plain") {
+                assert!(!h.bin_dir().join("download-argv.txt").exists(), "{reason}");
+            }
+        }
+    }
+}
+
 #[test]
 fn authenticated_tree_resolution_failure_fails_closed() {
     // The org guarantee: with a token (authenticated mode), a pip/npm/uv tree

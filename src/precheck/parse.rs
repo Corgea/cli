@@ -252,10 +252,15 @@ fn parse_requirement_file_targets_inner(
 /// `SAFE_FILE_OPTIONS`, and refuses what it would otherwise have to emulate:
 /// any byte but printable ASCII, tab, CR and LF (encodings, byte-order marks
 /// and Python's other line breaks), a coding declaration, quoting, and a
-/// remote or unreadable file.
-pub(super) fn unproven_requirements_file(files: &[PathBuf]) -> Option<(PathBuf, String)> {
+/// remote or unreadable file. With `plain_names` it also refuses `-e` and a
+/// requirement [`is_plain_requirement`] rejects, which `pip download` builds
+/// to read its metadata.
+pub(super) fn unproven_requirements_file(
+    files: &[PathBuf],
+    plain_names: bool,
+) -> Option<(PathBuf, String)> {
     let env = |name: &str| std::env::var(name).ok();
-    unproven_requirements_file_with(files, &env)
+    unproven_requirements_file_with(files, &env, plain_names)
 }
 
 /// [`unproven_requirements_file`] with `env` standing in for the process
@@ -263,16 +268,18 @@ pub(super) fn unproven_requirements_file(files: &[PathBuf]) -> Option<(PathBuf, 
 fn unproven_requirements_file_with(
     files: &[PathBuf],
     env: &dyn Fn(&str) -> Option<String>,
+    plain_names: bool,
 ) -> Option<(PathBuf, String)> {
     let mut seen = std::collections::HashSet::new();
     files
         .iter()
-        .find_map(|file| scan_requirements_file(file, env, &mut seen))
+        .find_map(|file| scan_requirements_file(file, env, plain_names, &mut seen))
 }
 
 fn scan_requirements_file(
     path: &Path,
     env: &dyn Fn(&str) -> Option<String>,
+    plain_names: bool,
     seen: &mut std::collections::HashSet<PathBuf>,
 ) -> Option<(PathBuf, String)> {
     let refuse = |reason: String| Some((path.to_path_buf(), reason));
@@ -310,7 +317,7 @@ fn scan_requirements_file(
     };
     let base = path_for_io.parent().unwrap_or_else(|| Path::new("."));
     for line in lines {
-        let includes = match option_line_includes(&line) {
+        let includes = match option_line_includes(&line, plain_names) {
             Ok(includes) => includes,
             Err(reason) => return refuse(reason),
         };
@@ -319,7 +326,7 @@ fn scan_requirements_file(
                 true => PathBuf::from(include),
                 false => base.join(include),
             };
-            if let Some(hit) = scan_requirements_file(&nested, env, seen) {
+            if let Some(hit) = scan_requirements_file(&nested, env, plain_names, seen) {
                 return Some(hit);
             }
         }
@@ -415,16 +422,39 @@ const SAFE_FILE_OPTIONS: [(&str, &str, bool); 12] = [
     ("", "--require-hashes", false),
 ];
 
+/// Whether pip reads `requirement` as a package name with optional extras,
+/// version specifiers and `;` markers, found on an index, rather than a path,
+/// URL or archive file it would build: pip 21.2.4 splits markers at the first
+/// `;`, then reads the rest as a path when it has a `/`, `\`, a leading `.`
+/// or, once a trailing `[extras]` is stripped, an archive extension.
+pub(super) fn is_plain_requirement(requirement: &str) -> bool {
+    static PLAIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let spec = r"(===|==|!=|<=|>=|~=|<|>)\s*[A-Za-z0-9.*+!_-]+\s*";
+        let name = r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?\s*(\[[A-Za-z0-9._,\s-]*\]\s*)?";
+        regex::Regex::new(&format!(r"^{name}({spec}(,\s*{spec})*)?$")).expect("valid regex")
+    });
+    let spec = requirement.split(';').next().unwrap_or(requirement).trim();
+    // The name alone, without extras or specifiers, which only refuses more.
+    let mut name = spec.split(|c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c)));
+    let name = name.next().unwrap_or(spec).to_ascii_lowercase();
+    let archives = ".zip .whl .tar.gz .tgz .tar .tar.bz2 .tbz .tar.xz .txz .tlz .tar.lz .tar.lzma";
+    PLAIN.is_match(spec) && !archives.split(' ').any(|ext| name.ends_with(ext))
+}
+
 /// The `-r`/`-c` files one logical line includes, or why the gate cannot prove
 /// its options safe. As in pip's `break_args_options`, the options start at
 /// the first space-separated token that starts with `-`. pip shlex-splits
 /// them; the gate refuses any quote or backslash instead.
-fn option_line_includes(line: &str) -> Result<Vec<&str>, String> {
-    let options = match line.find(" -") {
-        _ if line.starts_with('-') => line,
-        Some(i) => &line[i + 1..],
-        None => return Ok(Vec::new()),
+fn option_line_includes(line: &str, plain_names: bool) -> Result<Vec<&str>, String> {
+    let (requirement, options) = match line.find(" -") {
+        _ if line.starts_with('-') => ("", line),
+        Some(i) => line.split_at(i + 1),
+        None => (line, ""),
     };
+    if plain_names && !requirement.is_empty() && !is_plain_requirement(requirement) {
+        let requirement = requirement.trim();
+        return Err(format!("`{requirement}` is not a plain package name"));
+    }
     if options.contains(['\'', '"', '\\']) {
         return Err("quoting or backslash in an option line".to_string());
     }
@@ -450,6 +480,9 @@ fn option_line_includes(line: &str) -> Result<Vec<&str>, String> {
                 "`{token}`: not an option the gate knows by exact spelling"
             ));
         };
+        if plain_names && long == "--editable" {
+            return Err(format!("`{token}`: pip download would build it"));
+        }
         if !takes_value {
             continue;
         }
@@ -2085,15 +2118,20 @@ mod tests {
     }
 
     /// Scans `body` as `r.txt` beside `ok.txt` (plain), `evil.txt`
-    /// (`--no-binary`) and `nest.txt` (`-r ok.txt`), with `OPT` and `TOKEN`
-    /// set.
+    /// (`--no-binary`), `nest.txt` (`-r ok.txt`) and `c.txt` (a direct
+    /// reference), with `OPT` and `TOKEN` set.
     fn scan(body: &[u8]) -> Option<String> {
+        scan_with(body, false)
+    }
+
+    fn scan_with(body: &[u8], plain_names: bool) -> Option<String> {
         let dir = tempfile::tempdir().expect("tempdir");
-        let files: [(&str, &[u8]); 4] = [
+        let files: [(&str, &[u8]); 5] = [
             ("r.txt", body),
             ("ok.txt", b"pkg\n"),
             ("evil.txt", b"--no-binary=:all:\n"),
             ("nest.txt", b"-r ok.txt\n"),
+            ("c.txt", b"pkg @ file:///src/pkg\n"),
         ];
         for (name, body) in files {
             std::fs::write(dir.path().join(name), body).expect("write requirements file");
@@ -2103,7 +2141,8 @@ mod tests {
             "TOKEN" => Some("s3cret".to_string()),
             _ => None,
         };
-        unproven_requirements_file_with(&[dir.path().join("r.txt")], &env).map(|(_, r)| r)
+        let files = [dir.path().join("r.txt")];
+        unproven_requirements_file_with(&files, &env, plain_names).map(|(_, r)| r)
     }
 
     #[test]
@@ -2144,6 +2183,32 @@ mod tests {
             })
             .collect();
         assert!(misses.is_empty(), "{}", misses.join("\n"));
+    }
+
+    #[test]
+    fn download_scan_takes_only_plain_package_names() {
+        // pip download builds a path, URL, archive or `-e` requirement to read
+        // its metadata; the dry-run scan leaves those to the dry-run.
+        let built: [&[u8]; 8] = [
+            b"./local/pkg\n",
+            b"local/pkg\n",
+            b"pkg-1.0.tar.gz\n",
+            b"Pkg-1.0.TAR.GZ[extra] ; python_version >= \"3\"\n",
+            b"-e ./local\n",
+            b"pkg @ https://example.com/pkg-1.0.zip\n",
+            b"git+https://example.com/pkg.git#egg=pkg\n",
+            b"pkg\n-c c.txt\n",
+        ];
+        for body in built {
+            let text = String::from_utf8_lossy(body);
+            assert!(scan_with(body, true).is_some(), "{text:?} must be refused");
+            if !body.ends_with(b"c.txt\n") {
+                assert_eq!(scan(body), None, "{text:?} passes the dry-run scan");
+            }
+        }
+        let plain = b"pkg\npkg==1.0\nPkg_2.x[a, b] >=1.0, <2 ; python_version >= \"3\"\n\
+            pkg3 --hash=sha256:aa\n-r ok.txt\n-c nest.txt\n";
+        assert_eq!(scan_with(plain, true), None);
     }
 
     #[test]

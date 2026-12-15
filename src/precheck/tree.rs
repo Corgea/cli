@@ -388,7 +388,7 @@ fn resolve_pip_tree(
         .chain(&parsed.constraint_files)
         .cloned()
         .collect();
-    if let Some((file, reason)) = super::parse::unproven_requirements_file(&files) {
+    if let Some((file, reason)) = super::parse::unproven_requirements_file(&files, false) {
         return Err(format!(
             "{}: {reason} (pip could build sdists; not dry-running)",
             file.display()
@@ -404,7 +404,7 @@ fn resolve_pip_tree(
     // report step, violating this file's safety invariant).
     // Strip the user's `--report` (if any) so it can't redirect the dry-run
     // JSON off stdout — the gate needs it there to parse the would-install set.
-    let mut cmd = Command::new(resolved);
+    let mut cmd = Command::new(&resolved);
     cmd.arg("install")
         .args(["--dry-run", "--quiet", "--report", "-"])
         .args(strip_pip_report_flag(install_args))
@@ -412,9 +412,196 @@ fn resolve_pip_tree(
     let output =
         run_bounded(cmd, TREE_RESOLVE_TIMEOUT).map_err(|e| format!("run pip dry-run: {e}"))?;
     if !output.status.success() {
+        // Probed only here, so pip 22.2 and later never pay for it. An
+        // unknown version counts as new: the dry-run error stands.
+        if let Some(version) = pip_version(&resolved).filter(|v| *v < (22, 2)) {
+            let (major, minor) = version;
+            return resolve_pip_tree_by_download(&resolved, install_args, &files, parsed)
+                .map_err(|reason| format!("pip {major}.{minor} has no --dry-run; {reason}"));
+        }
         return Err(format!("pip dry-run failed: {}", stderr_tail(&output)));
     }
     parse_pip_report(&String::from_utf8_lossy(&output.stdout))
+}
+
+const PIP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap on a wheel's decompressed `METADATA`. The wheel comes from whatever
+/// index the user configured.
+const WHEEL_METADATA_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// `(major, minor)` from `pip 21.2.4 from … (python 3.9)`, the output of
+/// `<pip> --version`. None when the probe fails or does not parse.
+fn pip_version(pip: &std::path::Path) -> Option<(u32, u32)> {
+    let mut cmd = Command::new(pip);
+    cmd.arg("--version");
+    let output = run_bounded(cmd, PIP_PROBE_TIMEOUT).ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = stdout.strip_prefix("pip ")?.split_whitespace().next()?;
+    let mut parts = version.split('.').map(str::parse);
+    Some((parts.next()?.ok()?, parts.next()?.ok()?))
+}
+
+/// The `pip install` arguments the fallback understands: (exact spelling,
+/// takes a value, forwarded to `pip download`). Install-only flags are
+/// dropped; they cannot change what resolves.
+#[rustfmt::skip]
+const DOWNLOAD_ARGS: [(&str, bool, bool); 18] = [
+    ("-r", true, true), ("--requirement", true, true), ("-c", true, true),
+    ("--constraint", true, true), ("-i", true, true), ("--index-url", true, true),
+    ("--extra-index-url", true, true), ("-f", true, true), ("--find-links", true, true),
+    ("--trusted-host", true, true), ("--no-index", false, true), ("--pre", false, true),
+    ("--no-cache-dir", false, true),
+    ("--user", false, false), ("-U", false, false), ("--upgrade", false, false),
+    ("-t", true, false), ("--target", true, false),
+];
+
+/// `install_args` as `pip download` arguments, or why the fallback cannot
+/// take them: an argument that is neither in `DOWNLOAD_ARGS` nor a plain
+/// package name, which `pip download` would build to read its metadata.
+fn download_args(install_args: &[String]) -> Result<Vec<&String>, String> {
+    let mut out = Vec::new();
+    let mut args = install_args.iter();
+    while let Some(arg) = args.next() {
+        let name = match arg.split_once('=') {
+            Some((name, _)) if arg.starts_with("--") => name,
+            _ => arg,
+        };
+        match DOWNLOAD_ARGS
+            .iter()
+            .find(|(spelling, ..)| *spelling == name)
+        {
+            Some(&(_, takes_value, forward)) => {
+                let value = if takes_value && name == arg {
+                    args.next()
+                } else {
+                    None
+                };
+                if forward {
+                    out.push(arg);
+                    out.extend(value);
+                }
+            }
+            None if super::parse::is_plain_requirement(arg) => out.push(arg),
+            None => {
+                return Err(format!(
+                    "`{arg}` is not a plain package name or an option it knows"
+                ))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The tree on a pip without `--dry-run`: `pip download --only-binary :all:`
+/// in the user's cwd, with the same pip, Python and index settings, leaves
+/// one wheel per package in a temp dir and runs no code for plain names.
+// shortcut: pip download does not subtract installed packages, so the checked
+// set is a superset of the install set; revisit if that blocks real installs.
+fn resolve_pip_tree_by_download(
+    pip: &std::path::Path,
+    install_args: &[String],
+    files: &[std::path::PathBuf],
+    parsed: &super::parse::ParsedInstall,
+) -> Result<Vec<TreePackage>, String> {
+    let args = download_args(install_args)?;
+    if let Some((file, reason)) = super::parse::unproven_requirements_file(files, true) {
+        return Err(format!("{}: {reason}", file.display()));
+    }
+    // pip config's `[install]` and `[download]` sections each reach only one
+    // run, and a constraint or requirement file named there or in `PIP_*` is
+    // one the scan above did not read.
+    let mut config = Command::new(pip);
+    config.args(["config", "list"]);
+    let config = run_bounded(config, PIP_PROBE_TIMEOUT)
+        .ok()
+        .filter(|o| o.status.success())
+        .ok_or("pip config list failed")?;
+    let listing = String::from_utf8_lossy(&config.stdout);
+    let keys: Vec<_> = (listing.lines().filter_map(|l| Some(l.split_once('=')?.0)))
+        .filter(|k| {
+            k.starts_with("install.")
+                || k.starts_with("download.")
+                || k.ends_with(".constraint")
+                || k.ends_with(".requirement")
+        })
+        .collect();
+    if !keys.is_empty() {
+        return Err(format!(
+            "pip config sets {}, which the fallback cannot check",
+            keys.join(", ")
+        ));
+    }
+    let work = tempfile::tempdir().map_err(|e| format!("create temp dir: {e}"))?;
+    let mut cmd = Command::new(pip);
+    // `--disable-pip-version-check` keeps pip's upgrade notice off the last
+    // stderr line, which becomes the failure reason.
+    cmd.args(["download", "--disable-pip-version-check", "--quiet", "-d"])
+        .arg(work.path())
+        .args(args)
+        .args(["--only-binary", ":all:"]);
+    let output =
+        run_bounded(cmd, TREE_RESOLVE_TIMEOUT).map_err(|e| format!("run pip download: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("pip download failed: {}", stderr_tail(&output)));
+    }
+    let requested = requested_names(parsed);
+    let mut pkgs = Vec::new();
+    for entry in std::fs::read_dir(work.path()).map_err(|e| format!("read download dir: {e}"))? {
+        let path = entry.map_err(|e| format!("read download dir: {e}"))?.path();
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        // Skipping any other file could hide part of the tree.
+        if !file.ends_with(".whl") {
+            return Err(format!("pip download produced a non-wheel file: {file}"));
+        }
+        let (name, version) = wheel_name_version(&path).map_err(|e| format!("read {file}: {e}"))?;
+        pkgs.push(TreePackage {
+            requested: requested.contains(&crate::vuln_api::Ecosystem::Pypi.normalize_name(&name)),
+            name,
+            version,
+            source: None,
+        });
+    }
+    if pkgs.is_empty() {
+        return Err("pip download produced no wheels".to_string());
+    }
+    Ok(pkgs)
+}
+
+/// `Name` and `Version` from the headers of the wheel's one top-level
+/// `<dir>.dist-info/METADATA` (vendored packages carry their own deeper),
+/// read under `WHEEL_METADATA_MAX_BYTES`: the name pip's dry-run report gives,
+/// which can differ from the filename's spelling.
+fn wheel_name_version(
+    wheel: &std::path::Path,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(wheel)?)?;
+    let names = archive.file_names().collect::<Result<Vec<_>, _>>()?;
+    let entries: Vec<String> = (names.iter())
+        .filter(|n| {
+            n.split_once('/')
+                .is_some_and(|(dir, rest)| dir.ends_with(".dist-info") && rest == "METADATA")
+        })
+        .map(|n| n.to_string())
+        .collect();
+    let [entry] = entries.as_slice() else {
+        return Err(format!("{} top-level .dist-info/METADATA entries", entries.len()).into());
+    };
+    let mut text = String::new();
+    (archive.by_name(entry)?)
+        .take(WHEEL_METADATA_MAX_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > WHEEL_METADATA_MAX_BYTES {
+        return Err(format!("{entry} is over {WHEEL_METADATA_MAX_BYTES} bytes").into());
+    }
+    // Headers end at the first blank line, so the description cannot supply them.
+    let header = |key: &str| {
+        (text.lines().take_while(|line| !line.trim().is_empty()))
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("METADATA has no {key}: header"))
+    };
+    Ok((header("Name")?, header("Version")?))
 }
 
 /// Resolve uv's would-install set with `uv pip compile` — uv's own
@@ -1044,6 +1231,38 @@ mod tests {
             "run_bounded blocked on a grandchild-held pipe: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn download_args_take_known_flags_and_plain_names_only() {
+        #[rustfmt::skip]
+        let rows: [(&str, Result<&str, &str>); 9] = [
+            ("pkg==1.0 -r r.txt -c c.txt --pre --no-index", Ok("pkg==1.0 -r r.txt -c c.txt --pre --no-index")),
+            ("-i https://x --extra-index-url=https://y -f ./w", Ok("-i https://x --extra-index-url=https://y -f ./w")),
+            ("--user -U --upgrade -t t --target=t --no-cache-dir pkg[x]>=1", Ok("--no-cache-dir pkg[x]>=1")),
+            // `-i` takes `-t` as its value, so the path is a requirement.
+            ("-i -t ./local", Err("`./local`")),
+            ("local/pkg", Err("`local/pkg`")),
+            ("pkg-1.0.tar.gz[x]", Err("`pkg-1.0.tar.gz[x]`")),
+            ("pkg @ file:///src/pkg", Err("`pkg @ file:///src/pkg`")),
+            ("-e .", Err("`-e`")),
+            ("--force-reinstall pkg", Err("`--force-reinstall`")),
+        ];
+        for (args, want) in rows {
+            let args: Vec<String> = match args.split_once(" @ ") {
+                Some(_) => vec![args.to_string()],
+                None => args.split(' ').map(str::to_string).collect(),
+            };
+            let got = download_args(&args)
+                .map(|a| a.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" "));
+            match want {
+                Ok(want) => assert_eq!(got.as_deref(), Ok(want), "{args:?}"),
+                Err(needle) => assert!(
+                    got.as_ref().is_err_and(|e| e.contains(needle)),
+                    "{args:?} -> {got:?}"
+                ),
+            }
+        }
     }
 
     #[test]

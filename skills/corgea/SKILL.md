@@ -334,7 +334,9 @@ warning. Write it as `npx --package=<pkg> -- <cmd>` to have it checked.
 The vuln check covers the **full would-install set** where the manager has a
 safe resolver, not just the named targets: `pip` and `npm` resolve the
 complete tree (named + transitive) via a safe dry-run
-(`pip install --dry-run …`; an isolated `npm install --package-lock-only` in
+(`pip install --dry-run …`, or below pip 22.2 `pip download --only-binary :all:`
+into a temp dir when every requirement is a plain package name; an isolated
+`npm install --package-lock-only` in
 a temp dir, never touching your lockfile), and `uv pip install` / `uv add` /
 `uv pip sync` resolve theirs via `uv pip compile`; every resolved package is
 verdicted, so a flagged **transitive** dependency blocks the install too,
@@ -456,7 +458,10 @@ The gate is a wrapper, not an enforcement boundary. By design it cannot catch:
   `pip.conf` overrides change where packages resolve from. The gate still
   verdicts each `name@version`, but it cannot vouch that a substituted
   registry serves the same artifact those advisories describe.
-- **Named-only fallback** — when a dry-run fails (old pip, broken resolution),
+- **Named-only fallback** — when a dry-run fails (broken resolution; below
+  pip 22.2, an option the download does not know, a path, URL or `-e`
+  requirement, pip config `[install]`/`[download]` or a config/`PIP_*`
+  constraint or requirement file, or a failed download),
   `--prefix`/`-C` redirects npm's root, or a `-g` install is not a named,
   plainly global one (see above), transitive dependencies install unchecked
   behind the printed warning.
