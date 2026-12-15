@@ -159,6 +159,7 @@ corgea ls                                      # List scans
 corgea ls --projects                           # List projects
 corgea ls --projects --repo org/repo           # Projects whose repository URL contains org/repo
 corgea ls --branch main                        # Scans of one branch
+corgea ls --scan-type full                     # Full scans only (or: partial)
 corgea ls --issues --scan-id SCAN_ID           # Issues for a scan
 corgea ls --sca-issues                         # SCA (dependency) issues
 corgea ls --issues --scan-id SCAN_ID --include-reachability  # Adds Reachable and Endpoints columns
@@ -177,6 +178,7 @@ corgea ls --issues --scan-id SCAN_ID --json    # JSON output
 | `--scan-id` | `-s` | Filter to a scan |
 | `--include-reachability` | | With `--issues` or `--sca-issues`: add reachability columns; in `--json` each issue gains a `reachability` object |
 | `--branch` | | Scans of this branch only (exact name; scan listing only) |
+| `--scan-type` | | `full` or `partial` scans only (scan listing only). Partial means the scan covered a list of files, such as a pull request scan. Not the `--scan-type` of `corgea scan`: a `corgea scan --scan-type secrets` run covers the whole project and is listed as full |
 | `--page` | `-p` | Page number |
 | `--page-size` | | Items per page |
 | `--json` | | JSON output |

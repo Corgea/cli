@@ -21,6 +21,8 @@ pub struct ListArgs {
     pub include_reachability: bool,
     /// Only scans of this branch. Applies to the scan listing alone.
     pub branch: Option<String>,
+    /// Only full or only partial scans. Applies to the scan listing alone.
+    pub scan_type: Option<utils::api::ScanTypeFilter>,
     pub selector: ProjectSelector,
 }
 
@@ -36,6 +38,7 @@ pub fn run(config: &Config, args: ListArgs) {
         scan_id,
         include_reachability,
         branch,
+        scan_type,
         selector,
     } = args;
     println!();
@@ -359,6 +362,7 @@ pub fn run(config: &Config, args: ListArgs) {
             page,
             page_size,
             branch.as_deref(),
+            scan_type,
         ) {
             Ok(scans) => {
                 let page = scans.page;
@@ -398,29 +402,63 @@ pub fn run(config: &Config, args: ListArgs) {
         // An unresolved project is a miss (exit 1, as --issues and `wait`); a
         // confirmed project with no scans is a valid empty result. So is an
         // explicit --project-name: /scans answers 200-empty either way, so the
-        // caller's own exact name is the better authority. With --branch an
-        // empty page says nothing about the project, only about the branch.
-        if scans.is_empty() && !resolved.confirmed && selector.name.is_none() && branch.is_none() {
-            log::error!(
-                "No Corgea project found for {}. Run 'corgea scan' to create one, or pass --project-name <NAME>.",
-                resolved.tried_label
-            );
-            std::process::exit(1);
+        // caller's own exact name is the better authority.
+        if scans.is_empty() && !resolved.confirmed && selector.name.is_none() {
+            // With --branch or --scan-type the empty page may only mean the
+            // filter matched nothing, and a page past the first may only be
+            // past the end, so the project is asked for any scan at all
+            // before it is called missing.
+            let filtered =
+                branch.is_some() || scan_type.is_some() || page.is_some_and(|page| page > 1);
+            let has_scans_outside_the_filter = filtered
+                && match utils::api::query_scan_list(
+                    &config.get_url(),
+                    Some(project_name),
+                    Some(1),
+                    Some(1),
+                    None,
+                    None,
+                ) {
+                    Ok(unfiltered) => !unfiltered.scans.unwrap_or_default().is_empty(),
+                    // A failed request says nothing about the project.
+                    Err(e) => {
+                        log::error!("Unable to check whether the project has any scans: {}", e);
+                        std::process::exit(1);
+                    }
+                };
+            if !has_scans_outside_the_filter {
+                log::error!(
+                    "No Corgea project found for {}. Run 'corgea scan' to create one, or pass --project-name <NAME>.",
+                    resolved.tried_label
+                );
+                std::process::exit(1);
+            }
         }
         if json {
             return;
         }
         if scans.is_empty() {
-            match &branch {
-                Some(branch) => println!(
-                    "Project '{}' has no scans on branch '{}'.",
-                    project_name, branch
-                ),
-                None => println!(
+            // An empty page past the first says where the list ends, not
+            // that there is nothing to list.
+            if let Some(page) = page.filter(|page| *page > 1) {
+                println!("Page {} has no scans.", page);
+                return;
+            }
+            if branch.is_none() && scan_type.is_none() {
+                println!(
                     "Project '{}' has no scans yet. Run 'corgea scan' to create one.",
                     project_name
-                ),
+                );
+                return;
             }
+            let kind = scan_type.map_or(String::new(), |t| format!("{} ", t.as_str()));
+            let on_branch = branch
+                .as_ref()
+                .map_or(String::new(), |b| format!(" on branch '{}'", b));
+            println!(
+                "Project '{}' has no {}scans{}.",
+                project_name, kind, on_branch
+            );
             return;
         }
         let mut table = vec![vec![

@@ -584,6 +584,7 @@ fn list_projects_conflicts_with_the_other_listings() {
         &["--code-quality"],
         &["--scan-id", "x"],
         &["--branch", "x"],
+        &["--scan-type", "full"],
         &["--project-name", "x"],
     ] {
         let mut args = vec!["--projects"];
@@ -622,26 +623,6 @@ fn list_without_branch_sends_no_branch_filter() {
     assert!(
         !hits.iter().any(|h| h.contains("branch=")),
         "hits: {hits:?}"
-    );
-}
-
-#[test]
-fn list_branch_with_no_scans_names_the_branch_and_exits_zero() {
-    // An unconfirmed project with an empty page is a miss without --branch;
-    // with it the empty page only says the branch has no scans.
-    let (url, _hits) = spawn_stub(projects_empty(), scans_empty(), issues_miss());
-    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
-    let out = run_list(&["--branch", "nope"], &url, &repo);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        stdout.contains("no scans on branch 'nope'"),
-        "stdout: {stdout}"
     );
 }
 
@@ -903,5 +884,234 @@ fn list_projects_json_leaves_out_a_credential_stored_in_a_repo_url() {
     assert_eq!(
         body["projects"][0]["repo_url"],
         "https://github.com/acme/api"
+    );
+}
+
+#[test]
+fn list_scan_type_is_sent_to_the_scan_list() {
+    for scan_type in ["full", "partial"] {
+        let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+        let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+        let out = run_list(&["--scan-type", scan_type], &url, &repo);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let hits = hits.lock().unwrap();
+        assert!(
+            hits.iter().any(|h| h.starts_with("/api/v1/scans?")
+                && h.contains(&format!("scan_type={scan_type}"))),
+            "hits: {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn list_without_scan_type_sends_no_scan_type_filter() {
+    let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&[], &url, &repo);
+    assert_eq!(out.status.code(), Some(0));
+    let hits = hits.lock().unwrap();
+    assert!(
+        !hits.iter().any(|h| h.contains("scan_type=")),
+        "hits: {hits:?}"
+    );
+}
+
+#[test]
+fn list_scan_type_rejects_unknown_values_and_issue_listings() {
+    let (url, _hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--scan-type", "incremental"], &url, &repo);
+    assert_eq!(out.status.code(), Some(2));
+    let out = run_list(&["--issues", "--scan-type", "full"], &url, &repo);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+/// `/scans` that has one scan, which no `branch` or `scan_type` filter matches.
+fn spawn_stub_with_scans_only_outside_the_filter(projects: String) -> (String, Hits) {
+    let routes = Routes {
+        projects: Some(projects),
+        ..Default::default()
+    };
+    common::spawn_recording_http_stub(move |path| {
+        if !path.starts_with("/api/v1/scans?") {
+            routes.answer(path)
+        } else if path.contains("branch=") || path.contains("scan_type=") {
+            ("200 OK", scans_empty())
+        } else {
+            ("200 OK", scans_one(CANON))
+        }
+    })
+}
+
+#[test]
+fn list_filter_matching_nothing_in_a_confirmed_project_exits_zero() {
+    for (args, message) in [
+        (&["--branch", "nope"][..], "has no scans on branch 'nope'."),
+        (&["--scan-type", "partial"], "has no partial scans."),
+        (
+            &["--scan-type", "full", "--branch", "nope"],
+            "has no full scans on branch 'nope'.",
+        ),
+    ] {
+        let (url, _hits) = spawn_stub(projects_match(), scans_empty(), issues_miss());
+        let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+        let out = run_list(args, &url, &repo);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains(message), "stdout: {stdout}");
+    }
+}
+
+#[test]
+fn list_filter_on_a_project_that_was_not_found_exits_one() {
+    // No project matched the repo and the name has no scans at all, filtered
+    // or not: the filter does not explain the empty page.
+    for args in [&["--branch", "nope"][..], &["--scan-type", "partial"]] {
+        let (url, _hits) = spawn_stub(projects_empty(), scans_empty(), issues_miss());
+        let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+        let out = run_list(args, &url, &repo);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "stdout: {stdout}");
+        assert!(
+            stderr.contains("No Corgea project found"),
+            "stderr: {stderr}"
+        );
+        assert!(!stdout.contains("has no"), "stdout: {stdout}");
+    }
+}
+
+#[test]
+fn list_filter_matching_nothing_in_an_unconfirmed_project_with_scans_exits_zero() {
+    // The repo lookup found nothing, but the legacy name has scans: the
+    // project exists and only the filter is empty.
+    for (args, message) in [
+        (&["--branch", "nope"][..], "has no scans on branch 'nope'."),
+        (&["--scan-type", "partial"], "has no partial scans."),
+    ] {
+        let (url, hits) = spawn_stub_with_scans_only_outside_the_filter(projects_empty());
+        let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+        let out = run_list(args, &url, &repo);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains(message), "stdout: {stdout}");
+        let hits = hits.lock().unwrap();
+        assert!(
+            hits.iter().any(|h| h.starts_with("/api/v1/scans?")
+                && !h.contains("branch=")
+                && !h.contains("scan_type=")),
+            "the project must be asked for any scan; hits: {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn list_filter_whose_project_check_fails_reports_the_failure_not_a_missing_project() {
+    // The filtered page is empty and the unfiltered request fails: that is a
+    // failed request, not proof the project is missing.
+    let routes = Routes {
+        projects: Some(projects_empty()),
+        ..Default::default()
+    };
+    let (url, _hits) = common::spawn_recording_http_stub(move |path| {
+        if !path.starts_with("/api/v1/scans?") {
+            routes.answer(path)
+        } else if path.contains("scan_type=") {
+            ("200 OK", scans_empty())
+        } else {
+            ("403 Forbidden", r#"{"status":"error"}"#.to_string())
+        }
+    });
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--scan-type", "partial"], &url, &repo);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr.contains("Unable to check whether the project has any scans"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("No Corgea project found"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn list_empty_later_page_names_the_page() {
+    let (url, _hits) = spawn_stub(
+        projects_match(),
+        r#"{"status":"ok","page":2,"total_pages":1,"scans":[]}"#.to_string(),
+        issues_miss(),
+    );
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--scan-type", "full", "--page", "2"], &url, &repo);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout.contains("Page 2 has no scans."), "stdout: {stdout}");
+    assert!(!stdout.contains("has no full scans"), "stdout: {stdout}");
+}
+
+/// `/scans` with one scan on page 1 and nothing on any later page.
+fn spawn_stub_with_one_page_of_scans(projects: String, first_page: String) -> (String, Hits) {
+    let routes = Routes {
+        projects: Some(projects),
+        ..Default::default()
+    };
+    common::spawn_recording_http_stub(move |path| {
+        if !path.starts_with("/api/v1/scans?") {
+            routes.answer(path)
+        } else if path.contains("page=1&") {
+            ("200 OK", first_page.clone())
+        } else {
+            (
+                "200 OK",
+                r#"{"status":"ok","page":2,"total_pages":1,"scans":[]}"#.to_string(),
+            )
+        }
+    })
+}
+
+#[test]
+fn list_page_past_the_end_of_an_unconfirmed_project_names_the_page() {
+    // No filter: the repo lookup found nothing, page 2 is empty, but the
+    // project has a scan on page 1, so it is not missing.
+    let (url, _hits) = spawn_stub_with_one_page_of_scans(projects_empty(), scans_one(CANON));
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--page", "2"], &url, &repo);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("Page 2 has no scans."), "stdout: {stdout}");
+}
+
+#[test]
+fn list_page_past_the_end_of_a_project_that_was_not_found_exits_one() {
+    let (url, _hits) = spawn_stub_with_one_page_of_scans(projects_empty(), scans_empty());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--page", "2"], &url, &repo);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr.contains("No Corgea project found"),
+        "stderr: {stderr}"
     );
 }

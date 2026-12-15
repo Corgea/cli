@@ -27,6 +27,7 @@ fn latest_scan_id(config: &Config, resolved: &utils::api::ResolvedProject) -> St
         Some(1),
         None,
         None,
+        None,
     ) {
         Ok(result) => result.scans.unwrap_or_default(),
         Err(e) => {
