@@ -444,8 +444,10 @@ const DOWNLOAD_ARGS: [(&str, bool, bool); 18] = [
     ("-t", true, false), ("--target", true, false),
 ];
 
-fn download_args(install_args: &[String]) -> Result<Vec<&String>, String> {
-    let mut out = Vec::new();
+/// The arguments to forward to `pip download`, and the spellings of the
+/// options it drops.
+fn download_args(install_args: &[String]) -> Result<(Vec<&String>, Vec<&str>), String> {
+    let (mut out, mut dropped) = (Vec::new(), Vec::new());
     let mut args = install_args.iter();
     while let Some(arg) = args.next() {
         let name = match arg.split_once('=') {
@@ -465,6 +467,8 @@ fn download_args(install_args: &[String]) -> Result<Vec<&String>, String> {
                 if forward {
                     out.push(arg);
                     out.extend(value);
+                } else {
+                    dropped.push(name);
                 }
             }
             None if super::parse::is_plain_requirement(arg) => out.push(arg),
@@ -475,18 +479,21 @@ fn download_args(install_args: &[String]) -> Result<Vec<&String>, String> {
             }
         }
     }
-    Ok(out)
+    Ok((out, dropped))
 }
 
-// shortcut: pip download resolves as if nothing were installed, so the checked
-// versions can differ from what an install outside `--target` brings in; pin
-// the installed versions into the download to close it.
+/// `pip download` resolves as if nothing were installed. `pip install`
+/// outside `--target` keeps an installed package that satisfies a requirement
+/// and upgrades one that does not, so when the download picks a version other
+/// than an installed one, a second download pins the installed versions. Its
+/// tree stands only when every package that is not installed resolves the
+/// same both ways; otherwise the install could bring in either.
 fn resolve_pip_tree_by_download(
     pip: &std::path::Path,
     install_args: &[String],
     parsed: &super::parse::ParsedInstall,
 ) -> Result<Vec<TreePackage>, String> {
-    let args = download_args(install_args)?;
+    let (args, dropped) = download_args(install_args)?;
     if let Some((file, reason)) = super::parse::unproven_requirements_file(parsed, true) {
         return Err(format!("{}: {reason}", file.display()));
     }
@@ -512,55 +519,171 @@ fn resolve_pip_tree_by_download(
         .filter(|o| o.status.success())
         .ok_or("pip config list failed")?;
     let listing = String::from_utf8_lossy(&config.stdout);
-    let keys: Vec<_> = listing
-        .lines()
-        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
-        .filter(|k| {
-            k.starts_with("install.")
-                || k.starts_with("download.")
-                || k.ends_with(".constraint")
-                || k.ends_with(".requirement")
-        })
-        .collect();
-    if !keys.is_empty() {
-        return Err(format!(
+    let config_sets = |declined: fn(&str) -> bool| {
+        let keys: Vec<_> = listing
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+            .filter(|k| declined(k))
+            .collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
             "pip config sets {}, which the fallback cannot check",
             keys.join(", ")
+        ))
+    };
+    config_sets(|k| {
+        k.starts_with("install.")
+            || k.starts_with("download.")
+            || k.ends_with(".constraint")
+            || k.ends_with(".requirement")
+    })?;
+    let norm = |n: &str| crate::vuln_api::Ecosystem::Pypi.normalize_name(n);
+    let requested = requested_names(parsed);
+    let download = |constraint: Option<&std::path::Path>| {
+        let work = tempfile::tempdir().map_err(|e| format!("create temp dir: {e}"))?;
+        let mut cmd = Command::new(pip);
+        // `--disable-pip-version-check` keeps pip's upgrade notice off the last
+        // stderr line, which becomes the failure reason.
+        cmd.args(["download", "--disable-pip-version-check", "--quiet", "-d"])
+            .arg(work.path())
+            .args(&args);
+        if let Some(constraint) = constraint {
+            cmd.arg("-c").arg(constraint);
+        }
+        cmd.args(["--only-binary", ":all:"]);
+        let output =
+            run_bounded(cmd, TREE_RESOLVE_TIMEOUT).map_err(|e| format!("run pip download: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("pip download failed: {}", stderr_tail(&output)));
+        }
+        let mut pkgs = Vec::new();
+        for entry in
+            std::fs::read_dir(work.path()).map_err(|e| format!("read download dir: {e}"))?
+        {
+            let path = entry.map_err(|e| format!("read download dir: {e}"))?.path();
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            if !file.ends_with(".whl") {
+                return Err(format!("pip download produced a non-wheel file: {file}"));
+            }
+            let (name, version) =
+                wheel_name_version(&path).map_err(|e| format!("read {file}: {e}"))?;
+            pkgs.push(TreePackage {
+                requested: requested.contains(&norm(&name)),
+                name,
+                version,
+                source: None,
+            });
+        }
+        if pkgs.is_empty() {
+            return Err("pip download produced no wheels".to_string());
+        }
+        Ok(pkgs)
+    };
+    let unpinned = download(None)?;
+    if dropped.iter().any(|o| matches!(*o, "-t" | "--target")) {
+        return Ok(unpinned);
+    }
+    // These change what `pip install` keeps or how it resolves, or make
+    // `pip list` show fewer packages than are installed.
+    config_sets(|k| {
+        matches!(
+            k.split_once('.'),
+            Some((
+                "global" | "list" | ":env:",
+                "path"
+                    | "exclude"
+                    | "target"
+                    | "upgrade"
+                    | "upgrade-strategy"
+                    | "force-reinstall"
+                    | "ignore-installed"
+                    | "use-deprecated"
+            ))
+        )
+    })?;
+    // `pip install` counts every distribution on `sys.path` as installed.
+    // `pip list` takes options that narrow or reformat its output from the
+    // environment or a config file, and the environment outranks every file.
+    let mut list = Command::new(pip);
+    list.args(["list", "--format=freeze", "--include-editable"])
+        .arg("--disable-pip-version-check")
+        .envs(
+            [
+                "PIP_LOCAL",
+                "PIP_USER",
+                "PIP_EDITABLE",
+                "PIP_OUTDATED",
+                "PIP_UPTODATE",
+                "PIP_NOT_REQUIRED",
+                "PIP_QUIET",
+                "PIP_VERBOSE",
+            ]
+            .map(|k| (k, "0")),
+        );
+    let list = run_bounded(list, PIP_PROBE_TIMEOUT)
+        .ok()
+        .filter(|o| o.status.success())
+        .ok_or("pip list failed")?;
+    let mut installed = std::collections::BTreeMap::new();
+    for line in String::from_utf8_lossy(&list.stdout).lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Each line becomes a line of the constraint file pip reads below.
+        let pin = line
+            .split_once("==")
+            .filter(|_| super::parse::is_plain_requirement(line) && !line.contains(';'))
+            .ok_or_else(|| format!("pip list printed `{line}`"))?;
+        installed.insert(norm(pin.0), pin.1.trim().to_string());
+    }
+    // `-U` upgrades every requested package. `requested_names` is exact for
+    // the command line only: pip also takes names from nested `-r` files.
+    let upgrade = dropped.iter().any(|o| matches!(*o, "-U" | "--upgrade"));
+    let from_files = upgrade && !parsed.requirements_files.is_empty();
+    if upgrade && !from_files {
+        installed.retain(|name, _| !requested.contains(name));
+    }
+    let kept = |p: &TreePackage| {
+        installed
+            .get(&norm(&p.name))
+            .is_none_or(|v| *v == p.version)
+    };
+    if unpinned.iter().all(kept) {
+        return Ok(unpinned);
+    }
+    if from_files {
+        return Err(
+            "`-U` with a requirements file and an installed package at another version".into(),
+        );
+    }
+    let pins = tempfile::NamedTempFile::new().map_err(|e| format!("create temp file: {e}"))?;
+    let lines: String = installed
+        .iter()
+        .map(|(n, v)| format!("{n}=={v}\n"))
+        .collect();
+    std::fs::write(pins.path(), lines).map_err(|e| format!("write constraints: {e}"))?;
+    let pinned = download(Some(pins.path()))
+        .map_err(|e| format!("with the installed versions pinned, {e}"))?;
+    let not_installed = |tree: &[TreePackage]| -> std::collections::BTreeMap<String, String> {
+        tree.iter()
+            .map(|p| (norm(&p.name), p.version.clone()))
+            .filter(|(name, _)| !installed.contains_key(name))
+            .collect()
+    };
+    let (before, after) = (not_installed(&unpinned), not_installed(&pinned));
+    if let Some(name) = before
+        .keys()
+        .chain(after.keys())
+        .find(|n| before.get(*n) != after.get(*n))
+    {
+        return Err(format!(
+            "{name} resolves differently with the installed versions pinned"
         ));
     }
-    let work = tempfile::tempdir().map_err(|e| format!("create temp dir: {e}"))?;
-    let mut cmd = Command::new(pip);
-    // `--disable-pip-version-check` keeps pip's upgrade notice off the last
-    // stderr line, which becomes the failure reason.
-    cmd.args(["download", "--disable-pip-version-check", "--quiet", "-d"])
-        .arg(work.path())
-        .args(args)
-        .args(["--only-binary", ":all:"]);
-    let output =
-        run_bounded(cmd, TREE_RESOLVE_TIMEOUT).map_err(|e| format!("run pip download: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("pip download failed: {}", stderr_tail(&output)));
-    }
-    let requested = requested_names(parsed);
-    let mut pkgs = Vec::new();
-    for entry in std::fs::read_dir(work.path()).map_err(|e| format!("read download dir: {e}"))? {
-        let path = entry.map_err(|e| format!("read download dir: {e}"))?.path();
-        let file = path.file_name().unwrap_or_default().to_string_lossy();
-        if !file.ends_with(".whl") {
-            return Err(format!("pip download produced a non-wheel file: {file}"));
-        }
-        let (name, version) = wheel_name_version(&path).map_err(|e| format!("read {file}: {e}"))?;
-        pkgs.push(TreePackage {
-            requested: requested.contains(&crate::vuln_api::Ecosystem::Pypi.normalize_name(&name)),
-            name,
-            version,
-            source: None,
-        });
-    }
-    if pkgs.is_empty() {
-        return Err("pip download produced no wheels".to_string());
-    }
-    Ok(pkgs)
+    Ok(pinned)
 }
 
 fn wheel_name_version(
@@ -1230,16 +1353,17 @@ mod tests {
     #[test]
     fn download_args_take_known_flags_and_plain_names_only() {
         #[rustfmt::skip]
-        let rows: [(&str, Result<&str, &str>); 15] = [
-            ("pkg==1.0 -r r.txt -c c.txt --pre --no-index", Ok("pkg==1.0 -r r.txt -c c.txt --pre --no-index")),
-            ("backports.zipfile", Ok("backports.zipfile")),
+        let rows: [(&str, Result<&str, &str>); 16] = [
+            ("pkg==1.0 -r r.txt -c c.txt --pre --no-index", Ok("pkg==1.0 -r r.txt -c c.txt --pre --no-index | ")),
+            ("backports.zipfile", Ok("backports.zipfile | ")),
             ("evil==1.0.tar.gz", Err("`evil==1.0.tar.gz`")),
             ("pkg>=1.zip", Err("`pkg>=1.zip`")),
             ("pkg===1.0.tar", Err("`pkg===1.0.tar`")),
             ("pkg[x]==1.0.tgz", Err("`pkg[x]==1.0.tgz`")),
             ("pkg==1.0+x.tar.gz", Err("`pkg==1.0+x.tar.gz`")),
-            ("-i https://x --extra-index-url=https://y -f ./w", Ok("-i https://x --extra-index-url=https://y -f ./w")),
-            ("--user -U --upgrade -t t --target=t --no-cache-dir pkg[x]>=1", Ok("--no-cache-dir pkg[x]>=1")),
+            ("-i https://x --extra-index-url=https://y -f ./w", Ok("-i https://x --extra-index-url=https://y -f ./w | ")),
+            ("--user -U --upgrade -t t --target=t --no-cache-dir pkg[x]>=1", Ok("--no-cache-dir pkg[x]>=1 | --user -U --upgrade -t --target")),
+            ("-i -t pkg", Ok("-i -t pkg | ")),
             ("-i -t ./local", Err("`./local`")),
             ("local/pkg", Err("`local/pkg`")),
             ("pkg-1.0.tar.gz[x]", Err("`pkg-1.0.tar.gz[x]`")),
@@ -1252,8 +1376,10 @@ mod tests {
                 Some(_) => vec![args.to_string()],
                 None => args.split(' ').map(str::to_string).collect(),
             };
-            let got = download_args(&args)
-                .map(|a| a.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" "));
+            let got = download_args(&args).map(|(forwarded, dropped)| {
+                let forwarded: Vec<_> = forwarded.iter().map(|s| s.as_str()).collect();
+                format!("{} | {}", forwarded.join(" "), dropped.join(" "))
+            });
             match want {
                 Ok(want) => assert_eq!(got.as_deref(), Ok(want), "{args:?}"),
                 Err(needle) => assert!(

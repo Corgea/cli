@@ -344,7 +344,17 @@ a temp dir, never touching your lockfile), and `uv pip install` / `uv add` /
 `uv pip sync` resolve theirs via `uv pip compile`; every resolved package is
 verdicted, so a flagged **transitive** dependency blocks the install too,
 labeled by provenance (`(transitive)`, `(from requirements)`,
-`(already in package.json)`, `(locked)`). `uv sync` is gated from `uv.lock`
+`(already in package.json)`, `(locked)`). Below pip 22.2 and outside `-t`,
+`pip install` keeps an installed version that satisfies a requirement where
+`pip download` picks the newest, so when a downloaded version differs from one
+`pip list` shows installed, the gate downloads again with the installed
+versions as constraints and checks that tree. With `-U`, the packages named
+on the command line count as not installed. If any package that is not
+installed then resolves differently, or `pip list` fails, or `-U` comes with a
+requirements file, or pip config or `PIP_*` sets `path`, `exclude`, `target`,
+`upgrade`, `upgrade-strategy`, `force-reinstall`, `ignore-installed` or
+`use-deprecated`, it cannot tell which tree the install brings in and falls
+back to named-only. `uv sync` is gated from `uv.lock`
 (found like uv finds it — nearest ancestor). `bun add`/`a`, `install`/`i`, `update`/`up`
 and `ci` (`-d`/`-D`/`-g` too) resolve via an isolated `bun <verb> --lockfile-only
 --ignore-scripts`; `bun add -g` resolves in an empty project. `yarn` and `pnpm` have no safe
@@ -467,7 +477,8 @@ The gate is a wrapper, not an enforcement boundary. By design it cannot catch:
 - **Named-only fallback** — when a dry-run fails (broken resolution; below
   pip 22.2, any other option, a path, URL, archive or `-e`
   requirement, pip config `[install]`/`[download]` or a config/`PIP_*`
-  constraint or requirement file, or a failed download),
+  constraint or requirement file, a failed download or `pip config list`, or an installed
+  package that changes the tree in a way the gate cannot settle),
   `--prefix`/`-C` redirects npm's root, or a `-g` install is not a named,
   plainly global one (see above), transitive dependencies install unchecked
   behind the printed warning.
