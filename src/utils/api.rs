@@ -541,11 +541,22 @@ where
     }
 }
 
+/// What to do just before the process exits from inside a request: the
+/// full-screen window gives the terminal back here.
+static BEFORE_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub fn set_before_exit(hook: fn()) {
+    let _ = BEFORE_EXIT.set(hook);
+}
+
 fn check_for_warnings(headers: &HeaderMap, status: StatusCode) {
     if should_warn_deprecated(headers) {
         log::warn!("This version of the Corgea plugin is deprecated. Please upgrade to the latest version to ensure continued support and better performance.");
     }
     if status == StatusCode::GONE {
+        if let Some(before_exit) = BEFORE_EXIT.get() {
+            before_exit();
+        }
         log::error!("Support for this extension version has dropped. Please upgrade Corgea extension immediately to continue using it.");
         std::process::exit(1);
     }
@@ -1033,6 +1044,232 @@ pub fn get_scan_issues(
     scan_id: Option<String>,
     show_false_positives: bool,
 ) -> Result<ProjectIssuesResponse, Box<dyn std::error::Error>> {
+    request_scan_issues(
+        url,
+        project,
+        page,
+        page_size,
+        scan_id,
+        show_false_positives,
+        Vec::new(),
+    )
+}
+
+/// What an issue listing is narrowed to. The server does the narrowing, so a
+/// filter covers the whole scan, not only the pages already fetched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IssueFilters {
+    /// Matched against the classification and the file path.
+    pub search: String,
+    /// Any of `CR`, `HI`, `ME`, `LO`. Empty means every urgency.
+    pub urgencies: Vec<String>,
+    /// Any of the issue statuses (`open`, `fixed`, ...). Empty means every
+    /// status but false positive, which a listing leaves out unless asked.
+    pub statuses: Vec<String>,
+    /// CWE ids such as `CWE-798`; an issue of any of them matches. Empty
+    /// means every classification.
+    pub cwes: Vec<String>,
+    /// CWE ids whose issues are left out. An issue with no CWE is kept.
+    pub cwes_excluded: Vec<String>,
+    /// The path of the one file whose issues are wanted, matched whole.
+    pub file: Option<String>,
+}
+
+impl IssueFilters {
+    pub fn is_empty(&self) -> bool {
+        self.search.trim().is_empty()
+            && self.urgencies.is_empty()
+            && self.statuses.is_empty()
+            && self.cwes.is_empty()
+            && self.cwes_excluded.is_empty()
+            && self.file.is_none()
+    }
+
+    /// A listing leaves false positives out unless asked for them.
+    fn wants_false_positives(&self) -> bool {
+        self.statuses
+            .iter()
+            .any(|status| status == "false_positive")
+    }
+
+    fn query_params(&self) -> Vec<(&'static str, String)> {
+        let mut params = Vec::new();
+        if !self.search.trim().is_empty() {
+            params.push(("search", self.search.trim().to_string()));
+        }
+        if !self.urgencies.is_empty() {
+            params.push(("urgency", self.urgencies.join(",")));
+        }
+        if !self.statuses.is_empty() {
+            params.push(("status", self.statuses.join(",")));
+        }
+        if !self.cwes.is_empty() {
+            params.push(("cwe", self.cwes.join(",")));
+        }
+        if !self.cwes_excluded.is_empty() {
+            params.push(("cwe_exclude", self.cwes_excluded.join(",")));
+        }
+        if let Some(file) = &self.file {
+            params.push(("file_path_exact", file.clone()));
+        }
+        params
+    }
+}
+
+/// What a listing of issue groups groups by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IssueGrouping {
+    Cwe,
+    FilePath,
+}
+
+impl IssueGrouping {
+    fn code(self) -> &'static str {
+        match self {
+            IssueGrouping::Cwe => "cwe",
+            IssueGrouping::FilePath => "file_path",
+        }
+    }
+}
+
+#[derive(Deserialize, Debug)]
+pub struct IssueGroupsResponse {
+    pub status: String,
+    #[serde(default)]
+    pub groups: Vec<IssueGroup>,
+    #[serde(default)]
+    pub total_pages: u32,
+    #[serde(default)]
+    pub total_groups: u32,
+}
+
+/// The issues of one CWE or of one file, counted.
+#[derive(Deserialize, Debug, Clone)]
+pub struct IssueGroup {
+    pub cwe: Option<IssueGroupCwe>,
+    pub file: Option<IssueGroupFile>,
+    pub issue_count: u32,
+    pub breakdown: Option<IssueGroupBreakdown>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct IssueGroupCwe {
+    pub id: String,
+    pub name: Option<String>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct IssueGroupFile {
+    pub path: String,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct IssueGroupBreakdown {
+    /// Keyed by urgency code: `CR`, `HI`, `ME`, `LO`.
+    #[serde(default)]
+    pub by_urgency: HashMap<String, u32>,
+}
+
+/// Which groups of issues to ask for.
+pub struct IssueGroupsQuery<'a> {
+    pub project: &'a str,
+    /// The scan whose issues are grouped; the project's latest without one.
+    pub scan_id: Option<&'a str>,
+    /// The code-quality issues instead of the security ones.
+    pub quality: bool,
+    pub grouping: IssueGrouping,
+    pub filters: &'a IssueFilters,
+    pub page: u16,
+    pub page_size: u16,
+}
+
+fn issue_groups_request(
+    url: &str,
+    query: &IssueGroupsQuery,
+) -> (String, Vec<(&'static str, String)>) {
+    let project = vec![("project", query.project.to_string())];
+    let (endpoint, mut query_params) = match (query.scan_id, query.quality) {
+        (Some(scan_id), false) => (
+            format!("{url}{API_BASE}/scan/{scan_id}/issues/groups"),
+            vec![],
+        ),
+        (Some(scan_id), true) => (
+            format!("{url}{API_BASE}/scan/{scan_id}/issues/quality/groups"),
+            vec![],
+        ),
+        (None, false) => (format!("{url}{API_BASE}/issues/groups"), project),
+        (None, true) => (
+            format!("{url}{API_BASE}/issues/code-quality/groups"),
+            project,
+        ),
+    };
+    query_params.push(("group_by", query.grouping.code().to_string()));
+    query_params.push(("breakdown", "true".to_string()));
+    query_params.push(("page", query.page.to_string()));
+    query_params.push(("page_size", query.page_size.to_string()));
+    if query.filters.wants_false_positives() {
+        query_params.push(("show_false_positives", "true".to_string()));
+    }
+    query_params.extend(query.filters.query_params());
+    (endpoint, query_params)
+}
+
+/// The issues a query's filters leave, grouped and counted by the server.
+pub fn get_issue_groups(
+    url: &str,
+    query: &IssueGroupsQuery,
+) -> Result<IssueGroupsResponse, Box<dyn std::error::Error>> {
+    let (endpoint, query_params) = issue_groups_request(url, query);
+    debug(&format!("Sending request to URL: {}", endpoint));
+    debug(&format!("Query params: {:?}", query_params));
+    let response = http_client()
+        .get(&endpoint)
+        .query(&query_params)
+        .send()
+        .map_err(|e| format!("Failed to send request: {}", e))?;
+    check_for_warnings(response.headers(), response.status());
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Request failed with status: {}", status).into());
+    }
+    let groups: IssueGroupsResponse = response
+        .json()
+        .map_err(|e| format!("Failed to parse response: {}", e))?;
+    if groups.status == "no_project_found" {
+        return Err("Project not found 404".into());
+    }
+    Ok(groups)
+}
+
+/// `get_scan_issues` narrowed by `filters`.
+pub fn get_filtered_scan_issues(
+    url: &str,
+    project: &str,
+    page: u16,
+    page_size: u16,
+    scan_id: Option<String>,
+    filters: &IssueFilters,
+) -> Result<ProjectIssuesResponse, Box<dyn std::error::Error>> {
+    request_scan_issues(
+        url,
+        project,
+        Some(page),
+        Some(page_size),
+        scan_id,
+        filters.wants_false_positives(),
+        filters.query_params(),
+    )
+}
+
+fn request_scan_issues(
+    url: &str,
+    project: &str,
+    page: Option<u16>,
+    page_size: Option<u16>,
+    scan_id: Option<String>,
+    show_false_positives: bool,
+    filter_params: Vec<(&'static str, String)>,
+) -> Result<ProjectIssuesResponse, Box<dyn std::error::Error>> {
     // Project names can contain `&`/`?`/`#`, so use `query`, not `format!`.
     let (url, mut query_params) = match scan_id {
         Some(scan_id) => (
@@ -1051,6 +1288,7 @@ pub fn get_scan_issues(
     if show_false_positives {
         query_params.push(("show_false_positives", "true".to_string()));
     }
+    query_params.extend(filter_params);
     let client = http_client();
 
     debug(&format!("Sending request to URL: {}", url));
@@ -1131,12 +1369,42 @@ pub fn get_quality_issues(
 ) -> Result<ProjectIssuesResponse, Box<dyn std::error::Error>> {
     let (endpoint, query_params) =
         quality_issues_request(url, project, page, page_size, scan_id.as_deref());
+    send_quality_issues_request(&endpoint, &query_params)
+}
+
+/// `get_quality_issues` narrowed by `filters`.
+pub fn get_filtered_quality_issues(
+    url: &str,
+    project: &str,
+    page: u16,
+    page_size: u16,
+    scan_id: Option<String>,
+    filters: &IssueFilters,
+) -> Result<ProjectIssuesResponse, Box<dyn std::error::Error>> {
+    let (endpoint, mut query_params) = quality_issues_request(
+        url,
+        project,
+        Some(page),
+        Some(page_size),
+        scan_id.as_deref(),
+    );
+    if filters.wants_false_positives() {
+        query_params.push(("show_false_positives", "true".to_string()));
+    }
+    query_params.extend(filters.query_params());
+    send_quality_issues_request(&endpoint, &query_params)
+}
+
+fn send_quality_issues_request(
+    endpoint: &str,
+    query_params: &[(&'static str, String)],
+) -> Result<ProjectIssuesResponse, Box<dyn std::error::Error>> {
     let client = http_client();
 
     debug(&format!("Sending request to URL: {}", endpoint));
     debug(&format!("Query params: {:?}", query_params));
 
-    let response = match client.get(&endpoint).query(&query_params).send() {
+    let response = match client.get(endpoint).query(query_params).send() {
         Ok(res) => {
             check_for_warnings(res.headers(), res.status());
             res
@@ -1350,7 +1618,29 @@ pub fn get_scan_report(
 }
 
 pub fn get_issue(url: &str, issue: &str) -> Result<FullIssueResponse, Box<dyn std::error::Error>> {
-    let url = format!("{}{}/issue/{}?include_metadata=true", url, API_BASE, issue);
+    request_issue(url, issue, false)
+}
+
+/// `get_issue`, also asking the server to start generating a fix when the
+/// issue has none. It answers at once: while the fix is being made the issue's
+/// `auto_fix_suggestion.status` reads `generating`, and asking again is how to
+/// find out it is done. A server without on-demand fixes ignores the request.
+pub fn get_issue_generating_fix(
+    url: &str,
+    issue: &str,
+) -> Result<FullIssueResponse, Box<dyn std::error::Error>> {
+    request_issue(url, issue, true)
+}
+
+fn request_issue(
+    url: &str,
+    issue: &str,
+    generate_fix: bool,
+) -> Result<FullIssueResponse, Box<dyn std::error::Error>> {
+    let mut url = format!("{}{}/issue/{}?include_metadata=true", url, API_BASE, issue);
+    if generate_fix {
+        url.push_str("&generate_fix=true");
+    }
     let client = http_client();
     debug(&format!("Sending request to URL: {}", url));
     let response = match client.get(&url).send() {
@@ -1841,6 +2131,34 @@ pub struct ProjectsResponse {
     pub projects: Vec<ProjectSummary>,
     #[serde(default)]
     pub total_pages: Option<u32>,
+    #[serde(default)]
+    pub total_projects: Option<u32>,
+}
+
+/// One page of the projects the caller can see, by name. A non-empty `name`
+/// keeps only the projects whose name contains it.
+pub fn list_projects(
+    url: &str,
+    name: &str,
+    page: u16,
+    page_size: u16,
+) -> Result<ProjectsResponse, Box<dyn std::error::Error>> {
+    let request_url = format!("{}{}/projects", url, API_BASE);
+    let mut query = vec![
+        ("sort_by", "name".to_string()),
+        ("page", page.to_string()),
+        ("page_size", page_size.to_string()),
+    ];
+    if !name.is_empty() {
+        query.push(("name", name.to_string()));
+    }
+    let response = http_client().get(&request_url).query(&query).send()?;
+    check_for_warnings(response.headers(), response.status());
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("/projects request failed: HTTP {}", status).into());
+    }
+    Ok(serde_json::from_str(&response.text()?)?)
 }
 
 const PROJECTS_PAGE_SIZE: u16 = 50;
@@ -2187,9 +2505,22 @@ pub fn verify_token(corgea_url: &str) -> Result<bool, Box<dyn Error>> {
 
         Ok(body.get("status").map(|s| s == "ok").unwrap_or(false))
     } else {
-        Err(format!("Request failed with status: {}", response.status()).into())
+        Err(StatusError(response.status()).into())
     }
 }
+
+/// The server answered, with a status that is not a success. A caller that
+/// treats some statuses differently reads the status here, not the message.
+#[derive(Debug)]
+pub struct StatusError(pub StatusCode);
+
+impl std::fmt::Display for StatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Request failed with status: {}", self.0)
+    }
+}
+
+impl Error for StatusError {}
 
 /// The version the webapp at `corgea_url` reports for itself.
 ///
@@ -2415,6 +2746,148 @@ pub fn get_all_sca_issues(
     }
 
     Ok(all_issues)
+}
+
+/// The listings of findings that are not code issues, by the path the server
+/// serves each from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FindingKind {
+    Dependencies,
+    Container,
+    Iac,
+}
+
+impl FindingKind {
+    fn path(self) -> &'static str {
+        match self {
+            FindingKind::Dependencies => "sca",
+            FindingKind::Container => "container",
+            FindingKind::Iac => "iac",
+        }
+    }
+}
+
+/// What a dependency, container or IaC listing is narrowed to, on the server.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FindingFilters {
+    pub search: String,
+    /// Any of `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`. Empty means every severity.
+    pub severities: Vec<String>,
+    /// One of the finding statuses (`open`, `fixed`, ...). The IaC listing
+    /// has no status to narrow by.
+    pub status: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct FindingsResponse<T> {
+    pub status: String,
+    #[serde(default = "Vec::new")]
+    pub issues: Vec<T>,
+    #[serde(default)]
+    pub total_pages: u32,
+    #[serde(default)]
+    pub total_issues: u32,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct IacIssue {
+    pub id: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub message: Option<String>,
+    pub resolution: Option<String>,
+    pub severity: Option<String>,
+    pub rule_id: Option<String>,
+    pub provider: Option<String>,
+    pub service: Option<String>,
+    pub iac_type: Option<String>,
+    pub primary_url: Option<String>,
+    pub location: IacLocation,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct IacLocation {
+    pub path: Option<String>,
+    pub start_line: Option<u32>,
+}
+
+fn findings_request(
+    url: &str,
+    kind: FindingKind,
+    project: &str,
+    scan_id: Option<&str>,
+    filters: &FindingFilters,
+    page: u16,
+    page_size: u16,
+) -> (String, Vec<(&'static str, String)>) {
+    // Project names can contain `&`/`?`/`#`, so use `query`, not `format!`.
+    let (endpoint, mut query_params) = match scan_id {
+        Some(scan_id) => (
+            format!("{url}{API_BASE}/scan/{scan_id}/issues/{}", kind.path()),
+            vec![],
+        ),
+        None => (
+            format!("{url}{API_BASE}/issues/{}", kind.path()),
+            vec![("project", project.to_string())],
+        ),
+    };
+    query_params.push(("page", page.to_string()));
+    query_params.push(("page_size", page_size.to_string()));
+    if !filters.search.trim().is_empty() {
+        query_params.push(("search", filters.search.trim().to_string()));
+    }
+    if !filters.severities.is_empty() {
+        query_params.push(("severity", filters.severities.join(",")));
+    }
+    if let Some(status) = &filters.status {
+        query_params.push(("status", status.clone()));
+    }
+    (endpoint, query_params)
+}
+
+/// One page of a scan's findings of `kind`: `scan_id`'s, or those of
+/// `project`'s latest scan. Dependency and container findings are
+/// `SCAIssue`s, IaC findings `IacIssue`s.
+pub fn get_findings<T: serde::de::DeserializeOwned>(
+    url: &str,
+    kind: FindingKind,
+    project: &str,
+    scan_id: Option<&str>,
+    filters: &FindingFilters,
+    page: u16,
+    page_size: u16,
+) -> Result<FindingsResponse<T>, Box<dyn std::error::Error>> {
+    let (endpoint, query_params) =
+        findings_request(url, kind, project, scan_id, filters, page, page_size);
+    debug(&format!("Sending request to URL: {}", endpoint));
+    debug(&format!("Query params: {:?}", query_params));
+    let response = http_client()
+        .get(&endpoint)
+        .query(&query_params)
+        .send()
+        .map_err(|e| format!("Failed to send request: {}", e))?;
+    check_for_warnings(response.headers(), response.status());
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().unwrap_or_default();
+        debug(&format!(
+            "Findings request failed: HTTP {}. Response body: {}",
+            status, body
+        ));
+        return Err(format!("Request failed with status: {}", status).into());
+    }
+    let response_text = response.text()?;
+    let findings: FindingsResponse<T> = serde_json::from_str(&response_text).map_err(|e| {
+        debug(&format!(
+            "Failed to parse response: {}. Response body: {}",
+            e, response_text
+        ));
+        format!("Failed to parse response: {}", e)
+    })?;
+    if findings.status == "no_project_found" {
+        return Err("Project not found 404".into());
+    }
+    Ok(findings)
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -2862,6 +3335,168 @@ pub struct SCAIssuesResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_filters_become_the_listing_query() {
+        let filters = IssueFilters {
+            search: "  sql ".to_string(),
+            urgencies: vec!["CR".to_string(), "HI".to_string()],
+            statuses: vec!["open".to_string(), "false_positive".to_string()],
+            cwes: vec!["CWE-798".to_string(), "CWE-862".to_string()],
+            cwes_excluded: vec!["CWE-89".to_string(), "CWE-79".to_string()],
+            file: Some("app/db.py".to_string()),
+        };
+        assert_eq!(
+            filters.query_params(),
+            vec![
+                ("search", "sql".to_string()),
+                ("urgency", "CR,HI".to_string()),
+                ("status", "open,false_positive".to_string()),
+                ("cwe", "CWE-798,CWE-862".to_string()),
+                ("cwe_exclude", "CWE-89,CWE-79".to_string()),
+                ("file_path_exact", "app/db.py".to_string()),
+            ]
+        );
+        assert!(!filters.is_empty());
+        assert!(filters.wants_false_positives());
+    }
+
+    #[test]
+    fn a_findings_listing_is_asked_of_the_scan_or_of_the_project() {
+        let filters = FindingFilters {
+            search: " yaml ".to_string(),
+            severities: vec!["CRITICAL".to_string(), "HIGH".to_string()],
+            status: Some("open".to_string()),
+        };
+        let (endpoint, query) = findings_request(
+            "https://corgea.example",
+            FindingKind::Container,
+            "shop & co",
+            None,
+            &filters,
+            2,
+            30,
+        );
+        assert_eq!(endpoint, "https://corgea.example/api/v1/issues/container");
+        assert_eq!(
+            query,
+            vec![
+                ("project", "shop & co".to_string()),
+                ("page", "2".to_string()),
+                ("page_size", "30".to_string()),
+                ("search", "yaml".to_string()),
+                ("severity", "CRITICAL,HIGH".to_string()),
+                ("status", "open".to_string()),
+            ]
+        );
+
+        let (endpoint, query) = findings_request(
+            "https://corgea.example",
+            FindingKind::Iac,
+            "shop",
+            Some("scan-1"),
+            &FindingFilters::default(),
+            1,
+            1,
+        );
+        assert_eq!(
+            endpoint,
+            "https://corgea.example/api/v1/scan/scan-1/issues/iac"
+        );
+        assert_eq!(
+            query,
+            vec![("page", "1".to_string()), ("page_size", "1".to_string())]
+        );
+    }
+
+    #[test]
+    fn issue_groups_are_asked_of_the_scan_or_of_the_project() {
+        let filters = IssueFilters {
+            statuses: vec!["false_positive".to_string()],
+            ..IssueFilters::default()
+        };
+        let (endpoint, query) = issue_groups_request(
+            "https://corgea.example",
+            &IssueGroupsQuery {
+                project: "shop",
+                scan_id: None,
+                quality: false,
+                grouping: IssueGrouping::FilePath,
+                filters: &filters,
+                page: 2,
+                page_size: 100,
+            },
+        );
+        assert_eq!(endpoint, "https://corgea.example/api/v1/issues/groups");
+        assert_eq!(
+            query,
+            vec![
+                ("project", "shop".to_string()),
+                ("group_by", "file_path".to_string()),
+                ("breakdown", "true".to_string()),
+                ("page", "2".to_string()),
+                ("page_size", "100".to_string()),
+                ("show_false_positives", "true".to_string()),
+                ("status", "false_positive".to_string()),
+            ]
+        );
+        let (endpoint, query) = issue_groups_request(
+            "https://corgea.example",
+            &IssueGroupsQuery {
+                project: "shop",
+                scan_id: Some("scan-1"),
+                quality: true,
+                grouping: IssueGrouping::Cwe,
+                filters: &IssueFilters::default(),
+                page: 1,
+                page_size: 100,
+            },
+        );
+        assert_eq!(
+            endpoint,
+            "https://corgea.example/api/v1/scan/scan-1/issues/quality/groups"
+        );
+        assert_eq!(query[0], ("group_by", "cwe".to_string()));
+    }
+
+    #[test]
+    fn an_issue_group_reads_its_count_and_its_urgencies() {
+        let answer: IssueGroupsResponse = serde_json::from_str(
+            r#"{"status": "ok", "page": 1, "total_pages": 1, "total_groups": 2, "groups": [
+                {"cwe": {"id": "CWE-89", "name": "SQL Injection", "description": "x"},
+                 "issue_count": 3,
+                 "breakdown": {"by_urgency": {"CR": 2, "HI": 1, "ME": 0, "LO": 0}, "by_status": {"open": 3}}},
+                {"file": {"path": "app/db.py", "name": "db.py"}, "issue_count": 1}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(answer.total_groups, 2);
+        assert_eq!(answer.groups[0].cwe.as_ref().unwrap().id, "CWE-89");
+        assert_eq!(
+            answer.groups[0].breakdown.as_ref().unwrap().by_urgency["CR"],
+            2
+        );
+        assert_eq!(answer.groups[1].file.as_ref().unwrap().path, "app/db.py");
+        assert!(answer.groups[1].breakdown.is_none());
+    }
+
+    #[test]
+    fn a_findings_answer_without_a_project_has_no_rows_to_read() {
+        let answer: FindingsResponse<IacIssue> =
+            serde_json::from_str(r#"{"status": "no_project_found"}"#).unwrap();
+        assert_eq!(answer.status, "no_project_found");
+        assert!(answer.issues.is_empty());
+    }
+
+    #[test]
+    fn no_issue_filters_add_nothing_to_the_query() {
+        let filters = IssueFilters {
+            search: "   ".to_string(),
+            ..IssueFilters::default()
+        };
+        assert!(filters.query_params().is_empty());
+        assert!(filters.is_empty());
+    }
 
     fn baseline_param_sent(
         name: &str,

@@ -6,6 +6,7 @@ mod images;
 mod include_rules;
 mod incremental;
 mod inspect;
+mod interactive;
 mod list;
 mod log;
 mod manifest;
@@ -396,6 +397,16 @@ enum Commands {
         diff: bool,
 
         id: String,
+    },
+    /// Browse the project's scans and issues in a full-screen window: run a
+    /// scan, filter issues, read their fixes, and apply a fix to the working
+    /// tree and commit it
+    Interactive {
+        #[arg(
+            long,
+            help = "The name of the Corgea project. Defaults to the project of the current git repository, otherwise to the current directory name."
+        )]
+        project_name: Option<String>,
     },
     /// Setup a git hook, currently only pre-commit is supported
     SetupHooks {
@@ -1168,6 +1179,11 @@ fn main() {
         }) => {
             verify_token_and_exit_when_fail(&corgea_config);
             inspect::run(&corgea_config, issue, json, summary, fix, diff, id)
+        }
+        Some(Commands::Interactive { project_name }) => {
+            // Not gated on a token: the window checks it itself, and is where
+            // to log in or point at another server when the check fails.
+            interactive::run(&corgea_config, project_name.clone());
         }
         Some(Commands::SetupHooks { default_config }) => {
             setup_hooks::setup_pre_commit_hook(*default_config);
