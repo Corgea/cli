@@ -2,15 +2,26 @@ use crate::config::Config;
 use crate::scanners;
 use crate::utils;
 use std::time::SystemTime;
-pub fn run(
-    config: &Config,
-    issues: &bool,
-    json: &bool,
-    summary: &bool,
-    fix_explanation: &bool,
-    fix_diff: &bool,
-    id: &String,
-) {
+pub struct InspectArgs<'a> {
+    pub issues: &'a bool,
+    pub json: &'a bool,
+    pub summary: &'a bool,
+    pub fix_explanation: &'a bool,
+    pub fix_diff: &'a bool,
+    pub include_reachability: bool,
+    pub id: &'a String,
+}
+
+pub fn run(config: &Config, args: InspectArgs) {
+    let InspectArgs {
+        issues,
+        json,
+        summary,
+        fix_explanation,
+        fix_diff,
+        include_reachability,
+        id,
+    } = args;
     fn print_section(title: &str, value: impl ToString) {
         println!("{:<15}: {}", title, value.to_string());
         println!("-------------------------");
@@ -18,7 +29,8 @@ pub fn run(
     println!();
     if *issues {
         let show_everything = !*summary && !*fix_explanation && !*fix_diff;
-        let issue_details = match utils::api::get_issue(&config.get_url(), id) {
+        let issue_details = match utils::api::get_issue(&config.get_url(), id, include_reachability)
+        {
             Ok(issue) => issue,
             Err(e) => {
                 log::error!(
@@ -78,6 +90,11 @@ pub fn run(
                 }
                 println!("-------------------------");
             }
+        }
+        // Shown with every section choice: the flag asks for it, so --fix or
+        // --diff alone must not fetch it and then print nothing.
+        if include_reachability {
+            print_reachability(issue_details.issue.reachability.as_ref());
         }
         if let Some(ref details) = issue_details.issue.details {
             if let Some(ref explanation) = details.explanation {
@@ -158,4 +175,59 @@ pub fn run(
             print_section("Total Issues", total_issues);
         };
     }
+}
+
+/// The reachability block of `inspect --issue --include-reachability`: whether
+/// an endpoint reaches the issue, how many do, and which.
+fn print_reachability(reachability: Option<&serde_json::Value>) {
+    let Some(reachability) = reachability else {
+        println!("{:<15}: N/A", "Reachable");
+        println!("-------------------------");
+        return;
+    };
+    let is_reachable = reachability
+        .get("is_reachable")
+        .and_then(|value| value.as_bool());
+    let endpoints = reachability
+        .get("endpoints")
+        .and_then(|value| value.as_array());
+    // Without the endpoint list, the count the server sent is the only
+    // number there is; with neither, the count is not known, not zero.
+    let endpoint_count = match endpoints {
+        Some(endpoints) => endpoints.len().to_string(),
+        None => reachability
+            .get("endpoint_count")
+            .and_then(|value| value.as_u64())
+            .map_or("N/A".to_string(), |count| count.to_string()),
+    };
+    let endpoints = endpoints.map(Vec::as_slice).unwrap_or_default();
+    println!(
+        "{:<15}: {}",
+        "Reachable",
+        is_reachable.map_or("N/A".to_string(), |value| value.to_string())
+    );
+    println!("-------------------------");
+    println!("{:<15}: {}", "Endpoint Count", endpoint_count);
+    println!("-------------------------");
+    if endpoints.is_empty() {
+        return;
+    }
+    println!("Endpoints:");
+    for endpoint in endpoints {
+        let text = |field: &str| endpoint.get(field).and_then(|value| value.as_str());
+        let mut line = format!(
+            "  {} {}",
+            text("method").unwrap_or("?"),
+            text("path").unwrap_or("?")
+        );
+        if let Some(file_path) = text("file_path") {
+            line.push_str(&format!(" ({file_path}"));
+            if let Some(line_number) = endpoint.get("line_number").and_then(|v| v.as_u64()) {
+                line.push_str(&format!(":{line_number}"));
+            }
+            line.push(')');
+        }
+        println!("{line}");
+    }
+    println!("-------------------------");
 }

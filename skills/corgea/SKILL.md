@@ -160,6 +160,8 @@ corgea ls --branch main                        # Scans of one branch
 corgea ls --scan-type full                     # Full scans only (or: partial)
 corgea ls --issues --scan-id SCAN_ID           # Issues for a scan
 corgea ls --sca-issues                         # SCA (dependency) issues
+corgea ls --issues --scan-id SCAN_ID --include-reachability  # Adds Reachable and Endpoints columns
+corgea ls --sca-issues --include-reachability  # Adds a Reachability status column
 corgea ls --code-quality                       # Code quality issues
 corgea ls --issues --page 2 --page-size 10     # Pagination
 corgea ls --issues --scan-id SCAN_ID --json    # JSON output
@@ -171,6 +173,7 @@ corgea ls --issues --scan-id SCAN_ID --json    # JSON output
 | `--sca-issues` | `-c` | List SCA issues |
 | `--code-quality` | `-q` | List code quality issues (alias `--quality`) |
 | `--scan-id` | `-s` | Filter to a scan |
+| `--include-reachability` | | With `--issues` or `--sca-issues`: add reachability columns; in `--json` each issue gains a `reachability` object |
 | `--branch` | | Scans of this branch only (exact name; scan listing only) |
 | `--scan-type` | | `full` or `partial` scans only (scan listing only). Partial means the scan covered a list of files, such as a pull request scan. Not the `--scan-type` of `corgea scan`: a `corgea scan --scan-type secrets` run covers the whole project and is listed as full |
 | `--page` | `-p` | Page number |
@@ -186,6 +189,7 @@ corgea inspect --issue --summary ISSUE_ID      # Summary only
 corgea inspect --issue --fix ISSUE_ID          # Fix explanation only
 corgea inspect --issue --diff ISSUE_ID         # Diff only
 corgea inspect --issue --json ISSUE_ID         # JSON output
+corgea inspect --issue --include-reachability ISSUE_ID  # Adds whether it is reachable and from which endpoints
 ```
 
 Issue summaries include a "Scanner Metadata" section when the originating scanner reported identifiers (for Fortify: `instance_id`, `class_id`, `kingdom`, `category`, `analyzer`, `build_id`). With `--json` they appear under `issue.metadata` (the issue's scanner identifiers) and `issue.scanner_metadata` (the fix analysis copy).

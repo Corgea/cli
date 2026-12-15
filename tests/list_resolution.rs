@@ -417,6 +417,172 @@ fn list_issues_with_scan_id_skips_project_resolution() {
     );
 }
 
+// --- --include-reachability ------------------------------------------------
+
+/// A scan's issue page whose one issue carries the listing's reachability.
+fn scan_issues_with_reachability() -> String {
+    r#"{"status":"ok","page":1,"total_pages":1,"total_issues":1,"issues":[{"id":"issue-abc","scan_id":"scan-xyz","status":"open","urgency":"high","created_at":"2026-01-01T00:00:00Z","classification":{"id":"CWE-89","name":"SQL Injection","description":null},"location":{"file":{"name":"app.py","language":"python","path":"src/app.py"},"line_number":42,"project":{"name":"p","branch":null,"git_sha":null}},"details":null,"auto_triage":{"false_positive_detection":{"status":"none","reasoning":null}},"auto_fix_suggestion":null,"reachability":{"is_reachable":true,"endpoint_count":3}}]}"#.to_string()
+}
+
+fn sca_issues_with_reachability() -> String {
+    r#"{"status":"ok","page":1,"total_pages":1,"total_issues":1,"issues":[{"id":"sca-1","created_at":"2026-01-01T00:00:00Z","description":null,"details":null,"severity":"HIGH","classification":"vulnerable","cve":"CVE-2026-0001","package":{"name":"lodash","version":"4.17.0","ecosystem":"npm","fix_version":"4.17.21"},"location":{"path":"package-lock.json"},"reachability":{"status":"vulnerable_usage_reachable","description":"The vulnerable function is reachable"}}]}"#.to_string()
+}
+
+fn spawn_scan_issues_stub(scan_issues: String) -> (String, Hits) {
+    let routes = Routes {
+        scan_issues: Some(scan_issues),
+        ..Default::default()
+    };
+    common::spawn_recording_http_stub(move |path| {
+        if path.contains("/check_blocking_rules") {
+            (
+                "200 OK",
+                r#"{"block":false,"blocking_issues":[],"total_pages":1}"#.to_string(),
+            )
+        } else {
+            routes.answer(path)
+        }
+    })
+}
+
+#[test]
+fn list_issues_include_reachability_asks_for_it_and_adds_columns() {
+    let (url, hits) = spawn_scan_issues_stub(scan_issues_with_reachability());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(
+        &[
+            "--issues",
+            "--scan-id",
+            "scan-xyz",
+            "--include-reachability",
+        ],
+        &url,
+        &dir,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        hits.lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.starts_with("/api/v1/scan/scan-xyz/issues")
+                && h.contains("include_reachability=true")),
+        "hits: {hits:?}"
+    );
+    assert!(stdout.contains("Reachable"), "stdout: {stdout}");
+    assert!(stdout.contains("Endpoints"), "stdout: {stdout}");
+    assert!(stdout.contains("true"), "stdout: {stdout}");
+}
+
+#[test]
+fn list_issues_include_reachability_json_passes_the_object_through() {
+    let (url, _hits) = spawn_scan_issues_stub(scan_issues_with_reachability());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(
+        &[
+            "--issues",
+            "--scan-id",
+            "scan-xyz",
+            "--include-reachability",
+            "--json",
+        ],
+        &url,
+        &dir,
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout must be JSON");
+    assert_eq!(
+        body["results"][0]["reachability"],
+        serde_json::json!({"is_reachable": true, "endpoint_count": 3})
+    );
+}
+
+#[test]
+fn list_issues_without_the_flag_sends_no_reachability_param_or_columns() {
+    let (url, hits) = spawn_scan_issues_stub(scan_issues_with_reachability());
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--issues", "--scan-id", "scan-xyz"], &url, &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        !hits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.contains("include_reachability")),
+        "hits: {hits:?}"
+    );
+    assert!(!stdout.contains("Reachable"), "stdout: {stdout}");
+}
+
+#[test]
+fn list_issues_include_reachability_shows_na_when_the_server_sends_none() {
+    // A server predating the parameter ignores it and sends no object.
+    let (url, _hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--issues", "--include-reachability"], &url, &repo);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout.contains("Reachable"), "stdout: {stdout}");
+    assert!(stdout.contains("N/A"), "stdout: {stdout}");
+}
+
+#[test]
+fn list_sca_issues_include_reachability_asks_for_it_and_adds_the_status() {
+    let (url, hits) = common::spawn_resolution_stub(Routes {
+        sca_issues: Some(sca_issues_with_reachability()),
+        ..Default::default()
+    });
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--sca-issues", "--include-reachability"], &url, &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        hits.lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.starts_with("/api/v1/issues/sca")
+                && h.contains("include_reachability=true")),
+        "hits: {hits:?}"
+    );
+    assert!(stdout.contains("Reachability"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("vulnerable_usage_reachable"),
+        "stdout: {stdout}"
+    );
+
+    let out = run_list(
+        &["--sca-issues", "--include-reachability", "--json"],
+        &url,
+        &dir,
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout must be JSON");
+    assert_eq!(
+        body["results"][0]["reachability"]["status"],
+        "vulnerable_usage_reachable"
+    );
+}
+
+#[test]
+fn list_include_reachability_needs_an_issue_listing() {
+    let (url, _hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--include-reachability"], &url, &repo);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--issues or --sca-issues"));
+    let out = run_list(&["--code-quality", "--include-reachability"], &url, &repo);
+    assert_eq!(out.status.code(), Some(2));
+}
+
 #[test]
 fn list_scan_type_is_sent_to_the_scan_list() {
     for scan_type in ["full", "partial"] {
