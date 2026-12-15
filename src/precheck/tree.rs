@@ -3,9 +3,9 @@
 //! Safety invariant: resolution must never execute package code.
 //! pip: `--only-binary :all:` (appended last, so it wins over CLI
 //! format-control flags) prevents sdist builds (pypa/pip#13091) — BUT pip
-//! applies format-control directives found *inside* `-r`/`-c` files after CLI
-//! parsing, so those files are pre-scanned and anything the scan cannot prove
-//! safe refuses the dry-run (named-only fallback) instead.
+//! applies format-control directives found *inside* `-r` files after CLI
+//! parsing, so requirements files are pre-scanned and any file the scan cannot
+//! prove safe refuses the dry-run (named-only fallback) instead.
 //! npm: `--ignore-scripts` guards npm/cli#2787.
 
 use std::io::Read;
@@ -380,18 +380,15 @@ fn resolve_pip_tree(
     // pip applies format-control directives found INSIDE a requirements
     // file AFTER command-line parsing (acknowledged pip behavior — the file
     // parser mutates the shared FormatControl object), so a `--no-binary
-    // :all:` line in a `-r`/`-c` file would override the trailing CLI guard
+    // :all:` line in a `-r` file would override the trailing CLI guard
     // below and build sdists during the dry-run. Refuse to dry-run any file
     // the scan cannot prove safe; the caller degrades to the named-only
     // fallback, whose requirements parser skips option lines entirely.
-    let files: Vec<_> = (parsed.requirements_files.iter())
-        .chain(&parsed.constraint_files)
-        .cloned()
-        .collect();
-    if let Some((file, reason)) = super::parse::unproven_requirements_file(&files, false) {
+    if let Some((file, reason)) = super::parse::unproven_requirements_file(parsed, false) {
         return Err(format!(
-            "{}: {reason} (pip could build sdists; not dry-running)",
-            file.display()
+            "{}: {} (pip could build sdists; not dry-running)",
+            file.display(),
+            reason
         ));
     }
     // Same binary resolution as the exec path (pip → pip3 fallback) — the
@@ -416,7 +413,7 @@ fn resolve_pip_tree(
         // unknown version counts as new: the dry-run error stands.
         if let Some(version) = pip_version(&resolved).filter(|v| *v < (22, 2)) {
             let (major, minor) = version;
-            return resolve_pip_tree_by_download(&resolved, install_args, &files, parsed)
+            return resolve_pip_tree_by_download(&resolved, install_args, parsed)
                 .map_err(|reason| format!("pip {major}.{minor} has no --dry-run; {reason}"));
         }
         return Err(format!("pip dry-run failed: {}", stderr_tail(&output)));
@@ -500,11 +497,10 @@ fn download_args(install_args: &[String]) -> Result<Vec<&String>, String> {
 fn resolve_pip_tree_by_download(
     pip: &std::path::Path,
     install_args: &[String],
-    files: &[std::path::PathBuf],
     parsed: &super::parse::ParsedInstall,
 ) -> Result<Vec<TreePackage>, String> {
     let args = download_args(install_args)?;
-    if let Some((file, reason)) = super::parse::unproven_requirements_file(files, true) {
+    if let Some((file, reason)) = super::parse::unproven_requirements_file(parsed, true) {
         return Err(format!("{}: {reason}", file.display()));
     }
     // pip config's `[install]` and `[download]` sections each reach only one
