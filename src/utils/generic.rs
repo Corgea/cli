@@ -646,6 +646,11 @@ pub fn extract_repo_path(url: &str) -> Option<String> {
     Some(split_remote(url)?[1..].join("/").to_lowercase())
 }
 
+/// `extract_repo_path` in the case the remote was written in, for display.
+pub fn repo_path_as_written(url: &str) -> Option<String> {
+    Some(split_remote(url)?[1..].join("/"))
+}
+
 /// The host of a git remote (`github.com`), lowercased and without userinfo or
 /// port. None for a hostless value such as a bare `org/repo` — the same inputs
 /// `extract_repo_path` rejects.

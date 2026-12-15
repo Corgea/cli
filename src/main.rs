@@ -309,7 +309,7 @@ enum Commands {
         #[arg(
             long,
             conflicts_with_all = ["issues", "sca_issues", "code_quality", "scan_id", "branch", "project_name", "project_naming_mode"],
-            help = "List your Corgea projects instead of scans. Add --repo to show only the projects of that repository."
+            help = "List your Corgea projects instead of scans. Add --repo to show only projects whose repository URL contains it."
         )]
         projects: bool,
 
@@ -369,7 +369,7 @@ enum Commands {
 
         #[arg(
             long,
-            help = "Resolve the project from this repo (org/repo slug or remote URL) instead of the git remote. With --projects: show only the projects of this repo."
+            help = "Resolve the project from this repo (org/repo slug or remote URL) instead of the git remote. With --projects: show only projects whose repository URL contains this (acme/api also shows acme/api-v2)."
         )]
         repo: Option<String>,
     },

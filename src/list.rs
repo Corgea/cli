@@ -454,26 +454,27 @@ fn list_projects(
         let slug = repo.trim_end_matches('/');
         slug.strip_suffix(".git").unwrap_or(slug).to_string()
     });
-    let response = match utils::api::list_projects(
+    let page = page.unwrap_or(1);
+    let response = match utils::api::get_projects_page_json(
         &config.get_url(),
         repo_filter.as_deref(),
-        page.unwrap_or(1),
+        page,
         page_size,
     ) {
-        Ok(response) => response,
+        Ok(Some(response)) => response,
+        Ok(None) => {
+            log::error!("This Corgea server does not offer the project listing.");
+            std::process::exit(1);
+        }
         Err(e) => {
             debug(&format!("Error Sending Request: {}", e));
-            if e.to_string().contains("404") {
-                log::error!("This Corgea server does not offer the project listing.");
-            } else {
-                log::error!(
-                    "Unable to fetch projects. Please check your connection and ensure that:\n\
-                    - The server URL is reachable.\n\
-                    - Your authentication token is valid.\n\n\
-                    Check out our docs at https://docs.corgea.app/install_cli#login-with-the-cli {}",
-                    e
-                );
-            }
+            log::error!(
+                "Unable to fetch projects. Please check your connection and ensure that:\n\
+                - The server URL is reachable.\n\
+                - Your authentication token is valid.\n\n\
+                Check out our docs at https://docs.corgea.app/install_cli#login-with-the-cli {}",
+                e
+            );
             std::process::exit(1);
         }
     };
@@ -487,8 +488,14 @@ fn list_projects(
         .map(Vec::as_slice)
         .unwrap_or_default();
     if projects.is_empty() {
+        // An empty page past the first says where the list ends, not that
+        // there is nothing to list.
+        if page > 1 {
+            println!("Page {} has no projects.", page);
+            return;
+        }
         match &repo_filter {
-            Some(repo) => println!("No projects found for repo '{}'.", repo),
+            Some(repo) => println!("No projects found with '{}' in the repository URL.", repo),
             None => println!("No projects found."),
         }
         return;
@@ -510,19 +517,17 @@ fn list_projects(
     utils::terminal::print_table(table, page_number("page"), page_number("total_pages"));
 }
 
-/// A repository URL as the list tables show it: `owner/repo`. Missing → "N/A".
+/// A repository URL as the list tables show it: the path after the host,
+/// `owner/repo` or `group/subgroup/repo`, without `.git`. A value with no host
+/// is shown as it is. Missing → "N/A".
 fn format_short_repo(repo: Option<&str>) -> String {
-    let Some(repo) = repo else {
+    let Some(repo) = repo.map(str::trim).filter(|repo| !repo.is_empty()) else {
         return "N/A".to_string();
     };
-    match repo.split('/').next_back() {
-        Some(repo_name) => {
-            let owner = repo.split('/').nth(3).unwrap_or("unknown");
-            let repo_name = repo_name.strip_suffix(".git").unwrap_or(repo_name);
-            format!("{}/{}", owner, repo_name)
-        }
-        None => repo.to_string(),
-    }
+    utils::generic::repo_path_as_written(repo).unwrap_or_else(|| {
+        let slug = repo.trim_end_matches('/');
+        slug.strip_suffix(".git").unwrap_or(slug).to_string()
+    })
 }
 
 /// Format a git SHA for the list table. Missing/blank → "N/A"; otherwise first 8 chars.
@@ -539,16 +544,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_short_repo_is_owner_and_name() {
+    fn format_short_repo_is_the_path_after_the_host() {
         assert_eq!(format_short_repo(None), "N/A");
         assert_eq!(
             format_short_repo(Some("https://github.com/acme/api.git")),
             "acme/api"
         );
-        assert_eq!(
-            format_short_repo(Some("https://github.com/acme/api")),
-            "acme/api"
-        );
+        for (stored, shown) in [
+            ("https://github.com/acme/api", "acme/api"),
+            ("https://github.com/acme/api/", "acme/api"),
+            ("https://github.com/Acme/API.git", "Acme/API"),
+            ("git@github.com:acme/api.git", "acme/api"),
+            ("acme/api", "acme/api"),
+            ("https://gitlab.com/acme/widgets/api", "acme/widgets/api"),
+            (
+                "https://gitlab.com/acme/api-utils/api",
+                "acme/api-utils/api",
+            ),
+        ] {
+            assert_eq!(format_short_repo(Some(stored)), shown, "{stored}");
+        }
+        assert_eq!(format_short_repo(Some("  ")), "N/A");
     }
 
     #[test]

@@ -553,7 +553,7 @@ fn list_projects_with_none_says_so_and_exits_zero() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0));
     assert!(
-        stdout.contains("No projects found for repo 'acme/none'."),
+        stdout.contains("No projects found with 'acme/none' in the repository URL."),
         "stdout: {stdout}"
     );
 }
@@ -648,4 +648,40 @@ fn list_branch_is_rejected_with_issue_listings() {
     let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
     let out = run_list(&["--issues", "--branch", "main"], &url, &repo);
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn list_projects_empty_later_page_names_the_page() {
+    let (url, _hits) = spawn_projects_stub(
+        r#"{"status":"ok","projects":[],"page":2,"total_pages":1,"total_projects":2}"#.to_string(),
+    );
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects", "--page", "2"], &url, &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        stdout.contains("Page 2 has no projects."),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("No projects found"), "stdout: {stdout}");
+}
+
+#[test]
+fn list_projects_server_error_is_not_reported_as_a_missing_endpoint() {
+    let (url, _hits) = common::spawn_recording_http_stub(|path| {
+        if path.starts_with("/api/v1/projects?") {
+            ("500 Internal Server Error", "{}".to_string())
+        } else {
+            Routes::default().answer(path)
+        }
+    });
+    let (_tmp, dir) = temp_plain_dir("whatever");
+    let out = run_list(&["--projects"], &url, &dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr.contains("Unable to fetch projects"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("does not offer"), "stderr: {stderr}");
 }

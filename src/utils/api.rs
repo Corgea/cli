@@ -2231,13 +2231,13 @@ fn fetch_projects_page(
 
 /// One page of GET /api/v1/projects as the server sent it, for `corgea list
 /// --projects`. `repo` narrows it to projects whose repository URL contains
-/// that text.
-pub fn list_projects(
+/// that text. `Ok(None)` only for a 404, a server without the endpoint.
+pub fn get_projects_page_json(
     url: &str,
     repo: Option<&str>,
     page: u16,
     page_size: Option<u16>,
-) -> Result<Value, Box<dyn std::error::Error>> {
+) -> Result<Option<Value>, Box<dyn std::error::Error>> {
     let request_url = format!("{}{}/projects", url, API_BASE);
     let mut query_params = vec![
         ("page", page.to_string()),
@@ -2255,17 +2255,23 @@ pub fn list_projects(
         .map_err(|e| format!("Failed to send request: {}", e))?;
     check_for_warnings(response.headers(), response.status());
     let status = response.status();
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !status.is_success() {
         return Err(format!("Request failed with status: {}", status).into());
     }
     let text = response.text()?;
-    serde_json::from_str(&text).map_err(|e| {
-        debug(&format!(
-            "Failed to parse response: {}. Response body: {}",
-            e, text
-        ));
-        format!("Failed to parse response: {}", e).into()
-    })
+    match serde_json::from_str(&text) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(e) => {
+            debug(&format!(
+                "Failed to parse response: {}. Response body: {}",
+                e, text
+            ));
+            Err(format!("Failed to parse response: {}", e).into())
+        }
+    }
 }
 
 /// Resolve the canonical project for a repo path via GET /api/v1/projects?repo_url=…
