@@ -270,7 +270,7 @@ impl Jobs {
                 let fetched = if generate_fix {
                     utils::api::get_issue_generating_fix(&target.url, &id)
                 } else {
-                    utils::api::get_issue(&target.url, &id)
+                    utils::api::get_issue(&target.url, &id, false)
                 };
                 Event::Issue {
                     id,

@@ -16,6 +16,9 @@ pub struct ListArgs {
     pub page: Option<u16>,
     pub page_size: Option<u16>,
     pub scan_id: Option<String>,
+    /// Ask the server for reachability and show it. Security and SCA issue
+    /// listings only.
+    pub include_reachability: bool,
     /// Only scans of this branch. Applies to the scan listing alone.
     pub branch: Option<String>,
     pub selector: ProjectSelector,
@@ -31,6 +34,7 @@ pub fn run(config: &Config, args: ListArgs) {
         page,
         page_size,
         scan_id,
+        include_reachability,
         branch,
         selector,
     } = args;
@@ -55,6 +59,7 @@ pub fn run(config: &Config, args: ListArgs) {
             page_size,
             scan_id.clone(),
             resolved.as_ref().map(|r| r.query_name.as_str()),
+            include_reachability,
         ) {
             Ok(response) => response,
             Err(e) => {
@@ -100,6 +105,9 @@ pub fn run(config: &Config, args: ListArgs) {
             "Ecosystem".to_string(),
             "File Path".to_string(),
         ]];
+        if include_reachability {
+            table[0].push("Reachability".to_string());
+        }
 
         for issue in &sca_issues_response.issues {
             let path = Path::new(&issue.location.path);
@@ -119,7 +127,7 @@ pub fn run(config: &Config, args: ListArgs) {
                 issue.location.path.clone()
             };
 
-            table.push(vec![
+            let mut row = vec![
                 issue.id.clone(),
                 issue.package.name.clone().unwrap_or("N/A".to_string()),
                 issue.package.version.clone().unwrap_or("N/A".to_string()),
@@ -133,7 +141,11 @@ pub fn run(config: &Config, args: ListArgs) {
                 issue.cve.clone().unwrap_or("N/A".to_string()),
                 issue.package.ecosystem.clone().unwrap_or("N/A".to_string()),
                 shortened_path,
-            ]);
+            ];
+            if include_reachability {
+                row.push(reachability_field(issue.reachability.as_ref(), "status"));
+            }
+            table.push(row);
         }
 
         utils::terminal::print_table(
@@ -172,6 +184,7 @@ pub fn run(config: &Config, args: ListArgs) {
                 page_size,
                 scan_id.clone(),
                 false,
+                include_reachability,
             )
         };
         let issues_response = match fetch_result {
@@ -262,6 +275,7 @@ pub fn run(config: &Config, args: ListArgs) {
                             details: issue.details.clone(),
                             auto_triage: issue.auto_triage.clone(),
                             auto_fix_suggestion: issue.auto_fix_suggestion.clone(),
+                            reachability: issue.reachability.clone(),
                             blocked: blocking_rules.contains_key(&issue.id),
                             blocking_rules: if blocking_rules.contains_key(&issue.id) {
                                 Some(vec![blocking_rules.get(&issue.id).unwrap().clone()])
@@ -283,6 +297,10 @@ pub fn run(config: &Config, args: ListArgs) {
             "File Path".to_string(),
             "Line".to_string(),
         ];
+        if include_reachability {
+            table_header.push("Reachable".to_string());
+            table_header.push("Endpoints".to_string());
+        }
         if render_blocking_rules {
             table_header.push("Blocking".to_string());
             table_header.push("Rule ID".to_string());
@@ -314,6 +332,11 @@ pub fn run(config: &Config, args: ListArgs) {
                 shortened_path,
                 issue.location.line_number.to_string(),
             ];
+            if include_reachability {
+                let reachability = issue.reachability.as_ref();
+                row.push(reachability_field(reachability, "is_reachable"));
+                row.push(reachability_field(reachability, "endpoint_count"));
+            }
             if render_blocking_rules {
                 row.push(blocking_rules.contains_key(&issue.id).to_string());
                 row.push(
@@ -444,7 +467,7 @@ fn list_projects(
         }
     });
     let page = page.unwrap_or(1);
-    let response = match utils::api::get_projects_page_json(
+    let mut response = match utils::api::get_projects_page_json(
         &config.get_url(),
         repo_filter.as_deref(),
         page,
@@ -469,17 +492,27 @@ fn list_projects(
     };
     // A 200 without the list is not an empty listing.
     let Some(projects) = response
-        .get("projects")
-        .and_then(|projects| projects.as_array())
+        .get_mut("projects")
+        .and_then(|projects| projects.as_array_mut())
     else {
         debug(&format!("/projects response body: {}", response));
         log::error!("Unable to fetch projects: the server's answer holds no project list.");
         std::process::exit(1);
     };
+    // The JSON output is the server's answer, so a credential stored in a
+    // repository URL is taken out here, before either output prints it.
+    for project in projects.iter_mut() {
+        if let Some(repo_url) = project.get_mut("repo_url") {
+            if let Some(stored) = repo_url.as_str() {
+                *repo_url = json!(utils::generic::strip_remote_credentials(stored));
+            }
+        }
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&response).unwrap());
         return;
     }
+    let projects = response["projects"].as_array().unwrap();
     if projects.is_empty() {
         // An empty page past the first says where the list ends, not that
         // there is nothing to list.
@@ -525,6 +558,16 @@ fn format_short_repo(repo: Option<&str>) -> String {
     })
 }
 
+/// One field of an issue's `reachability` object as a table cell. "N/A" when
+/// the server sent no reachability (it predates the parameter) or no such field.
+fn reachability_field(reachability: Option<&serde_json::Value>, field: &str) -> String {
+    match reachability.and_then(|r| r.get(field)) {
+        None | Some(serde_json::Value::Null) => "N/A".to_string(),
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
 /// Format a git SHA for the list table. Missing/blank → "N/A"; otherwise first 8 chars.
 fn format_short_sha(git_sha: Option<&str>) -> String {
     git_sha
@@ -565,6 +608,18 @@ mod tests {
             format_short_repo(Some("https://user:secret@git.example/api.git")),
             "https://git.example/api"
         );
+    }
+
+    #[test]
+    fn reachability_field_reads_what_the_server_sent() {
+        let sast = json!({"is_reachable": true, "endpoint_count": 3});
+        assert_eq!(reachability_field(Some(&sast), "is_reachable"), "true");
+        assert_eq!(reachability_field(Some(&sast), "endpoint_count"), "3");
+        let sca = json!({"status": "dead_dependency", "description": null});
+        assert_eq!(reachability_field(Some(&sca), "status"), "dead_dependency");
+        assert_eq!(reachability_field(Some(&sca), "description"), "N/A");
+        assert_eq!(reachability_field(Some(&sca), "missing"), "N/A");
+        assert_eq!(reachability_field(None, "status"), "N/A");
     }
 
     #[test]

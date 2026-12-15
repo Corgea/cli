@@ -1159,6 +1159,7 @@ mod tests {
             auto_fix_suggestion: None,
             scanner_metadata: None,
             metadata: None,
+            reachability: None,
         }
     }
 
@@ -1181,6 +1182,7 @@ mod tests {
             location: SCALocation {
                 path: "package-lock.json".into(),
             },
+            reachability: None,
         }
     }
 
