@@ -61,12 +61,11 @@ fn pip_requirements_format_control_refuses_dry_run() {
     // code. The tree pass must refuse to dry-run such files and degrade to
     // the named-only fallback (whose parser skips option lines), still
     // verdicting the file's registry entries.
+    // Here an abbreviation (`--no-bin`) in a `-c` file, which pip reads too.
     let cwd = TempDir::new().expect("temp cwd");
-    std::fs::write(
-        cwd.path().join("requirements.txt"),
-        "--no-binary :all:\noldpkg==1.0.0\n",
-    )
-    .expect("write requirements.txt");
+    std::fs::write(cwd.path().join("requirements.txt"), "oldpkg==1.0.0\n")
+        .expect("write requirements.txt");
+    std::fs::write(cwd.path().join("c.txt"), "--no-bin :all:\n").expect("write c.txt");
     let mut checks = HashMap::new();
     checks.insert(
         key("pypi", "oldpkg", "1.0.0"),
@@ -87,7 +86,7 @@ fn pip_requirements_format_control_refuses_dry_run() {
     let out = h
         .cmd
         .current_dir(cwd.path())
-        .args(["pip", "install", "-r", "requirements.txt"])
+        .args(["pip", "install", "-r", "requirements.txt", "-c", "c.txt"])
         .output()
         .expect("run corgea");
 
@@ -103,11 +102,42 @@ fn pip_requirements_format_control_refuses_dry_run() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("--no-binary") && stderr.contains("not dry-running"),
+        stderr.contains("`--no-bin`") && stderr.contains("not dry-running"),
         "stderr must name the refusing directive: {stderr}"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("CVE-2024-0004"), "stdout: {stdout}");
+}
+
+#[test]
+fn pip_ordinary_requirements_file_still_dry_runs() {
+    let cwd = TempDir::new().expect("temp cwd");
+    let requirements = "# pinned\n\
+        --index-url https://${CORGEA_TEST_TOKEN}@example.com/simple\n\
+        oldpkg==1.0.0 ; python_version < \"3.99\" \\\n    --hash=sha256:aa\n\
+        -r other.txt\n-c constraints.txt\n";
+    for (name, body) in [
+        ("requirements.txt", requirements),
+        ("other.txt", "oldpkg==1.0.0\n"),
+        ("constraints.txt", "oldpkg<2\n"),
+    ] {
+        std::fs::write(cwd.path().join(name), body).expect("write requirements");
+    }
+    let mut h = tree_harness("pip", HashMap::new(), HashMap::new(), TREE_REPORT);
+    let out = h
+        .cmd
+        .current_dir(cwd.path())
+        .env("CORGEA_TEST_TOKEN", "s3cret")
+        .args(["pip", "install", "-r", "requirements.txt"])
+        .output()
+        .expect("run corgea");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stdout.contains("tree: 2 packages resolved"),
+        "stdout: {stdout}"
+    );
 }
 
 fn vulnerable_evildep_body(ecosystem: &str) -> String {

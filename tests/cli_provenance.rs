@@ -47,7 +47,8 @@ fn pip_requirements_finding_labeled_from_requirements() {
         key("pypi", "reqpkg", "6.0.0"),
         vulnerable_body("pypi", "reqpkg", "6.0.0", None),
     );
-    let mut h = tree_harness("pip", checks, HashMap::new(), PIP_REQ_REPORT);
+    let mut h = tree_harness("pip", checks, HashMap::new(), PIP_REQ_REPORT)
+        .with_project_file("reqs.txt", "reqpkg==6.0.0\n");
     let out = h
         .cmd
         .args(["pip", "install", "-r", "reqs.txt"])
@@ -164,7 +165,8 @@ fn pip_json_carries_origin_per_tree_entry() {
     // All-clean run mixing origins: the named `oldpkg` matches its outcome,
     // `reqpkg` (requested) and `evildep` (transitive) land in `tree.transitive`
     // with their origins.
-    let mut h = tree_harness("pip", HashMap::new(), HashMap::new(), PIP_MIXED_REPORT);
+    let mut h = tree_harness("pip", HashMap::new(), HashMap::new(), PIP_MIXED_REPORT)
+        .with_project_file("reqs.txt", "reqpkg==6.0.0\n");
     let out = h
         .cmd
         .args([

@@ -359,7 +359,13 @@ project root (`--prefix`, `-C`), bun's `--cwd` is set, or the project is a bun
 workspace, the gate falls back to named-only and prints
 `warning: transitive dependencies not checked (…); only named packages were verified.`
 — for pip/uv, entries of `-r requirements.txt` files are still parsed and
-verified in that fallback. Verdict requests run in a bounded pool
+verified in that fallback. pip also falls back to named-only, without running
+the dry-run, when a `-r`/`-c` file or a file it includes holds an option
+other than `--index-url`, `--extra-index-url`, `--find-links`,
+`--trusted-host`, `-r`, `-c`, `-e`, `--hash`, `--no-index`, `--pre`,
+`--prefer-binary` or `--require-hashes` (exact spellings), a byte outside
+printable ASCII, a coding declaration, quoting, or a remote or unreadable
+include. Verdict requests run in a bounded pool
 (8 parallel). Running the wrong manager for a project (npm in a pnpm
 project, pip in a uv project, …) is refused with a
 `Did you mean `corgea …`?` suggestion; `--force` bypasses that guard too.
