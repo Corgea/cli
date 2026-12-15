@@ -110,7 +110,13 @@ pub fn parse(diff: &str) -> Result<Patch, PatchError> {
             continue;
         }
         if !line.starts_with("@@") {
-            // Headers before the first hunk, and blank lines after the last.
+            // Headers come before the first hunk. After a hunk only blank
+            // lines may follow: anything else is a line its counts did not
+            // cover, or the start of another file's diff, and applying the
+            // rest would write something other than the diff that was shown.
+            if !hunks.is_empty() && !line.trim().is_empty() {
+                return Err(malformed(format!("unexpected line after a hunk: '{line}'")));
+            }
             continue;
         }
         let (old_start, mut old_left, mut new_left) = parse_hunk_header(line)
@@ -362,6 +368,20 @@ def find_user(conn, name):
             apply_diff(&moved, DIFF).unwrap(),
             format!("# a comment\n# another\n{FIXED}")
         );
+    }
+
+    #[test]
+    fn refuses_a_diff_with_lines_its_hunks_do_not_account_for() {
+        // One added line more than the hunk's counts say.
+        let miscounted = "@@ -1,2 +1,2 @@\n safe();\n-vuln();\n+fixed();\n+extra();\n";
+        assert!(matches!(parse(miscounted), Err(PatchError::Malformed(_))));
+        // A second file's diff, without a `diff --git` line to announce it.
+        let two_files = "--- a/one.py\n+++ b/one.py\n@@ -1 +1 @@\n-a\n+b\n--- a/two.py\n+++ b/two.py\n@@ -1 +1 @@\n-c\n+d\n";
+        assert!(matches!(parse(two_files), Err(PatchError::Malformed(_))));
+        // Blank lines after the last hunk, and Windows line endings, are fine.
+        assert!(parse("@@ -1 +1 @@\n-a\n+b\n\n\n").is_ok());
+        assert!(parse("@@ -1 +1 @@\r\n-a\r\n+b\r\n\r\n").is_ok());
+        assert!(parse("@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n").is_ok());
     }
 
     #[test]
