@@ -591,3 +591,49 @@ fn list_filter_matching_nothing_in_an_unconfirmed_project_with_scans_exits_zero(
         );
     }
 }
+
+#[test]
+fn list_filter_whose_project_check_fails_reports_the_failure_not_a_missing_project() {
+    // The filtered page is empty and the unfiltered request fails: that is a
+    // failed request, not proof the project is missing.
+    let routes = Routes {
+        projects: Some(projects_empty()),
+        ..Default::default()
+    };
+    let (url, _hits) = common::spawn_recording_http_stub(move |path| {
+        if !path.starts_with("/api/v1/scans?") {
+            routes.answer(path)
+        } else if path.contains("scan_type=") {
+            ("200 OK", scans_empty())
+        } else {
+            ("403 Forbidden", r#"{"status":"error"}"#.to_string())
+        }
+    });
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--scan-type", "partial"], &url, &repo);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr.contains("Unable to check whether the project has any scans"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("No Corgea project found"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn list_empty_later_page_names_the_page() {
+    let (url, _hits) = spawn_stub(
+        projects_match(),
+        r#"{"status":"ok","page":2,"total_pages":1,"scans":[]}"#.to_string(),
+        issues_miss(),
+    );
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--scan-type", "full", "--page", "2"], &url, &repo);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout.contains("Page 2 has no scans."), "stdout: {stdout}");
+    assert!(!stdout.contains("has no full scans"), "stdout: {stdout}");
+}

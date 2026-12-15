@@ -381,15 +381,21 @@ pub fn run(config: &Config, args: ListArgs) {
             // all before it is called missing.
             let filtered = branch.is_some() || scan_type.is_some();
             let has_scans_outside_the_filter = filtered
-                && utils::api::query_scan_list(
+                && match utils::api::query_scan_list(
                     &config.get_url(),
                     Some(project_name),
                     Some(1),
                     Some(1),
                     None,
                     None,
-                )
-                .is_ok_and(|unfiltered| !unfiltered.scans.unwrap_or_default().is_empty());
+                ) {
+                    Ok(unfiltered) => !unfiltered.scans.unwrap_or_default().is_empty(),
+                    // A failed request says nothing about the project.
+                    Err(e) => {
+                        log::error!("Unable to check whether the project has any scans: {}", e);
+                        std::process::exit(1);
+                    }
+                };
             if !has_scans_outside_the_filter {
                 log::error!(
                     "No Corgea project found for {}. Run 'corgea scan' to create one, or pass --project-name <NAME>.",
@@ -402,6 +408,12 @@ pub fn run(config: &Config, args: ListArgs) {
             return;
         }
         if scans.is_empty() {
+            // An empty page past the first says where the list ends, not
+            // that there is nothing to list.
+            if let Some(page) = page.filter(|page| *page > 1) {
+                println!("Page {} has no scans.", page);
+                return;
+            }
             if branch.is_none() && scan_type.is_none() {
                 println!(
                     "Project '{}' has no scans yet. Run 'corgea scan' to create one.",
