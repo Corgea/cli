@@ -582,3 +582,63 @@ fn list_include_reachability_needs_an_issue_listing() {
     let out = run_list(&["--code-quality", "--include-reachability"], &url, &repo);
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn list_branch_is_sent_to_the_scan_list() {
+    let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--branch", "release/1.2"], &url, &repo);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hits = hits.lock().unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.starts_with("/api/v1/scans?") && h.contains("branch=release%2F1.2")),
+        "hits: {hits:?}"
+    );
+}
+
+#[test]
+fn list_without_branch_sends_no_branch_filter() {
+    let (url, hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&[], &url, &repo);
+    assert_eq!(out.status.code(), Some(0));
+    let hits = hits.lock().unwrap();
+    assert!(
+        !hits.iter().any(|h| h.contains("branch=")),
+        "hits: {hits:?}"
+    );
+}
+
+#[test]
+fn list_branch_with_no_scans_names_the_branch_and_exits_zero() {
+    // An unconfirmed project with an empty page is a miss without --branch;
+    // with it the empty page only says the branch has no scans.
+    let (url, _hits) = spawn_stub(projects_empty(), scans_empty(), issues_miss());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--branch", "nope"], &url, &repo);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("no scans on branch 'nope'"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn list_branch_is_rejected_with_issue_listings() {
+    let (url, _hits) = spawn_stub(projects_match(), scans_one(CANON), issues_one());
+    let (_tmp, repo) = temp_git_repo("build-123", REMOTE);
+    let out = run_list(&["--issues", "--branch", "main"], &url, &repo);
+    assert_eq!(out.status.code(), Some(2));
+}

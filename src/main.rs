@@ -333,6 +333,14 @@ enum Commands {
         )]
         include_reachability: bool,
 
+        #[arg(
+            long,
+            value_name = "BRANCH",
+            conflicts_with_all = ["issues", "sca_issues", "code_quality", "scan_id"],
+            help = "List only the scans of this branch (exact name)."
+        )]
+        branch: Option<String>,
+
         #[arg(short, long, value_parser = clap::value_parser!(u16))]
         page: Option<u16>,
 
@@ -1124,6 +1132,7 @@ fn main() {
             page_size,
             scan_id,
             include_reachability,
+            branch,
             sca_issues,
             code_quality,
             project_name,
@@ -1161,6 +1170,7 @@ fn main() {
                     page_size: *page_size,
                     scan_id: scan_id.clone(),
                     include_reachability: *include_reachability,
+                    branch: branch.clone(),
                     selector: utils::api::ProjectSelector {
                         name: project_naming::resolve(project_name.clone(), *project_naming_mode),
                         repo: repo.clone(),

@@ -156,6 +156,7 @@ for blocking rules to be evaluated, and exit 1 if that runs out; override with
 
 ```bash
 corgea ls                                      # List scans
+corgea ls --branch main                        # Scans of one branch
 corgea ls --issues --scan-id SCAN_ID           # Issues for a scan
 corgea ls --sca-issues                         # SCA (dependency) issues
 corgea ls --issues --scan-id SCAN_ID --include-reachability  # Adds Reachable and Endpoints columns
@@ -172,6 +173,7 @@ corgea ls --issues --scan-id SCAN_ID --json    # JSON output
 | `--code-quality` | `-q` | List code quality issues (alias `--quality`) |
 | `--scan-id` | `-s` | Filter to a scan |
 | `--include-reachability` | | With `--issues` or `--sca-issues`: add reachability columns; in `--json` each issue gains a `reachability` object |
+| `--branch` | | Scans of this branch only (exact name; scan listing only) |
 | `--page` | `-p` | Page number |
 | `--page-size` | | Items per page |
 | `--json` | | JSON output |
