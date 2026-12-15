@@ -329,6 +329,13 @@ enum Commands {
 
         #[arg(
             long,
+            conflicts_with = "code_quality",
+            help = "Include reachability for each issue (with --issues or --sca-issues)."
+        )]
+        include_reachability: bool,
+
+        #[arg(
+            long,
             value_name = "BRANCH",
             conflicts_with_all = ["issues", "sca_issues", "code_quality", "scan_id"],
             help = "List only the scans of this branch (exact name)."
@@ -395,6 +402,13 @@ enum Commands {
             help = "Display the diff of the fix only in the output (only if --issue is true)."
         )]
         diff: bool,
+
+        #[arg(
+            long,
+            requires = "issue",
+            help = "Include whether the issue is reachable and from which endpoints (only if --issue is true)."
+        )]
+        include_reachability: bool,
 
         id: String,
     },
@@ -1128,6 +1142,7 @@ fn main() {
             page,
             page_size,
             scan_id,
+            include_reachability,
             branch,
             sca_issues,
             code_quality,
@@ -1151,6 +1166,10 @@ fn main() {
                 println!("scan_id option is only supported for issues list command.");
                 std::process::exit(1);
             }
+            if *include_reachability && !*issues && !*sca_issues {
+                ::log::error!("--include-reachability needs --issues or --sca-issues.");
+                std::process::exit(1);
+            }
             list::run(
                 &corgea_config,
                 list::ListArgs {
@@ -1161,6 +1180,7 @@ fn main() {
                     page: *page,
                     page_size: *page_size,
                     scan_id: scan_id.clone(),
+                    include_reachability: *include_reachability,
                     branch: branch.clone(),
                     selector: utils::api::ProjectSelector {
                         name: project_naming::resolve(project_name.clone(), *project_naming_mode),
@@ -1176,9 +1196,21 @@ fn main() {
             summary,
             fix,
             diff,
+            include_reachability,
         }) => {
             verify_token_and_exit_when_fail(&corgea_config);
-            inspect::run(&corgea_config, issue, json, summary, fix, diff, id)
+            inspect::run(
+                &corgea_config,
+                inspect::InspectArgs {
+                    issues: issue,
+                    json,
+                    summary,
+                    fix_explanation: fix,
+                    fix_diff: diff,
+                    include_reachability: *include_reachability,
+                    id,
+                },
+            )
         }
         Some(Commands::Interactive { project_name }) => {
             // Not gated on a token: the window checks it itself, and is where
