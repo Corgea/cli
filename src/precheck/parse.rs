@@ -17,8 +17,6 @@ pub struct ParsedInstall {
     /// `pip install -r foo.txt` — requirements files are only noted
     /// (not verified) by the baseline gate.
     pub requirements_files: Vec<PathBuf>,
-    /// `pip install -c constraints.txt` — never targets, but pip reads their
-    /// options, so the tree pass scans them with the requirements files.
     pub constraint_files: Vec<PathBuf>,
     /// `pip install --pre` — allow prerelease versions when resolving the
     /// version that would install, so the gate verdicts what pip installs
@@ -243,13 +241,11 @@ fn parse_requirement_file_targets_inner(
     Ok(targets)
 }
 
-/// The first of `parsed`'s requirements and constraint files, or of the files
-/// they include with `-r`/`-c`, that could turn the tree pass's trailing
-/// `--only-binary :all:` off, as `(file, reason)`. pip applies these files'
-/// options after the command line and accepts any unique abbreviation, so the
-/// scan accepts only `SAFE_FILE_OPTIONS` spellings and refuses whatever else it
-/// would have to emulate pip 21.2.4 or 26.0.1 to read. With `plain_names` it
-/// also refuses `-e` and a requirement [`is_plain_requirement`] rejects, which
+/// pip applies requirements and constraint files' options after the command
+/// line and accepts any unique abbreviation, so the scan accepts only
+/// `SAFE_FILE_OPTIONS` spellings and refuses whatever else it would have to
+/// emulate pip 21.2.4 or 26.0.1 to read. With `plain_names` it also refuses
+/// `-e` and a requirement [`is_plain_requirement`] rejects, which
 /// `pip download` builds to read its metadata.
 pub(super) fn unproven_requirements_file(
     parsed: &ParsedInstall,
@@ -259,10 +255,8 @@ pub(super) fn unproven_requirements_file(
     unproven_requirements_file_with(&files, &|name: &str| std::env::var_os(name), plain_names)
 }
 
-/// The process environment pip reads `${NAME}` values from.
 type Env = dyn Fn(&str) -> Option<OsString>;
 
-/// [`unproven_requirements_file`] over `files`, reading `${NAME}` from `env`.
 fn unproven_requirements_file_with(
     files: &[PathBuf],
     env: &Env,
@@ -277,8 +271,7 @@ fn unproven_requirements_file_with(
         .err()
 }
 
-/// `Err((file, reason))` for the first file the scan cannot prove safe. pip 21
-/// opens `path`; pip 26 joins includes to `text_path`, `path` normalised as text.
+/// pip 21 opens `path`; pip 26 joins includes to `text_path`, `path` normalised as text.
 fn scan_requirements_file(
     path: &Path,
     text_path: &Path,
@@ -287,17 +280,15 @@ fn scan_requirements_file(
     seen: &mut std::collections::HashSet<(Option<PathBuf>, PathBuf)>,
 ) -> Result<(), (PathBuf, String)> {
     let refuse = |reason: String| (path.to_path_buf(), reason);
-    if is_remote(&path.to_string_lossy()) {
-        return Err(refuse("a remote file".to_string()));
+    if is_url(&path.to_string_lossy()) {
+        return Err(refuse("a URL".to_string()));
     }
     let path_for_io = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let base = path_for_io.parent().unwrap_or_else(|| Path::new("."));
-    // pip reads the file's includes relative to the directory it named it in.
     if !seen.insert((std::fs::canonicalize(base).ok(), text_path.to_path_buf())) {
         return Ok(());
     }
     let bytes = std::fs::read(&path_for_io).map_err(|e| refuse(format!("cannot read: {e}")))?;
-    // Every charset pip may decode with reads these bytes as ASCII.
     bytes
         .split(|b| matches!(b, b'\r' | b'\n'))
         .try_for_each(printable)
@@ -313,7 +304,7 @@ fn scan_requirements_file(
     }
     for line in pip_logical_lines(&text, env).map_err(refuse)? {
         for include in option_line_includes(&line, plain_names).map_err(refuse)? {
-            let nested = if is_remote(include) {
+            let nested = if is_url(include) {
                 PathBuf::from(include)
             } else {
                 base.join(include)
@@ -328,7 +319,6 @@ fn scan_requirements_file(
     Ok(())
 }
 
-/// pip 26's `os.path.abspath`: absolute, with `.` and `..` resolved as text.
 fn abspath(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut out = PathBuf::new();
@@ -341,7 +331,6 @@ fn abspath(path: &Path) -> PathBuf {
     out
 }
 
-/// Refuses any byte of `text` but printable ASCII and tab.
 fn printable(text: &[u8]) -> Result<(), String> {
     let bad = text.iter().find(|b| !matches!(b, b' '..=b'~' | b'\t'));
     bad.map_or(Ok(()), |b| {
@@ -349,16 +338,13 @@ fn printable(text: &[u8]) -> Result<(), String> {
     })
 }
 
-/// pip fetches an `http:`, `https:` or `file:` path itself.
-fn is_remote(path: &str) -> bool {
+fn is_url(path: &str) -> bool {
     let scheme = path.split_once(':').map_or("", |(scheme, _)| scheme);
     ["http", "https", "file"]
         .iter()
         .any(|s| scheme.eq_ignore_ascii_case(s))
 }
 
-/// The lines pip's `preprocess` yields from ASCII text: split at LF, CRLF and
-/// CR, `\` continuations joined, comments stripped, `${NAME}` expanded.
 fn pip_logical_lines(text: &str, env: &Env) -> Result<Vec<String>, String> {
     let mut joined = Vec::new();
     let mut continued: Option<String> = None;
@@ -395,8 +381,6 @@ fn comment_start(line: &str) -> Option<usize> {
         .find(|&i| i == 0 || line[..i].ends_with([' ', '\t']))
 }
 
-/// pip's `expand_env_variables`: each `${NAME}` (NAME of `A-Z`, `0-9`, `_`)
-/// replaced by its set, non-empty value; the result must pass the byte rule.
 fn expand_pip_env_vars(line: &str, env: &Env) -> Result<String, String> {
     static VAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\$\{([A-Z0-9_]+)\}").expect("valid env var regex")
@@ -415,8 +399,7 @@ fn expand_pip_env_vars(line: &str, env: &Env) -> Result<String, String> {
 }
 
 /// Requirements-file options that cannot turn binaries back on, spelled as
-/// pip 21.2.4 and 26.0.1 both accept them: (short form, long form, takes a
-/// value).
+/// pip 21.2.4 and 26.0.1 both accept them.
 const SAFE_FILE_OPTIONS: &[(&str, &str, bool)] = &[
     ("-i", "--index-url", true),
     ("", "--extra-index-url", true),
@@ -463,10 +446,8 @@ pub(super) fn is_plain_requirement(requirement: &str) -> bool {
         .is_some_and(|caps| !archive(&caps["name"]) && !archive(path))
 }
 
-/// The `-r`/`-c` files one logical line includes, or why the gate cannot prove
-/// its options safe. As in pip's `break_args_options`, the options start at
-/// the first space-separated token that starts with `-`. pip shlex-splits
-/// them; the gate refuses any quote or backslash instead.
+/// As in pip's `break_args_options`, the options start at the first
+/// space-separated token that starts with `-`. pip shlex-splits them.
 fn option_line_includes(line: &str, plain_names: bool) -> Result<Vec<&str>, String> {
     let (requirement, options) = if line.starts_with('-') {
         ("", line)
@@ -2140,10 +2121,6 @@ mod tests {
         assert_eq!(p.specs, vec!["requests".to_string()]);
     }
 
-    /// Scans `body` as `r.txt` beside `ok.txt` (plain), `evil.txt` (`--no-binary`),
-    /// `nest.txt` (`-r ok.txt`), `c.txt` (a direct reference), `link` (to `other/deep`)
-    /// and `other/` holding a plain `evil.txt`, an evil `ok.txt`, `up.txt`
-    /// (`-r ../ok.txt`) and a link to `../nest.txt`.
     fn scan(body: &[u8]) -> Option<String> {
         scan_with(body, false)
     }
@@ -2182,10 +2159,6 @@ mod tests {
 
     #[test]
     fn requirements_file_scan_refuses_only_what_it_cannot_prove_safe() {
-        // SECURITY: pip applies a requirements or constraint file's
-        // `--no-binary`/`--only-binary`, or on pip <= 23.0 a requirement
-        // line's build option, after the command line, so it beats the tree
-        // pass's trailing `--only-binary :all:` and builds sdists.
         let rows: &[(&[u8], &str)] = &[
             (b"--no-binary=:all:\n", "`--no-binary=:all:`"),
             (b"--only-binary :none:\n", "`--only-binary`"),
@@ -2208,16 +2181,15 @@ mod tests {
             (b"${OPT}\n", "`--no-binary=pkg`"),
             (b"-i ${NL}\n", "byte 0x0a"),
             (b"-i ${BAD}\n", "not UTF-8"),
-            (b"-r https://example.com/r.txt\n", "remote"),
+            (b"-r https://example.com/r.txt\n", "a URL"),
+            (b"-r file:///etc/r.txt\n", "a URL"),
             (b"-r absent.txt\n", "cannot read"),
             (b"--req=ok.txt\n", "`--req=ok.txt`"),
             (b"pkg\n-c nest.txt\n-c evil.txt\n", "`--no-binary"),
             (b"-r link/../evil.txt\n", "symlink"),
             (b"-r nest.txt\n-r other/nest.txt\n", "`--no-binary"),
-            // An empty needle: the scan must accept the file.
             (b"# pinned\nflask==1.0  # web\nrequests>=2,<3\n", ""),
             (b"pkg ; python_version < \"3.8\" --hash=sha256:aa\n", ""),
-            // pip-compile output
             (b"#\n# autogenerated by pip-compile\ndjango==4.2.1 \\\n    --hash=sha256:aa \\\n    \
               --hash=sha256:bb\n    # via -r requirements.in\n", ""),
             (b"flask==1.0\r\n-e ./local\r\n-e .\r\n", ""),
