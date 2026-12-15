@@ -381,9 +381,7 @@ fn resolve_pip_tree(
     // file AFTER command-line parsing (acknowledged pip behavior — the file
     // parser mutates the shared FormatControl object), so a `--no-binary
     // :all:` line in a `-r` file would override the trailing CLI guard
-    // below and build sdists during the dry-run. Refuse to dry-run any file
-    // the scan cannot prove safe; the caller degrades to the named-only
-    // fallback, whose requirements parser skips option lines entirely.
+    // below and build sdists during the dry-run.
     if let Some((file, reason)) = super::parse::unproven_requirements_file(parsed) {
         return Err(format!(
             "{}: {} (pip could build sdists; not dry-running)",

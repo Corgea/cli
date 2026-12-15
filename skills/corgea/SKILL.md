@@ -367,7 +367,7 @@ other than `-i`/`--index-url`, `--extra-index-url`, `-f`/`--find-links`,
 `--require-hashes` (exact spellings; the last four take no value), a byte
 other than printable ASCII, tab or a line ending (also after `${NAME}` expansion) or a non-UTF-8
 `${NAME}` value, a coding declaration, a quote or backslash in an option line,
-an include whose `..` names a different file through a symlink, or a remote or unreadable file. Verdict requests run in a bounded pool
+an include whose `..` names a different file through a symlink, or a URL or an unreadable file. Verdict requests run in a bounded pool
 (8 parallel). Running the wrong manager for a project (npm in a pnpm
 project, pip in a uv project, …) is refused with a
 `Did you mean `corgea …`?` suggestion; `--force` bypasses that guard too.
