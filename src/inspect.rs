@@ -188,16 +188,24 @@ fn print_reachability(reachability: Option<&serde_json::Value>) {
         .and_then(|value| value.as_bool());
     let endpoints = reachability
         .get("endpoints")
-        .and_then(|value| value.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+        .and_then(|value| value.as_array());
+    // Without the endpoint list, the count the server sent is the only
+    // number there is; with neither, the count is not known, not zero.
+    let endpoint_count = match endpoints {
+        Some(endpoints) => endpoints.len().to_string(),
+        None => reachability
+            .get("endpoint_count")
+            .and_then(|value| value.as_u64())
+            .map_or("N/A".to_string(), |count| count.to_string()),
+    };
+    let endpoints = endpoints.map(Vec::as_slice).unwrap_or_default();
     println!(
         "{:<15}: {}",
         "Reachable",
         is_reachable.map_or("N/A".to_string(), |value| value.to_string())
     );
     println!("-------------------------");
-    println!("{:<15}: {}", "Endpoint Count", endpoints.len());
+    println!("{:<15}: {}", "Endpoint Count", endpoint_count);
     println!("-------------------------");
     if endpoints.is_empty() {
         return;

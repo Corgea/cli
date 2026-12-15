@@ -18,14 +18,20 @@ impl Severity {
         Severity::Low,
     ];
 
-    fn parse(urgency: &str) -> Option<Self> {
-        match urgency {
-            "CR" => Some(Self::Critical),
-            "HI" => Some(Self::High),
-            "ME" => Some(Self::Medium),
-            "LO" => Some(Self::Low),
-            _ => None,
+    /// The code the server has for the urgency of a code issue.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Critical => "CR",
+            Self::High => "HI",
+            Self::Medium => "ME",
+            Self::Low => "LO",
         }
+    }
+
+    fn parse(urgency: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.code() == urgency)
     }
 
     fn parse_dependency(severity: Option<&str>) -> Option<Self> {
@@ -62,7 +68,7 @@ impl Severity {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Critical => "Critical",
             Self::High => "High",

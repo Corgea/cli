@@ -200,6 +200,39 @@ Issue summaries include a "Scanner Metadata" section when the originating scanne
 | `--diff` | `-d` | Diff only |
 | `--json` | | JSON output |
 
+### Interactive — `corgea interactive`
+
+A full-screen window for a person at a terminal; it exits with an error when stdin or stdout is not a terminal. Coding agents and scripts use `scan`, `list` and `inspect` instead.
+
+```bash
+corgea interactive                             # Project of the current repository or directory
+corgea interactive --project-name NAME         # Project by name
+```
+
+It opens on a menu: Review issues, Run a scan, Scan history, Switch project, Settings (server URL, log in with the browser or a token, log out). It works without a prior `corgea login`: the menu offers the login.
+
+It needs Corgea webapp v1.91.0 or newer (read from `GET /api/version`): on an older one the home screen says the web version does not support `corgea interactive`, and nothing is listed. A server that does not report a version is let through.
+
+The Issues screen has two rows of tabs, as the web app has. Groups, each with its count: SAST, Logic & Auth, Secrets, Container, Dependencies, Code Quality, IaC. Statuses of the open group, each with its count: Open, Fixed, False positive, Accepted risk, Fix in progress, Duplicate (Container and Dependencies have no Fix in progress; IaC has one tab for all). The selected finding is shown under the list.
+
+| Key | Action |
+|-----|--------|
+| Arrows, `j`/`k`, PgUp/PgDn, Home/End | Move or scroll |
+| Enter | Open the menu entry; list a scan's findings; show a finding full screen |
+| Esc | Go back |
+| `←`/`→` | On Issues: the group shown |
+| Tab, Shift+Tab | On Issues: the status shown |
+| `v` | On Issues: list all issues, or gather them by category (CWE) or by file; Enter opens one, Esc returns |
+| `f` or `/` | Filter findings by search text and severity (applied by the server); `c` clears. Search the project list |
+| `g` | Generate a fix for the selected issue when it has none |
+| `a` | Apply the selected issue's fix to the working tree, committed or not as chosen |
+| `x` | Stop the running scan |
+| `r` | Refresh |
+| `?` | Show the keys |
+| `q`, Ctrl+C | Quit |
+
+Fixes are for issues in code (SAST, Logic & Auth, Secrets, Code Quality). Applying a fix writes nothing unless the patch matches the file exactly. When asked to commit, the fix is committed on its own with `git commit` only when git tracks the file and it had no uncommitted changes; otherwise the file is fixed, left uncommitted, and the reason is shown.
+
 ### Setup Hooks — `corgea setup-hooks`
 
 ```bash
@@ -500,6 +533,8 @@ corgea scan --target git:diff=origin/main...HEAD --fail-on CR
 corgea ls --issues --scan-id SCAN_ID
 corgea inspect --issue --diff ISSUE_ID
 ```
+
+At a terminal, `corgea interactive` does this in one window: choose Review issues, read the diff under the list, press `a` to apply it, committed or not.
 
 ### CI/CD pipeline
 

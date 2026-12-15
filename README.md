@@ -159,6 +159,78 @@ commit (an `--exclude` upload is recorded as not matching the commit exactly, so
 it is never itself reusable), which means the results and the gate can cover
 files this run would have skipped — over-reporting, never under-reporting.
 
+## Interactive window
+
+`corgea interactive` opens a full-screen window on the project of the current
+directory. It needs a terminal. It does not need a login first: the window can
+log you in, and change the server it talks to. It needs Corgea web version
+v1.91.0 or later, and says so when the server runs an older one.
+
+```bash
+corgea interactive                          # the project of this repository or directory
+corgea interactive --project-name my-app    # a project by name
+```
+
+It opens on a menu. Arrows move, Enter opens, Esc goes back, `?` lists every
+key, `q` quits.
+
+| Menu entry | What it opens |
+|------------|---------------|
+| Review issues | The findings of the latest scan, by group and status |
+| Run a scan | `corgea scan` on the current directory, with its output |
+| Scan history | The project's scans, newest first. Enter lists the findings of the selected scan |
+| Switch project | The projects of your account, with a search |
+| Settings | The server URL, log in with the browser or a token, log out |
+
+When the project has no scan yet, the menu says so and offers to run the first
+one. When you are logged out or the server cannot be reached, it offers to log
+in, to try again, or to open Settings.
+
+**Groups and statuses.** The Issues screen has the two rows of tabs the web app
+has. The first row is the group, each with its count: SAST, Logic & Auth,
+Secrets, Container, Dependencies, Code Quality and IaC. `←`/`→` change it. The
+second row is the status inside the open group, each with its count: Open,
+Fixed, False positive, Accepted risk, Fix in progress and Duplicate. Tab and
+Shift+Tab change it. Container and Dependencies have no "Fix in progress", and
+IaC has a single tab, because Corgea reports no status for IaC findings.
+
+Under the tabs is the list, and under the list the selected finding: its
+explanation and the diff of its fix for an issue in code, or the package, the
+fixed version and the advisory for a dependency. Enter shows it full screen.
+
+**By category or by file.** `v` on a group of issues in code switches the list
+between all of its issues, its weakness categories (CWE) and its files, as the
+Category and File views of the web app. A category or a file shows how many
+issues it has and of which severity; Enter lists them, Esc returns. Container,
+dependency and IaC findings are always listed as they are.
+
+**Colours.** The window paints its own background and text colours, so it looks
+the same whatever colour scheme the terminal has.
+
+**Filter.** `f` (or `/`) on the Issues screen opens a form: a search and
+checkboxes for severity. Corgea applies the filter, so it covers the whole scan
+and not only the rows already loaded. `c` clears it. The counts on the tabs are
+of the whole scan, whatever the filter.
+
+**Fixes.** An issue in code shows its fix when it has one. When none has been
+generated yet, `g` asks Corgea to generate it and the window waits for it.
+Container, dependency and IaC findings have no fix to apply here.
+
+**Apply a fix.** `a` asks whether to apply and commit, or to apply without
+committing, then patches the file in the working tree. The patch has to match
+the file: the lines it changes must be where the scan found them, or have moved
+to one other place in the file. Otherwise nothing is written and the window
+says so. When you chose to commit, and git tracks the file and it had
+no uncommitted changes, the fix is committed on its own with `git commit`, so
+your hooks, identity and signing apply, and anything else you have staged stays
+staged. Otherwise the file is fixed and left uncommitted, with the reason shown:
+not a git repository, a file git does not track, a file that already had
+uncommitted changes, or a commit git refused.
+
+**Run a scan.** The menu entry asks for confirmation, then runs `corgea scan` on
+the current directory and shows its output. `x` stops it. When it ends, the
+window reloads the scans and issues.
+
 ## Dependency Inventory (offline)
 
 `corgea deps` builds a dependency inventory from npm, Python, and Java manifests
