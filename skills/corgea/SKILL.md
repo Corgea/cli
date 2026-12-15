@@ -361,11 +361,13 @@ workspace, the gate falls back to named-only and prints
 — for pip/uv, entries of `-r requirements.txt` files are still parsed and
 verified in that fallback. pip also falls back to named-only, without running
 the dry-run, when a `-r`/`-c` file or a file it includes holds an option
-other than `--index-url`, `--extra-index-url`, `--find-links`,
-`--trusted-host`, `-r`, `-c`, `-e`, `--hash`, `--no-index`, `--pre`,
-`--prefer-binary` or `--require-hashes` (exact spellings), a byte outside
-printable ASCII, a coding declaration, quoting, or a remote or unreadable
-include. Verdict requests run in a bounded pool
+other than `-i`/`--index-url`, `--extra-index-url`, `-f`/`--find-links`,
+`--trusted-host`, `-r`/`--requirement`, `-c`/`--constraint`,
+`-e`/`--editable`, `--hash`, `--no-index`, `--pre`, `--prefer-binary` or
+`--require-hashes` (exact spellings; the last four take no value), a byte
+other than printable ASCII, tab or a line ending (also after `${NAME}` expansion) or a non-UTF-8
+`${NAME}` value, a coding declaration, a quote or backslash in an option line,
+an include whose `..` names a different file through a symlink, or a remote or unreadable file. Verdict requests run in a bounded pool
 (8 parallel). Running the wrong manager for a project (npm in a pnpm
 project, pip in a uv project, …) is refused with a
 `Did you mean `corgea …`?` suggestion; `--force` bypasses that guard too.
