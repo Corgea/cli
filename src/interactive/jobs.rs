@@ -564,6 +564,7 @@ fn load_scans(target: &Target, page: u16) -> Result<Page<utils::api::ScanRespons
         Some(&target.project),
         Some(page),
         Some(PAGE_SIZE),
+        None,
     )
     .map_err(|e| e.to_string())?;
     Ok(Page {
