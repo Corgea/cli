@@ -244,9 +244,7 @@ fn parse_requirement_file_targets_inner(
 /// pip applies requirements and constraint files' options after the command
 /// line and accepts any unique abbreviation, so the scan accepts only
 /// `SAFE_FILE_OPTIONS` spellings and refuses whatever else it would have to
-/// emulate pip 21.2.4 or 26.0.1 to read. With `plain_names` it also refuses
-/// `-e` and a requirement [`is_plain_requirement`] rejects, which
-/// `pip download` builds to read its metadata.
+/// emulate pip 21.2.4 or 26.0.1 to read.
 pub(super) fn unproven_requirements_file(
     parsed: &ParsedInstall,
     plain_names: bool,
@@ -421,7 +419,7 @@ const SAFE_FILE_OPTIONS: &[(&str, &str, bool)] = &[
 /// `;`, then reads the rest as a path when it has a `/`, `\`, a leading `.`
 /// or, once one trailing `[extras]` is stripped, an archive extension: on the
 /// whole rest, version included (`evil==1.0.tar.gz`), as in `_strip_extras`
-/// and `is_archive_file`. The name alone is held to the same test.
+/// and `is_archive_file`.
 pub(super) fn is_plain_requirement(requirement: &str) -> bool {
     static PLAIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         let spec = r"(===|==|!=|<=|>=|~=|<|>)\s*[A-Za-z0-9.*+!_-]+\s*";
@@ -2217,14 +2215,11 @@ mod tests {
 
     #[test]
     fn download_scan_takes_only_plain_package_names() {
-        // pip download builds a path, URL, archive or `-e` requirement to read
-        // its metadata; the dry-run scan leaves those to the dry-run.
         let built: [&[u8]; 13] = [
             b"./local/pkg\n",
             b"local/pkg\n",
             b"pkg-1.0.tar.gz\n",
             b"Pkg-1.0.TAR.GZ[extra] ; python_version >= \"3\"\n",
-            // pip reads the whole line, version included, as a file name.
             b"evil==1.0.tar.gz\n",
             b"pkg>=1.zip\n",
             b"pkg===1.0.tar\n",

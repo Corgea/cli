@@ -236,8 +236,6 @@ pub fn write_fake_tree_pm(
     payload: &str,
     exit_code: i32,
 ) {
-    // After a failed dry-run the gate probes `pip --version`; pip 22.2 or
-    // later keeps the dry-run error.
     let pip_version = format!(
         r#" *" --version "*) echo 'pip 24.0 from /x/pip (python 3.12)'; exit {exit_code};;"#
     );

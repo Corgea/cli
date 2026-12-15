@@ -407,9 +407,7 @@ fn resolve_pip_tree(
     let output =
         run_bounded(cmd, TREE_RESOLVE_TIMEOUT).map_err(|e| format!("run pip dry-run: {e}"))?;
     if !output.status.success() {
-        // Probed only here, so pip 22.2 and later never pay for it. An
-        // unknown version counts as new: the dry-run error stands.
-        if let Some((major, minor)) = pip_version(&resolved).filter(|v| *v < (22, 2)) {
+        if let Some((major, minor)) = pip_version(&resolved).filter(|v| *v < PIP_WITH_DRY_RUN) {
             return resolve_pip_tree_by_download(&resolved, install_args, parsed)
                 .map_err(|reason| format!("pip {major}.{minor} has no --dry-run; {reason}"));
         }
@@ -419,12 +417,10 @@ fn resolve_pip_tree(
 }
 
 const PIP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Cap on a wheel's decompressed `METADATA`. The wheel comes from whatever
-/// index the user configured.
 const WHEEL_METADATA_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// `(major, minor)` from `pip 21.2.4 from … (python 3.9)`, the output of
-/// `<pip> --version`. None when the probe fails or does not parse.
+const PIP_WITH_DRY_RUN: (u32, u32) = (22, 2);
+
 fn pip_version(pip: &std::path::Path) -> Option<(u32, u32)> {
     let mut cmd = Command::new(pip);
     cmd.arg("--version");
@@ -437,9 +433,6 @@ fn pip_version(pip: &std::path::Path) -> Option<(u32, u32)> {
     Some((parts.next()?.ok()?, parts.next()?.ok()?))
 }
 
-/// The `pip install` arguments the fallback understands: (exact spelling,
-/// takes a value, forwarded to `pip download`). Install-only flags are
-/// dropped; they cannot change what resolves.
 #[rustfmt::skip]
 const DOWNLOAD_ARGS: [(&str, bool, bool); 18] = [
     ("-r", true, true), ("--requirement", true, true), ("-c", true, true),
@@ -451,9 +444,6 @@ const DOWNLOAD_ARGS: [(&str, bool, bool); 18] = [
     ("-t", true, false), ("--target", true, false),
 ];
 
-/// `install_args` as `pip download` arguments, or why the fallback cannot
-/// take them: an argument that is neither in `DOWNLOAD_ARGS` nor a plain
-/// package name, which `pip download` would build to read its metadata.
 fn download_args(install_args: &[String]) -> Result<Vec<&String>, String> {
     let mut out = Vec::new();
     let mut args = install_args.iter();
@@ -488,11 +478,9 @@ fn download_args(install_args: &[String]) -> Result<Vec<&String>, String> {
     Ok(out)
 }
 
-/// The tree on a pip without `--dry-run`: `pip download --only-binary :all:`
-/// in the user's cwd, with the same pip, Python and index settings, leaves
-/// one wheel per package in a temp dir and runs no code for plain names.
-// shortcut: pip download does not subtract installed packages, so the checked
-// set is a superset of the install set; revisit if that blocks real installs.
+// shortcut: pip download resolves as if nothing were installed, so the checked
+// versions can differ from what an install outside `--target` brings in; pin
+// the installed versions into the download to close it.
 fn resolve_pip_tree_by_download(
     pip: &std::path::Path,
     install_args: &[String],
@@ -558,7 +546,6 @@ fn resolve_pip_tree_by_download(
     for entry in std::fs::read_dir(work.path()).map_err(|e| format!("read download dir: {e}"))? {
         let path = entry.map_err(|e| format!("read download dir: {e}"))?.path();
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        // Skipping any other file could hide part of the tree.
         if !file.ends_with(".whl") {
             return Err(format!("pip download produced a non-wheel file: {file}"));
         }
@@ -576,10 +563,6 @@ fn resolve_pip_tree_by_download(
     Ok(pkgs)
 }
 
-/// `Name` and `Version` from the headers of the wheel's one top-level
-/// `<dir>.dist-info/METADATA` (vendored packages carry their own deeper),
-/// read under `WHEEL_METADATA_MAX_BYTES`: the name pip's dry-run report gives,
-/// which can differ from the filename's spelling.
 fn wheel_name_version(
     wheel: &std::path::Path,
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
@@ -604,7 +587,6 @@ fn wheel_name_version(
     if text.len() as u64 > WHEEL_METADATA_MAX_BYTES {
         return Err(format!("{entry} is over {WHEEL_METADATA_MAX_BYTES} bytes").into());
     }
-    // Headers end at the first blank line, so the description cannot supply them.
     let header = |key: &str| {
         text.lines()
             .take_while(|line| !line.trim().is_empty())
@@ -1258,7 +1240,6 @@ mod tests {
             ("pkg==1.0+x.tar.gz", Err("`pkg==1.0+x.tar.gz`")),
             ("-i https://x --extra-index-url=https://y -f ./w", Ok("-i https://x --extra-index-url=https://y -f ./w")),
             ("--user -U --upgrade -t t --target=t --no-cache-dir pkg[x]>=1", Ok("--no-cache-dir pkg[x]>=1")),
-            // `-i` takes `-t` as its value, so the path is a requirement.
             ("-i -t ./local", Err("`./local`")),
             ("local/pkg", Err("`local/pkg`")),
             ("pkg-1.0.tar.gz[x]", Err("`pkg-1.0.tar.gz[x]`")),
@@ -1286,7 +1267,6 @@ mod tests {
     #[test]
     fn wheel_name_version_reads_the_one_top_level_metadata_header() {
         use std::io::Write;
-        // (path, body) of each wheel entry.
         type Entries = &'static [(&'static str, &'static str)];
         const META: &str = "a-1.dist-info/METADATA";
         #[rustfmt::skip]

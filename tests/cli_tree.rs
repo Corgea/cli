@@ -338,8 +338,6 @@ fn tree_pass_runs_via_pip3_when_pip_is_absent() {
     assert!(stdout.contains("evildep"), "stdout: {stdout}");
 }
 
-/// A wheel in `dir` whose file spells the name `stem` and whose top-level
-/// `METADATA` declares `name_version`, or that has no `METADATA`.
 fn wheel(dir: &std::path::Path, stem: &str, name_version: Option<(&str, &str)>) -> String {
     use std::io::Write;
     let path = dir.join(format!("{stem}-1.0-py3-none-any.whl"));
@@ -358,14 +356,6 @@ fn wheel(dir: &std::path::Path, stem: &str, name_version: Option<(&str, &str)>) 
     format!("'{}'", path.display())
 }
 
-/// The only `pip3` has no `--dry-run`; `--version` runs `$FAKE_PIP_VERSION`,
-/// by default pip 21.2.4's answer. `download` records its argv to
-/// `download-argv.txt` and runs `download` (with `$dest` its `-d` dir);
-/// `config list` prints `$FAKE_PIP_CONFIG`, nothing when `PIP_ISOLATED`,
-/// `PIP_USER`, `PIP_SITE`, `PIP_GLOBAL` or `PIP_QUIET` is set (as pip lists
-/// one file kind, skips `PIP_*` or goes quiet), or exits 1 when it is `fail`;
-/// anything else is the install, argv to the marker. `authenticated` runs
-/// fail-closed.
 const PIP_21: &str = "echo 'pip 21.2.4 from /x/pip (python 3.9)'";
 
 fn old_pip_harness(
@@ -393,10 +383,6 @@ fn old_pip_harness(
 
 #[test]
 fn old_pip_checks_tree_by_download() {
-    // The tree comes from `pip download` with install-only flags dropped,
-    // named as each wheel's METADATA declares (`evil-dep`, though the file
-    // spells `evil_dep`): a clean tree installs in public and fail-closed
-    // mode alike, and a vulnerable transitive blocks.
     let w = TempDir::new().expect("wheel dir");
     let oldpkg = wheel(w.path(), "oldpkg", Some(("oldpkg", "1.0.0")));
     let evil = wheel(w.path(), "evil_dep", Some(("evil-dep", "6.6.6")));
@@ -443,9 +429,6 @@ fn old_pip_checks_tree_by_download() {
 
 #[test]
 fn old_pip_degrades_to_named_only_when_the_download_cannot_prove_the_tree() {
-    // Public mode warns with the reason and installs; fail-closed blocks.
-    // `pip download` builds a path requirement to read its metadata, so
-    // those rows never run it.
     let w = TempDir::new().expect("wheel dir");
     let oldpkg = wheel(w.path(), "oldpkg", Some(("oldpkg", "1.0.0")));
     let bare = wheel(w.path(), "bare", None);
@@ -455,8 +438,6 @@ fn old_pip_degrades_to_named_only_when_the_download_cannot_prove_the_tree() {
     let fail = "echo 'ERROR: no match' >&2; exit 1".to_string();
     let named = "oldpkg==1.0.0";
     let old = |reason: &str| format!("pip 21.2 has no --dry-run; {reason}");
-    // A pip --version that is 22.2 or later, fails or does not parse leaves
-    // the dry-run error standing, though the download would succeed.
     let dry_run = || "pip dry-run failed: no such option: --dry-run".to_string();
     #[rustfmt::skip]
     let rows = [
@@ -481,7 +462,6 @@ fn old_pip_degrades_to_named_only_when_the_download_cannot_prove_the_tree() {
         for authenticated in [false, true] {
             let mut h = old_pip_harness(download.clone(), HashMap::new(), authenticated)
                 .with_project_file("reqs.txt", "oldpkg==1.0.0\n./local/pkg\n");
-            // Leading `PIP_*=` lines of `config` are the user's environment.
             let (env, listing): (Vec<_>, Vec<_>) =
                 config.lines().partition(|l| l.starts_with("PIP_"));
             h.cmd.envs(env.iter().filter_map(|l| l.split_once('=')));
