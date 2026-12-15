@@ -16,6 +16,8 @@ pub struct ListArgs {
     pub page: Option<u16>,
     pub page_size: Option<u16>,
     pub scan_id: Option<String>,
+    /// Only scans of this branch. Applies to the scan listing alone.
+    pub branch: Option<String>,
     pub selector: ProjectSelector,
 }
 
@@ -29,6 +31,7 @@ pub fn run(config: &Config, args: ListArgs) {
         page,
         page_size,
         scan_id,
+        branch,
         selector,
     } = args;
     println!();
@@ -332,6 +335,7 @@ pub fn run(config: &Config, args: ListArgs) {
             Some(project_name),
             page,
             page_size,
+            branch.as_deref(),
         ) {
             Ok(scans) => {
                 let page = scans.page;
@@ -371,8 +375,9 @@ pub fn run(config: &Config, args: ListArgs) {
         // An unresolved project is a miss (exit 1, as --issues and `wait`); a
         // confirmed project with no scans is a valid empty result. So is an
         // explicit --project-name: /scans answers 200-empty either way, so the
-        // caller's own exact name is the better authority.
-        if scans.is_empty() && !resolved.confirmed && selector.name.is_none() {
+        // caller's own exact name is the better authority. With --branch an
+        // empty page says nothing about the project, only about the branch.
+        if scans.is_empty() && !resolved.confirmed && selector.name.is_none() && branch.is_none() {
             log::error!(
                 "No Corgea project found for {}. Run 'corgea scan' to create one, or pass --project-name <NAME>.",
                 resolved.tried_label
@@ -383,10 +388,16 @@ pub fn run(config: &Config, args: ListArgs) {
             return;
         }
         if scans.is_empty() {
-            println!(
-                "Project '{}' has no scans yet. Run 'corgea scan' to create one.",
-                project_name
-            );
+            match &branch {
+                Some(branch) => println!(
+                    "Project '{}' has no scans on branch '{}'.",
+                    project_name, branch
+                ),
+                None => println!(
+                    "Project '{}' has no scans yet. Run 'corgea scan' to create one.",
+                    project_name
+                ),
+            }
             return;
         }
         let mut table = vec![vec![
@@ -427,9 +438,21 @@ fn list_projects(
     // host alias or `.git`, and a remote can carry a credential.
     let repo_filter = repo.map(|repo| {
         let repo = repo.trim();
-        let path = utils::generic::extract_repo_path(repo).unwrap_or_else(|| repo.to_string());
-        let path = path.trim_end_matches('/');
-        path.strip_suffix(".git").unwrap_or(path).to_string()
+        if let Some(path) = utils::generic::extract_repo_path(repo) {
+            return path;
+        }
+        // Not a remote the CLI can read a path from. A plain `org/repo` is
+        // sent as it is; anything shaped like a URL is refused, because it
+        // would go out whole, credential included.
+        let looks_like_a_remote = repo.contains("://") || repo.contains('@');
+        if looks_like_a_remote {
+            log::error!(
+                "--repo must be an org/repo slug or a full repository URL such as https://github.com/org/repo."
+            );
+            std::process::exit(1);
+        }
+        let slug = repo.trim_end_matches('/');
+        slug.strip_suffix(".git").unwrap_or(slug).to_string()
     });
     let response = match utils::api::list_projects(
         &config.get_url(),

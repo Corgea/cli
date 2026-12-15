@@ -158,6 +158,7 @@ for blocking rules to be evaluated, and exit 1 if that runs out; override with
 corgea ls                                      # List scans
 corgea ls --projects                           # List projects
 corgea ls --projects --repo org/repo           # Projects of one repository
+corgea ls --branch main                        # Scans of one branch
 corgea ls --issues --scan-id SCAN_ID           # Issues for a scan
 corgea ls --sca-issues                         # SCA (dependency) issues
 corgea ls --code-quality                       # Code quality issues
@@ -172,6 +173,7 @@ corgea ls --issues --scan-id SCAN_ID --json    # JSON output
 | `--sca-issues` | `-c` | List SCA issues |
 | `--code-quality` | `-q` | List code quality issues (alias `--quality`) |
 | `--scan-id` | `-s` | Filter to a scan |
+| `--branch` | | Scans of this branch only (exact name; scan listing only) |
 | `--page` | `-p` | Page number |
 | `--page-size` | | Items per page |
 | `--json` | | JSON output |

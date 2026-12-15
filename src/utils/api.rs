@@ -1464,6 +1464,7 @@ pub fn query_scan_list(
     project: Option<&str>,
     page: Option<u16>,
     page_size: Option<u16>,
+    branch: Option<&str>,
 ) -> Result<ScansResponse, Box<dyn Error>> {
     let page = page.unwrap_or(1);
     let mut query_params = vec![
@@ -1472,6 +1473,9 @@ pub fn query_scan_list(
     ];
     if let Some(project) = project {
         query_params.push(("project", project.to_string()));
+    }
+    if let Some(branch) = branch {
+        query_params.push(("branch", branch.to_string()));
     }
     request_scan_list(url, query_params)
 }

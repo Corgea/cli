@@ -307,7 +307,7 @@ enum Commands {
     List {
         #[arg(
             long,
-            conflicts_with_all = ["issues", "sca_issues", "code_quality", "scan_id", "project_name", "project_naming_mode"],
+            conflicts_with_all = ["issues", "sca_issues", "code_quality", "scan_id", "branch", "project_name", "project_naming_mode"],
             help = "List your Corgea projects instead of scans. Add --repo to show only the projects of that repository."
         )]
         projects: bool,
@@ -332,6 +332,14 @@ enum Commands {
 
         #[arg(short, long, help = "Specify the scan id to list issues for.")]
         scan_id: Option<String>,
+
+        #[arg(
+            long,
+            value_name = "BRANCH",
+            conflicts_with_all = ["issues", "sca_issues", "code_quality", "scan_id"],
+            help = "List only the scans of this branch (exact name)."
+        )]
+        branch: Option<String>,
 
         #[arg(short, long, value_parser = clap::value_parser!(u16))]
         page: Option<u16>,
@@ -1117,6 +1125,7 @@ fn main() {
             page,
             page_size,
             scan_id,
+            branch,
             sca_issues,
             code_quality,
             project_name,
@@ -1150,6 +1159,7 @@ fn main() {
                     page: *page,
                     page_size: *page_size,
                     scan_id: scan_id.clone(),
+                    branch: branch.clone(),
                     selector: utils::api::ProjectSelector {
                         name: project_naming::resolve(project_name.clone(), *project_naming_mode),
                         repo: repo.clone(),
