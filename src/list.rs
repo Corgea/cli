@@ -14,6 +14,8 @@ pub struct ListArgs {
     pub page: Option<u16>,
     pub page_size: Option<u16>,
     pub scan_id: Option<String>,
+    /// Only scans of this branch. Applies to the scan listing alone.
+    pub branch: Option<String>,
     pub selector: ProjectSelector,
 }
 
@@ -26,6 +28,7 @@ pub fn run(config: &Config, args: ListArgs) {
         page,
         page_size,
         scan_id,
+        branch,
         selector,
     } = args;
     println!();
@@ -327,6 +330,7 @@ pub fn run(config: &Config, args: ListArgs) {
             Some(project_name),
             page,
             page_size,
+            branch.as_deref(),
         ) {
             Ok(scans) => {
                 let page = scans.page;
@@ -366,8 +370,9 @@ pub fn run(config: &Config, args: ListArgs) {
         // An unresolved project is a miss (exit 1, as --issues and `wait`); a
         // confirmed project with no scans is a valid empty result. So is an
         // explicit --project-name: /scans answers 200-empty either way, so the
-        // caller's own exact name is the better authority.
-        if scans.is_empty() && !resolved.confirmed && selector.name.is_none() {
+        // caller's own exact name is the better authority. With --branch an
+        // empty page says nothing about the project, only about the branch.
+        if scans.is_empty() && !resolved.confirmed && selector.name.is_none() && branch.is_none() {
             log::error!(
                 "No Corgea project found for {}. Run 'corgea scan' to create one, or pass --project-name <NAME>.",
                 resolved.tried_label
@@ -378,10 +383,16 @@ pub fn run(config: &Config, args: ListArgs) {
             return;
         }
         if scans.is_empty() {
-            println!(
-                "Project '{}' has no scans yet. Run 'corgea scan' to create one.",
-                project_name
-            );
+            match &branch {
+                Some(branch) => println!(
+                    "Project '{}' has no scans on branch '{}'.",
+                    project_name, branch
+                ),
+                None => println!(
+                    "Project '{}' has no scans yet. Run 'corgea scan' to create one.",
+                    project_name
+                ),
+            }
             return;
         }
         let mut table = vec![vec![
