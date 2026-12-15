@@ -288,3 +288,19 @@ fn inspect_issue_include_reachability_summary_lists_the_endpoints() {
         "stdout: {stdout}"
     );
 }
+
+#[test]
+fn inspect_issue_include_reachability_prints_with_fix_or_diff_alone() {
+    for section in ["--fix", "--diff"] {
+        let (output, _transcript) = inspect_issue_with_reachability(&[section]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Reachable      : true"),
+            "{section} stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("POST /api/users (src/views.py:12)"),
+            "{section} stdout: {stdout}"
+        );
+    }
+}

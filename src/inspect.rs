@@ -90,9 +90,11 @@ pub fn run(config: &Config, args: InspectArgs) {
                 }
                 println!("-------------------------");
             }
-            if include_reachability {
-                print_reachability(issue_details.issue.reachability.as_ref());
-            }
+        }
+        // Shown with every section choice: the flag asks for it, so --fix or
+        // --diff alone must not fetch it and then print nothing.
+        if include_reachability {
+            print_reachability(issue_details.issue.reachability.as_ref());
         }
         if let Some(ref details) = issue_details.issue.details {
             if let Some(ref explanation) = details.explanation {
