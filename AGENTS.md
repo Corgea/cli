@@ -25,7 +25,7 @@ CI uses its own toolchain and is unaffected.
 
 ## Layout
 
-`src/main.rs` defines the clap `Commands` enum and dispatches. Each subcommand is its own module: `authorize.rs` (OAuth login), `scan.rs` + `scanners/{blast,fortify}.rs`, `scanners/parsers/{semgrep,sarif,checkmarx,coverity}.rs` for upload formats, `list.rs`, `inspect.rs`, `wait.rs`, `setup_hooks.rs`, `targets.rs` (path/glob/git selectors), `cicd.rs`. Shared infra in `utils/{api,terminal,generic}.rs` and `config.rs`.
+`src/main.rs` defines the clap `Commands` enum and dispatches. Each subcommand is its own module: `authorize.rs` (OAuth login), `scan.rs` + `scanners/{blast,fortify}.rs`, `scanners/parsers/{semgrep,sarif,checkmarx,coverity}.rs` for upload formats, `list.rs`, `inspect.rs`, `wait.rs`, `setup_hooks.rs`, `targets.rs` (path/glob/git selectors), `cicd.rs`, `interactive/` (the full-screen window: `app.rs` state and keys, `jobs.rs` background work, `ui.rs` drawing, `fix.rs` + `patch.rs` applying and committing a fix). Shared infra in `utils/{api,terminal,generic}.rs` and `config.rs`.
 
 User-facing reference lives in `skills/corgea/SKILL.md` — keep it in sync when adding/changing commands.
 
