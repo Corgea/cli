@@ -338,6 +338,274 @@ fn tree_pass_runs_via_pip3_when_pip_is_absent() {
     assert!(stdout.contains("evildep"), "stdout: {stdout}");
 }
 
+fn wheel(dir: &std::path::Path, stem: &str, name_version: Option<(&str, &str)>) -> String {
+    use std::io::Write;
+    let path = dir.join(format!("{stem}-1.0-py3-none-any.whl"));
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("create wheel"));
+    let (entry, body) = match name_version {
+        Some((name, version)) => (
+            format!("{stem}-1.0.dist-info/METADATA"),
+            format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"),
+        ),
+        None => (format!("{stem}/x.py"), String::new()),
+    };
+    zip.start_file(entry, zip::write::SimpleFileOptions::default())
+        .expect("start wheel entry");
+    zip.write_all(body.as_bytes()).expect("write wheel entry");
+    zip.finish().expect("finish wheel");
+    format!("'{}'", path.display())
+}
+
+const PIP_21: &str = "echo 'pip 21.2.4 from /x/pip (python 3.9)'";
+
+/// A `download` step that copies `unpinned` wheels, or `pinned` ones when the
+/// gate passes its file of installed versions with `-c`.
+fn pinned_or(pinned: &str, unpinned: &str) -> String {
+    format!("if [ -n \"$pinned\" ]; then {pinned}; else {unpinned}; fi")
+}
+
+/// A fake pip 21.2.4. `FAKE_PIP_LIST` is what `pip list` prints, unless a
+/// `PIP_*` setting that narrows the listing is on; `list` leaves
+/// `list-ran.txt` in the bin dir. Each `download` appends its argv to
+/// `download-argv.txt` and copies a gate-written `-c` file to `pins.txt`.
+fn old_pip_harness(
+    download: String,
+    checks: HashMap<corgea::vuln_api_stub::PackageKey, String>,
+    authenticated: bool,
+) -> GateHarness {
+    let mut h = GateHarness::new()
+        .script_with_paths("pip3", move |bin, marker| {
+            format!(
+                r#"#!/bin/sh
+case " $* " in
+  *" --dry-run "*) echo 'no such option: --dry-run' >&2; exit 2;;
+  *" --version "*) eval "$FAKE_PIP_VERSION"; exit 0;;
+  " config list "*) [ "$FAKE_PIP_CONFIG" = fail ] && exit 1
+    for v in "$PIP_ISOLATED" "$PIP_USER" "$PIP_SITE" "$PIP_GLOBAL" "$PIP_QUIET"; do case $v in 1|true) exit 0;; esac; done
+    echo "$FAKE_PIP_CONFIG"; exit 0;;
+  " list "*) : > '{bin}/list-ran.txt'; [ "$FAKE_PIP_LIST" = fail ] && exit 1
+    for v in "$PIP_LOCAL" "$PIP_USER" "$PIP_EDITABLE" "$PIP_OUTDATED" "$PIP_UPTODATE" "$PIP_NOT_REQUIRED" "$PIP_QUIET" "$PIP_VERBOSE"; do case $v in 1|true) exit 0;; esac; done
+    printf '%s\n' "$FAKE_PIP_LIST"; exit 0;;
+esac
+if [ "$1" = download ]; then
+  printf '%s\n' "$*" >> '{bin}/download-argv.txt'
+  dest=; pinned=; prev=
+  for a in "$@"; do
+    [ "$prev" = -d ] && dest=$a
+    case "$prev$a" in -c/*) pinned=$a; /bin/cp "$a" '{bin}/pins.txt';; esac
+    prev=$a
+  done
+  {download}
+  exit 0
+fi
+printf '%s' "$*" > '{marker}'
+exit 0
+"#,
+                bin = bin.display(),
+                marker = marker.display(),
+            )
+        })
+        .oldpkg_registry()
+        .vuln_checks(checks);
+    h.cmd.env("FAKE_PIP_VERSION", PIP_21);
+    if authenticated {
+        h = h.token("test-token");
+        h.cmd.env("CORGEA_VULN_API_SEND_TOKEN_TO_CUSTOM_URL", "1");
+    }
+    h.build()
+}
+
+#[test]
+fn old_pip_checks_tree_by_download() {
+    let w = TempDir::new().expect("wheel dir");
+    let oldpkg = wheel(w.path(), "oldpkg", Some(("oldpkg", "1.0.0")));
+    let evil = wheel(w.path(), "evil_dep", Some(("evil-dep", "6.6.6")));
+    let dep1 = wheel(w.path(), "dep1", Some(("dep", "1.0")));
+    let dep2 = wheel(w.path(), "dep2", Some(("dep", "2.0")));
+    let mut checks = HashMap::new();
+    checks.insert(
+        key("pypi", "evil-dep", "6.6.6"),
+        vulnerable_body("pypi", "evil-dep", "6.6.6", "CVE-2024-0006", None),
+    );
+    checks.insert(
+        key("pypi", "dep", "1.0"),
+        vulnerable_body("pypi", "dep", "1.0", "CVE-2024-0007", None),
+    );
+    let copy = |files: &str| format!("/bin/cp {files} \"$dest\"/");
+    let only = copy(&oldpkg);
+    let with_evil = copy(&format!("{oldpkg} {evil}"));
+    let with_dep2 = copy(&format!("{oldpkg} {dep2}"));
+    // Pinned, the tree keeps the installed `dep 1.0`, which the stub flags.
+    let keeps_dep1 = pinned_or(&copy(&format!("{oldpkg} {dep1}")), &with_dep2);
+    let named = "oldpkg==1.0.0";
+    let (target, upgrade) = ("--target t -U oldpkg==1.0.0", "-U oldpkg==1.0.0");
+    let ok = |n: usize| (0, format!("tree: {n} packages resolved"));
+    let blocked = |cve: &str| (1, cve.to_string());
+    // (install args, authenticated, `pip list`, download, (exit, stdout), pins written)
+    #[rustfmt::skip]
+    let rows = [
+        (target, false, None, only.clone(), ok(1), None),
+        (target, true, None, only.clone(), ok(1), None),
+        (target, false, None, with_evil, blocked("CVE-2024-0006"), None),
+        (named, false, Some("pip==21.2.4"), with_dep2.clone(), ok(2), None),
+        (named, false, Some("pip==21.2.4\nDep==2.0"), pinned_or("exit 1", &with_dep2), ok(2), None),
+        (named, false, Some("pip==21.2.4\nDEP==1.0"), keeps_dep1.clone(), blocked("CVE-2024-0007"), Some("dep==1.0")),
+        ("--target t oldpkg==1.0.0", false, None, keeps_dep1, ok(2), None),
+        (upgrade, false, Some("oldpkg==0.9"), pinned_or("exit 1", &only), ok(1), None),
+    ];
+    for (args, authenticated, listed, download, (code, needle), pins) in rows {
+        let row = format!("{args} with {listed:?} installed");
+        let mut h = old_pip_harness(download, checks.clone(), authenticated);
+        h.cmd.env("FAKE_PIP_LIST", listed.unwrap_or("fail"));
+        let out = h
+            .cmd
+            .args(["pip", "install"])
+            .args(args.split(' '))
+            .output();
+        let out = out.expect("run corgea");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let argv = std::fs::read_to_string(h.bin_dir().join("download-argv.txt"));
+        let argv = argv.expect("pip download ran");
+        let tails: Vec<String> = argv
+            .lines()
+            .map(|l| l.split(' ').skip(5).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(tails[0], "oldpkg==1.0.0 --only-binary :all:", "{row}");
+        let pinned = std::fs::read_to_string(h.bin_dir().join("pins.txt")).ok();
+        assert_eq!(
+            tails.len(),
+            1 + usize::from(pins.is_some()),
+            "{row}: {argv}"
+        );
+        if let Some(pins) = pins {
+            let has_pin = pinned
+                .as_ref()
+                .is_some_and(|p| p.lines().any(|l| l == pins));
+            assert!(has_pin, "{row}: {pinned:?}");
+            assert!(tails[1].starts_with("oldpkg==1.0.0 -c /"), "{row}: {argv}");
+        }
+        let install = format!("install {args}");
+        let want = (code == 0).then_some(install.as_str());
+        assert_eq!(
+            (out.status.code(), h.recorded_argv().as_deref()),
+            (Some(code), want),
+            "{row}: {stdout}"
+        );
+        assert!(stdout.contains(&needle), "{row}: {stdout}");
+        let list_ran = h.bin_dir().join("list-ran.txt").exists();
+        assert_eq!(list_ran, listed.is_some(), "{row}");
+    }
+}
+
+#[test]
+fn old_pip_degrades_to_named_only_when_the_download_cannot_prove_the_tree() {
+    let w = TempDir::new().expect("wheel dir");
+    let oldpkg = wheel(w.path(), "oldpkg", Some(("oldpkg", "1.0.0")));
+    let bare = wheel(w.path(), "bare", None);
+    let copy = |files: &str| format!("/bin/cp {files} \"$dest\"/");
+    let sdist = format!("{oldpkg} '{}'", w.path().join("Cargo.toml").display());
+    std::fs::write(w.path().join("Cargo.toml"), "").expect("write non-wheel");
+    let fail = "echo 'ERROR: no match' >&2; exit 1".to_string();
+    let named = "oldpkg==1.0.0";
+    let old = |reason: &str| format!("pip 21.2 has no --dry-run; {reason}");
+    let dry_run = || "pip dry-run failed: no such option: --dry-run".to_string();
+    let wheels = |stems: &[(&str, &str, &str)]| {
+        let files: Vec<_> = stems
+            .iter()
+            .map(|(stem, name, version)| wheel(w.path(), stem, Some((name, *version))))
+            .collect();
+        copy(&format!("{oldpkg} {}", files.join(" ")))
+    };
+    // `oldpkg` needs `dep` and `newdep`; the installed `dep 1.0` pins `newdep<2`.
+    let pins_newdep = pinned_or(
+        &wheels(&[("newdep1", "newdep", "1.0")]),
+        &wheels(&[("dep2", "dep", "2.0"), ("newdep2", "newdep", "2.0")]),
+    );
+    // `oldpkg 1.0.0` needs `dep>=2`; pinned to the installed `dep 1.0`, pip
+    // steps down to `oldpkg 0.9`.
+    let oldpkg09 = wheel(w.path(), "oldpkg09", Some(("oldpkg", "0.9")));
+    let steps_down = pinned_or(
+        &copy(&format!(
+            "{oldpkg09} {}",
+            wheel(w.path(), "dep1", Some(("dep", "1.0")))
+        )),
+        &wheels(&[("dep2", "dep", "2.0")]),
+    );
+    let dep2 = wheels(&[("dep2", "dep", "2.0")]);
+    let pinned_fails = pinned_or("echo 'ERROR: no match' >&2; exit 1", &dep2);
+    let dep1 = "FAKE_PIP_LIST=dep==1.0";
+    let pinned_differs = |name: &str| {
+        old(&format!(
+            "{name} resolves differently with the installed versions pinned"
+        ))
+    };
+    #[rustfmt::skip]
+    let rows = [
+        (PIP_21, pins_newdep.clone(), dep1, named, pinned_differs("newdep")),
+        (PIP_21, pins_newdep.clone(), "PIP_NOT_REQUIRED=1\nPIP_VERBOSE=1\nFAKE_PIP_LIST=dep==1.0", named, pinned_differs("newdep")),
+        (PIP_21, steps_down, dep1, named, pinned_differs("oldpkg")),
+        (PIP_21, pinned_fails, dep1, named, old("with the installed versions pinned, pip download failed: ERROR: no match")),
+        (PIP_21, dep2.clone(), "FAKE_PIP_LIST=fail", named, old("pip list failed")),
+        (PIP_21, dep2.clone(), "FAKE_PIP_LIST=dep==1.0 (/x)", named, old("pip list printed `dep==1.0 (/x)`")),
+        (PIP_21, dep2.clone(), "list.exclude='dep'\nglobal.x='1'\n:env:.force-reinstall='1'", named, old("pip config sets list.exclude, :env:.force-reinstall,")),
+        (PIP_21, dep2.clone(), "global.path='/x'\nfreeze.path='/x'\n:env:.upgrade='1'\nglobal.use-deprecated='legacy-resolver'", named, old("pip config sets global.path, :env:.upgrade, global.use-deprecated, which")),
+        (PIP_21, dep2, dep1, "-U -r nested.txt", old("`-U` with a requirements file and an installed package at another version")),
+        (PIP_21, copy(&sdist), "", named, old("pip download produced a non-wheel file: Cargo.toml")),
+        (PIP_21, copy(&bare), "", named, old("read bare-1.0-py3-none-any.whl: 0 top-level")),
+        (PIP_21, fail.clone(), "", named, old("pip download failed: ERROR: no match")),
+        (PIP_21, copy(&oldpkg), "download.no-deps='y'\nglobal.x='1'\n:env:.constraint='c'", named, old("pip config sets download.no-deps, :env:.constraint,")),
+        (PIP_21, copy(&oldpkg), "fail", named, old("pip config list failed")),
+        (PIP_21, copy(&oldpkg), "PIP_USER=1\nglobal.requirement='r'", named, old("pip config sets global.requirement")),
+        (PIP_21, copy(&oldpkg), "PIP_ISOLATED=1\n:env:.requirement='r'", named, old("pip config sets :env:.requirement")),
+        (PIP_21, copy(&oldpkg), "PIP_SITE=1\ndownload.no-deps='y'", named, old("pip config sets download.no-deps")),
+        (PIP_21, copy(&oldpkg), "PIP_GLOBAL=true\ninstall.no-deps='y'", named, old("pip config sets install.no-deps")),
+        (PIP_21, copy(&oldpkg), "PIP_QUIET=1\n:env:.constraint='c'", named, old("pip config sets :env:.constraint")),
+        (PIP_21, copy(&oldpkg), "", "local/pkg", old("`local/pkg` is not a plain package name")),
+        (PIP_21, copy(&oldpkg), "", "-r reqs.txt", old("reqs.txt: `./local/pkg` is not a plain package name")),
+        ("echo 'pip 22.1 from /x/pip (python 3.9)'", fail, "", named, "pip 22.1 has no --dry-run; pip download failed: ERROR: no match".to_string()),
+        ("echo 'pip 22.2 from /x/pip (python 3.9)'", copy(&oldpkg), "", named, dry_run()),
+        ("echo 'pip 21.2.4 from /x/pip (python 3.9)'; exit 1", copy(&oldpkg), "", named, dry_run()),
+        ("echo 'pip version unknown'", copy(&oldpkg), "", named, dry_run()),
+    ];
+    for (version, download, config, args, reason) in rows {
+        for authenticated in [false, true] {
+            let mut h = old_pip_harness(download.clone(), HashMap::new(), authenticated)
+                .with_project_file("reqs.txt", "oldpkg==1.0.0\n./local/pkg\n")
+                .with_project_file("nested.txt", "oldpkg==1.0.0\n-r base.txt\n")
+                .with_project_file("base.txt", "dep==2.0\n");
+            let (env, listing): (Vec<_>, Vec<_>) = config
+                .lines()
+                .partition(|l| l.starts_with("PIP_") || l.starts_with("FAKE_"));
+            h.cmd.envs(env.iter().filter_map(|l| l.split_once('=')));
+            h.cmd.env("FAKE_PIP_CONFIG", listing.join("\n"));
+            h.cmd.env("FAKE_PIP_VERSION", version);
+            let out = h
+                .cmd
+                .args(["pip", "install"])
+                .args(args.split(' '))
+                .output();
+            let out = out.expect("run corgea");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let warning = format!("transitive dependencies not checked ({reason}");
+            assert!(stderr.contains(&warning), "{warning}: {stderr}");
+            let install = format!("install {args}");
+            let want = if authenticated {
+                (Some(1), None)
+            } else {
+                (Some(0), Some(install.as_str()))
+            };
+            assert_eq!(
+                (out.status.code(), h.recorded_argv().as_deref()),
+                want,
+                "{reason}"
+            );
+            if reason.contains("plain") {
+                assert!(!h.bin_dir().join("download-argv.txt").exists(), "{reason}");
+            }
+        }
+    }
+}
+
 #[test]
 fn authenticated_tree_resolution_failure_fails_closed() {
     // The org guarantee: with a token (authenticated mode), a pip/npm/uv tree
@@ -409,8 +677,8 @@ fn authenticated_yarn_named_only_does_not_fail_closed() {
 
 #[test]
 fn resolution_failure_falls_back_with_loud_warning() {
-    // The fake manager fails its tree invocation (pip: exits 2 on `--dry-run`,
-    // simulating an old pip with no `--report`; npm: exits 1 on
+    // The fake manager fails its tree invocation (pip: a pip 22.2 or later
+    // whose `--dry-run` exits 2; npm: exits 1 on
     // `--package-lock-only`). Stub is all-clean, so the named-only fallback
     // proceeds.
     let cases = [

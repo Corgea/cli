@@ -334,12 +334,27 @@ warning. Write it as `npx --package=<pkg> -- <cmd>` to have it checked.
 The vuln check covers the **full would-install set** where the manager has a
 safe resolver, not just the named targets: `pip` and `npm` resolve the
 complete tree (named + transitive) via a safe dry-run
-(`pip install --dry-run …`; an isolated `npm install --package-lock-only` in
+(`pip install --dry-run …`, or below pip 22.2 `pip download --only-binary :all:`
+into a temp dir when every requirement is a plain package name and every
+option is one of `-r`, `-c`, `-i`, `--extra-index-url`, `-f`, `--trusted-host`,
+`--no-index`, `--pre`, `--no-cache-dir`, `--user`, `-U` and `-t`, or their long
+forms, and pip config sets no `[install]` or `[download]` key and names no
+constraint or requirement file; an isolated `npm install --package-lock-only` in
 a temp dir, never touching your lockfile), and `uv pip install` / `uv add` /
 `uv pip sync` resolve theirs via `uv pip compile`; every resolved package is
 verdicted, so a flagged **transitive** dependency blocks the install too,
 labeled by provenance (`(transitive)`, `(from requirements)`,
-`(already in package.json)`, `(locked)`). `uv sync` is gated from `uv.lock`
+`(already in package.json)`, `(locked)`). Below pip 22.2 and outside `-t`,
+`pip install` keeps an installed version that satisfies a requirement where
+`pip download` picks the newest, so when a downloaded version differs from one
+`pip list` shows installed, the gate downloads again with the installed
+versions as constraints and checks that tree. With `-U`, the packages named
+on the command line count as not installed. If any package that is not
+installed then resolves differently, or `pip list` fails, or `-U` comes with a
+requirements file, or pip config or `PIP_*` sets `path`, `exclude`, `target`,
+`upgrade`, `upgrade-strategy`, `force-reinstall`, `ignore-installed` or
+`use-deprecated`, it cannot tell which tree the install brings in and falls
+back to named-only. `uv sync` is gated from `uv.lock`
 (found like uv finds it — nearest ancestor). `bun add`/`a`, `install`/`i`, `update`/`up`
 and `ci` (`-d`/`-D`/`-g` too) resolve via an isolated `bun <verb> --lockfile-only
 --ignore-scripts`; `bun add -g` resolves in an empty project. `yarn` and `pnpm` have no safe
@@ -354,7 +369,8 @@ install ignores the CWD project. Its only other flags may be `--registry`,
 URL target, falls back to named-only. A bare `npm install -g`, like any bare
 install that redirects the project root (`--prefix`, `-C`), is refused before
 resolution because nothing named would be verified; `--force` runs it
-unchecked. Whenever a dry-run fails, an npm flag redirects a named install's
+unchecked. Whenever a dry-run fails (below pip 22.2, only when that
+`pip download` cannot run or fails), an npm flag redirects a named install's
 project root (`--prefix`, `-C`), bun's `--cwd` is set, or the project is a bun
 workspace, the gate falls back to named-only and prints
 `warning: transitive dependencies not checked (…); only named packages were verified.`
@@ -458,7 +474,11 @@ The gate is a wrapper, not an enforcement boundary. By design it cannot catch:
   `pip.conf` overrides change where packages resolve from. The gate still
   verdicts each `name@version`, but it cannot vouch that a substituted
   registry serves the same artifact those advisories describe.
-- **Named-only fallback** — when a dry-run fails (old pip, broken resolution),
+- **Named-only fallback** — when a dry-run fails (broken resolution; below
+  pip 22.2, any other option, a path, URL, archive or `-e`
+  requirement, pip config `[install]`/`[download]` or a config/`PIP_*`
+  constraint or requirement file, a failed download or `pip config list`, or an installed
+  package that changes the tree in a way the gate cannot settle),
   `--prefix`/`-C` redirects npm's root, or a `-g` install is not a named,
   plainly global one (see above), transitive dependencies install unchecked
   behind the printed warning.

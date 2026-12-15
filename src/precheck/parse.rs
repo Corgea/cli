@@ -245,18 +245,27 @@ fn parse_requirement_file_targets_inner(
 /// line and accepts any unique abbreviation, so the scan accepts only
 /// `SAFE_FILE_OPTIONS` spellings and refuses whatever else it would have to
 /// emulate pip 21.2.4 or 26.0.1 to read.
-pub(super) fn unproven_requirements_file(parsed: &ParsedInstall) -> Option<(PathBuf, String)> {
+pub(super) fn unproven_requirements_file(
+    parsed: &ParsedInstall,
+    plain_names: bool,
+) -> Option<(PathBuf, String)> {
     let files = [&parsed.requirements_files[..], &parsed.constraint_files].concat();
-    unproven_requirements_file_with(&files, &|name: &str| std::env::var_os(name))
+    unproven_requirements_file_with(&files, &|name: &str| std::env::var_os(name), plain_names)
 }
 
 type Env = dyn Fn(&str) -> Option<OsString>;
 
-fn unproven_requirements_file_with(files: &[PathBuf], env: &Env) -> Option<(PathBuf, String)> {
+fn unproven_requirements_file_with(
+    files: &[PathBuf],
+    env: &Env,
+    plain_names: bool,
+) -> Option<(PathBuf, String)> {
     let mut seen = std::collections::HashSet::new();
     files
         .iter()
-        .try_for_each(|file| scan_requirements_file(file, &abspath(file), env, &mut seen))
+        .try_for_each(|file| {
+            scan_requirements_file(file, &abspath(file), env, plain_names, &mut seen)
+        })
         .err()
 }
 
@@ -265,6 +274,7 @@ fn scan_requirements_file(
     path: &Path,
     text_path: &Path,
     env: &Env,
+    plain_names: bool,
     seen: &mut std::collections::HashSet<(Option<PathBuf>, PathBuf)>,
 ) -> Result<(), (PathBuf, String)> {
     let refuse = |reason: String| (path.to_path_buf(), reason);
@@ -291,7 +301,7 @@ fn scan_requirements_file(
         return Err(refuse("a coding declaration".to_string()));
     }
     for line in pip_logical_lines(&text, env).map_err(refuse)? {
-        for include in option_line_includes(&line).map_err(refuse)? {
+        for include in option_line_includes(&line, plain_names).map_err(refuse)? {
             let nested = if is_url(include) {
                 PathBuf::from(include)
             } else {
@@ -301,7 +311,7 @@ fn scan_requirements_file(
             if std::fs::canonicalize(&nested).ok() != std::fs::canonicalize(&text_nested).ok() {
                 return Err(refuse(format!("`{include}` climbs out of a symlink")));
             }
-            scan_requirements_file(&nested, &text_nested, env, seen)?;
+            scan_requirements_file(&nested, &text_nested, env, plain_names, seen)?;
         }
     }
     Ok(())
@@ -403,16 +413,51 @@ const SAFE_FILE_OPTIONS: &[(&str, &str, bool)] = &[
     ("", "--require-hashes", false),
 ];
 
+/// Whether pip reads `requirement` as a package name with optional extras,
+/// version specifiers and `;` markers, found on an index, rather than a path,
+/// URL or archive file it would build: pip 21.2.4 splits markers at the first
+/// `;`, then reads the rest as a path when it has a `/`, `\`, a leading `.`
+/// or, once one trailing `[extras]` is stripped, an archive extension: on the
+/// whole rest, version included (`evil==1.0.tar.gz`), as in `_strip_extras`
+/// and `is_archive_file`.
+pub(super) fn is_plain_requirement(requirement: &str) -> bool {
+    static PLAIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let spec = r"(===|==|!=|<=|>=|~=|<|>)\s*[A-Za-z0-9.*+!_-]+\s*";
+        let name =
+            r"(?<name>[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(\[[A-Za-z0-9._,\s-]*\]\s*)?";
+        regex::Regex::new(&format!(r"^{name}({spec}(,\s*{spec})*)?$")).expect("valid regex")
+    });
+    let spec = requirement.split(';').next().unwrap_or(requirement).trim();
+    let path = spec
+        .strip_suffix(']')
+        .and_then(|s| s.rsplit_once('['))
+        .filter(|(head, extras)| !head.is_empty() && !extras.is_empty() && !extras.contains(']'))
+        .map_or(spec, |(head, _)| head);
+    let archive = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        let archives =
+            ".zip .whl .tar.gz .tgz .tar .tar.bz2 .tbz .tar.xz .txz .tlz .tar.lz .tar.lzma";
+        archives.split(' ').any(|ext| s.ends_with(ext))
+    };
+    PLAIN
+        .captures(spec)
+        .is_some_and(|caps| !archive(&caps["name"]) && !archive(path))
+}
+
 /// As in pip's `break_args_options`, the options start at the first
 /// space-separated token that starts with `-`. pip shlex-splits them.
-fn option_line_includes(line: &str) -> Result<Vec<&str>, String> {
-    let options = if line.starts_with('-') {
-        line
+fn option_line_includes(line: &str, plain_names: bool) -> Result<Vec<&str>, String> {
+    let (requirement, options) = if line.starts_with('-') {
+        ("", line)
     } else if let Some(i) = line.find(" -") {
-        &line[i + 1..]
+        line.split_at(i + 1)
     } else {
-        return Ok(Vec::new());
+        (line, "")
     };
+    if plain_names && !requirement.is_empty() && !is_plain_requirement(requirement) {
+        let requirement = requirement.trim();
+        return Err(format!("`{requirement}` is not a plain package name"));
+    }
     if options.contains(['\'', '"', '\\']) {
         return Err("quoting or backslash in an option line".to_string());
     }
@@ -434,6 +479,9 @@ fn option_line_includes(line: &str) -> Result<Vec<&str>, String> {
         else {
             return Err(format!("`{token}`: not an option the gate allows"));
         };
+        if plain_names && long == "--editable" {
+            return Err(format!("`{token}`: pip download would build it"));
+        }
         if !takes_value {
             if inline.is_some() {
                 return Err(format!("`{token}`: a flag given a value"));
@@ -2072,13 +2120,18 @@ mod tests {
     }
 
     fn scan(body: &[u8]) -> Option<String> {
+        scan_with(body, false)
+    }
+
+    fn scan_with(body: &[u8], plain_names: bool) -> Option<String> {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("other/deep")).expect("mkdir");
-        let files: [(&str, &[u8]); 7] = [
+        let files: [(&str, &[u8]); 8] = [
             ("r.txt", body),
             ("ok.txt", b"pkg\n"),
             ("evil.txt", b"--no-binary=:all:\n"),
             ("nest.txt", b"-r ok.txt\n"),
+            ("c.txt", b"pkg @ file:///src/pkg\n"),
             ("other/evil.txt", b"pkg\n"),
             ("other/ok.txt", b"--no-binary=:all:\n"),
             ("other/up.txt", b"-r ../ok.txt\n"),
@@ -2098,7 +2151,8 @@ mod tests {
             "BAD" => Some(std::os::unix::ffi::OsStringExt::from_vec(vec![0xff])),
             _ => None,
         };
-        unproven_requirements_file_with(&[dir.path().join("r.txt")], &env).map(|(_, r)| r)
+        let files = [dir.path().join("r.txt")];
+        unproven_requirements_file_with(&files, &env, plain_names).map(|(_, r)| r)
     }
 
     #[test]
@@ -2157,5 +2211,32 @@ mod tests {
             })
             .collect();
         assert!(misses.is_empty(), "{}", misses.join("\n"));
+    }
+
+    #[test]
+    fn download_scan_takes_only_plain_package_names() {
+        let built: [&[u8]; 13] = [
+            b"./local/pkg\n",
+            b"local/pkg\n",
+            b"pkg-1.0.tar.gz\n",
+            b"Pkg-1.0.TAR.GZ[extra] ; python_version >= \"3\"\n",
+            b"evil==1.0.tar.gz\n",
+            b"pkg>=1.zip\n",
+            b"pkg===1.0.tar\n",
+            b"pkg[x]==1.0.tgz\n",
+            b"pkg==1.0+x.tar.gz ; python_version >= \"3\"\n",
+            b"-e ./local\n",
+            b"pkg @ https://example.com/pkg-1.0.zip\n",
+            b"git+https://example.com/pkg.git#egg=pkg\n",
+            b"pkg\n-c c.txt\n",
+        ];
+        for body in built {
+            let text = String::from_utf8_lossy(body);
+            assert!(scan_with(body, true).is_some(), "{text:?} must be refused");
+            assert_eq!(scan(body), None, "{text:?} passes the dry-run scan");
+        }
+        let plain = b"pkg\npkg==1.0\nPkg_2.x[a, b] >=1.0, <2 ; python_version >= \"3\"\n\
+            pkg3 --hash=sha256:aa\nbackports.zipfile\n-r ok.txt\n-c nest.txt\n";
+        assert_eq!(scan_with(plain, true), None);
     }
 }

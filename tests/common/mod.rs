@@ -236,11 +236,14 @@ pub fn write_fake_tree_pm(
     payload: &str,
     exit_code: i32,
 ) {
-    let (tree_flag, redirect, fail_exit) = match binary {
-        "pip" | "pip3" => ("--dry-run", "", 2),
-        "npm" => ("--package-lock-only", " > package-lock.json", 1),
-        "bun" => ("--lockfile-only", " > bun.lock", 1),
-        "uv" => ("compile", "", 1),
+    let pip_version = format!(
+        r#" *" --version "*) echo 'pip 24.0 from /x/pip (python 3.12)'; exit {exit_code};;"#
+    );
+    let (tree_flag, redirect, fail_exit, version) = match binary {
+        "pip" | "pip3" => ("--dry-run", "", 2, pip_version.as_str()),
+        "npm" => ("--package-lock-only", " > package-lock.json", 1, ""),
+        "bun" => ("--lockfile-only", " > bun.lock", 1, ""),
+        "uv" => ("compile", "", 1, ""),
         other => panic!("unsupported fake manager {other}"),
     };
     let tree_branch = if payload == RESOLUTION_FAILS {
@@ -251,7 +254,7 @@ pub fn write_fake_tree_pm(
         format!("{}{redirect}; exit 0", emit(&payload_path))
     };
     let script = format!(
-        "#!/bin/sh\ncase \" $* \" in *\" {tree_flag} \"*) {tree_branch};; esac\nprintf '%s' \"$*\" > '{marker}'\nexit {exit_code}\n",
+        "#!/bin/sh\ncase \" $* \" in *\" {tree_flag} \"*) {tree_branch};;{version} esac\nprintf '%s' \"$*\" > '{marker}'\nexit {exit_code}\n",
         marker = marker.display(),
     );
     write_script(dir, binary, &script);
@@ -407,6 +410,10 @@ impl GateHarness {
     pub fn recorded_argv(&self) -> Option<String> {
         std::fs::read_to_string(&self.marker).ok()
     }
+
+    pub fn bin_dir(&self) -> &std::path::Path {
+        self._bin.path()
+    }
 }
 
 /// `corgea` wired to the wildcard pypi registry stub (every package
@@ -422,8 +429,8 @@ pub fn pip_harness(
     token: Option<&str>,
     pip_exit_code: i32,
 ) -> GateHarness {
-    // RESOLUTION_FAILS models an old pip with no `--report`: the tree
-    // dry-run exits 2, so these tests exercise the named-only fallback.
+    // RESOLUTION_FAILS models a pip 22.2 or later whose tree dry-run exits
+    // 2, so these tests exercise the named-only fallback.
     let mut h = GateHarness::new()
         .fake_tree_pm("pip", RESOLUTION_FAILS, pip_exit_code)
         .wildcard_pypi_registry()
