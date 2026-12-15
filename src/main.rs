@@ -327,6 +327,14 @@ enum Commands {
         scan_id: Option<String>,
 
         #[arg(
+            long,
+            value_name = "BRANCH",
+            conflicts_with_all = ["issues", "sca_issues", "code_quality", "scan_id"],
+            help = "List only the scans of this branch (exact name)."
+        )]
+        branch: Option<String>,
+
+        #[arg(
             long = "scan-type",
             value_enum,
             value_name = "TYPE",
@@ -1118,6 +1126,7 @@ fn main() {
             page,
             page_size,
             scan_id,
+            branch,
             list_scan_type,
             sca_issues,
             code_quality,
@@ -1151,6 +1160,7 @@ fn main() {
                     page: *page,
                     page_size: *page_size,
                     scan_id: scan_id.clone(),
+                    branch: branch.clone(),
                     scan_type: *list_scan_type,
                     selector: utils::api::ProjectSelector {
                         name: project_naming::resolve(project_name.clone(), *project_naming_mode),

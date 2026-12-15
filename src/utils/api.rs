@@ -1481,6 +1481,7 @@ pub fn query_scan_list(
     project: Option<&str>,
     page: Option<u16>,
     page_size: Option<u16>,
+    branch: Option<&str>,
     scan_type: Option<ScanTypeFilter>,
 ) -> Result<ScansResponse, Box<dyn Error>> {
     let page = page.unwrap_or(1);
@@ -1490,6 +1491,9 @@ pub fn query_scan_list(
     ];
     if let Some(project) = project {
         query_params.push(("project", project.to_string()));
+    }
+    if let Some(branch) = branch {
+        query_params.push(("branch", branch.to_string()));
     }
     if let Some(scan_type) = scan_type {
         query_params.push(("scan_type", scan_type.as_str().to_string()));
