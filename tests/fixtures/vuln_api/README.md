@@ -30,6 +30,7 @@ stable verdicts for these targets; the `#[ignore]`d tests in
 | `minimist@0.0.8` | npm | vulnerable |
 | `node-fetch@2.6.0` | npm | vulnerable |
 | `mezzanine==6.0.0` | pypi | vulnerable (CVE-2025-29573) |
+| `jupyter_server==2.14.0` | pypi | vulnerable (the client sends `jupyter-server`) |
 
 Run the staging contract tests with:
 

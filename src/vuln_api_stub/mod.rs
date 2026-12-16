@@ -20,11 +20,11 @@ pub fn profile_body(ecosystem: &str, name: &str, advisories_json: &str) -> Strin
     )
 }
 
-/// `(ecosystem, name, version)` key for the stub's route tables. Applies the
-/// REAL server's normalization (worker.js `normalizePackageName`: lowercase
-/// and trim, NOT PEP 503) on both the fixture and lookup sides. The stub
-/// must miss exactly when production would miss — a looser rule here would
-/// mask client/server normalization divergence in tests.
+/// `(ecosystem, name, version)` key for the stub's route tables: lowercase
+/// and trim on both the fixture and lookup sides, then an exact match. The
+/// stub never folds PyPI separators, on purpose: client tests key PyPI
+/// fixtures in the PEP 503 form vuln-api stores advisories under, so a test
+/// misses (synthesized clean) when the client sends any other spelling.
 pub fn key(eco: &str, name: &str, ver: &str) -> PackageKey {
     (eco.to_string(), name.trim().to_lowercase(), ver.to_string())
 }
@@ -543,9 +543,9 @@ mod tests {
     }
 
     #[test]
-    fn pypi_keys_lowercase_like_the_server() {
+    fn pypi_keys_are_lowercased() {
         // A fixture keyed `Flask_Cors` must serve a request for `flask_cors`:
-        // the server's rule is lowercase + trim (worker.js).
+        // the stub's rule is lowercase + trim.
         let checks = HashMap::from([(
             key("pypi", "Flask_Cors", "4.0.0"),
             vulnerable_body("pypi", "flask_cors", "4.0.0", "GHSA-test", None),
@@ -559,11 +559,11 @@ mod tests {
     }
 
     #[test]
-    fn pypi_keys_do_not_collapse_separators_like_the_server() {
-        // The real server does NOT apply PEP 503: a row stored under
-        // `flask_cors` does not answer a lookup for `flask-cors`. The stub
-        // must reproduce that miss (synthesized clean), or tests would hide
-        // exactly the client/server divergence they exist to catch.
+    fn pypi_keys_do_not_collapse_separators() {
+        // The stub's rule does not fold separators: a fixture keyed
+        // `flask_cors` does not answer a lookup for `flask-cors` (synthesized
+        // clean). That miss is what makes a client test fail when the client
+        // sends a spelling other than the one its fixture is keyed under.
         let checks = HashMap::from([(
             key("pypi", "flask_cors", "4.0.0"),
             vulnerable_body("pypi", "flask_cors", "4.0.0", "GHSA-test", None),
