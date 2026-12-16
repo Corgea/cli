@@ -8,7 +8,7 @@ The `corgea` CLI ships to three channels, all driven by **one git tag**:
 | PyPI | `corgea-cli` (maturin-built wheels) | `pip install corgea-cli` |
 | GitHub Release | `corgea-vX.Y.Z-<target>.zip` (raw binaries) | download from the [Releases page](https://github.com/Corgea/cli/releases) |
 
-Pushing an annotated `vX.Y.Z` tag to `main` fans out to three GitHub Actions workflows that build and publish all three. **Publishing is automated; the changelog is not** (see [Release notes](#release-notes)).
+Pushing an annotated `vX.Y.Z` tag to `main` fans out to three GitHub Actions workflows that build and publish all three. **Publishing is automated, except that an npm maintainer approves the npm version on npmjs.com; the changelog is not** (see [Release notes](#release-notes)).
 
 ## Versioning
 
@@ -21,7 +21,8 @@ Pushing an annotated `vX.Y.Z` tag to `main` fans out to three GitHub Actions wor
 ## Prerequisites
 
 - Write access to `Corgea/cli` and the [`gh`](https://cli.github.com/) CLI authenticated.
-- Approval rights on the `release` environment. Each publish job waits there until a required reviewer approves it; the environment only admits `main` and `v*` tags. npm publishes through **trusted publishing** (GitHub OIDC).
+- Approval rights on the `release` environment. Each publish job waits there until a required reviewer approves it; the environment only admits `main` and `v*` tags. npm uses **trusted publishing** (GitHub OIDC).
+- An npm maintainer of `@corgea/cli` with 2FA enabled, to approve the staged npm version. The trusted publisher on npmjs.com only allows `npm stage publish`, so the workflow cannot make a version public by itself.
 - A clean checkout of `main` with all release-bound PRs already merged.
 
 ## Release procedure
@@ -59,12 +60,14 @@ Pushing an annotated `vX.Y.Z` tag to `main` fans out to three GitHub Actions wor
    |---|---|---|---|
    | 1 | **CI** | `release.yml` | wheels → **PyPI** (`corgea-cli`), on tag |
    | 2 | **Native Binary Release** | `release-binaries.yml` | 7 target zips → **GitHub Release** |
-   | 3 | **Publish npm Package** | `npm-publish.yml` | bundles binaries → **npm** (`@corgea/cli`) |
+   | 3 | **Publish npm Package** | `npm-publish.yml` | bundles binaries → **npm** staging area (`@corgea/cli`) |
 
-   The **Release** job (PyPI) and the **Publish @corgea/cli** job (npm) each pause for approval in the `release` environment; approve them from the run page. Workflow 3 is triggered by workflow 2 completing successfully on a `vX.Y.Z` tag push. If it does not auto-start, dispatch it manually:
+   The **Release** job (PyPI) and the **Stage @corgea/cli** job (npm) each pause for approval in the `release` environment; approve them from the run page. Workflow 3 is triggered by workflow 2 completing successfully on a `vX.Y.Z` tag push. If it does not auto-start, dispatch it manually:
    ```bash
    gh workflow run npm-publish.yml -f tag=vX.Y.Z
    ```
+
+6. **Approve the npm version.** Workflow 3 only stages it; nobody can install it yet. An npm maintainer opens the **Staged Packages** tab on [npmjs.com](https://www.npmjs.com/), checks the version, and clicks **Approve** (npm asks for 2FA). Rejecting it there removes it without publishing.
 
 ## What gets built
 
