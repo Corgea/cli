@@ -47,12 +47,9 @@ impl Ecosystem {
         }
     }
 
-    /// Canonical package name: the name sent on the wire and the form the
-    /// identity check compares. PEP 503 for pypi (shared with `deps`), the
-    /// form PyPI advisories are stored under; verbatim for npm. The server
-    /// lowercases every ecosystem for lookup (worker.js
-    /// `normalizePackageName`) and the identity check below compares
-    /// case-insensitively, so npm casing is not load-bearing.
+    /// The name sent on the wire and compared by the identity check: PEP 503
+    /// for pypi, the form vuln-api stores PyPI advisories under; verbatim for
+    /// npm (the server lowercases it, worker.js `normalizePackageName`).
     pub fn normalize_name(self, name: &str) -> String {
         match self {
             Ecosystem::Npm => name.to_string(),
@@ -732,11 +729,6 @@ mod tests {
 
     #[test]
     fn pypi_response_alternate_spelling_passes_identity_guard() {
-        // The wire name for `Flask_Cors` is `flask-cors` (PEP 503); a
-        // response that echoes another PEP 503-equivalent spelling
-        // (`Flask_Cors`) must NOT trip the identity guard (which would fail
-        // the gate closed for a valid package). The body is vulnerable so a
-        // stub miss (synthesized clean) cannot pass the test.
         let key = vuln_api_stub::key("pypi", "flask-cors", "1.0.0");
         let body = vuln_api_stub::vulnerable_body("PyPI", "Flask_Cors", "1.0.0", "GHSA-test", None);
         let stub = vuln_api_stub::spawn_with_statuses(HashMap::from([(key, body)]), HashMap::new());
@@ -750,7 +742,7 @@ mod tests {
             "1.0.0",
         )
         .expect("alternate pypi spelling must pass the identity guard");
-        assert!(resp.is_vulnerable);
+        assert!(resp.is_vulnerable, "a stub miss answers clean");
     }
 
     #[test]
@@ -1185,9 +1177,6 @@ mod tests {
 
     #[test]
     fn fetch_package_profile_alternate_pypi_spelling_passes_guard() {
-        // The wire name for `Flask_Cors` is `flask-cors` (PEP 503); a
-        // response echoing another PEP 503-equivalent spelling
-        // (`Flask_Cors`) must NOT trip the identity guard.
         let profiles = HashMap::from([(
             vuln_api_stub::profile_key("pypi", "flask-cors"),
             vuln_api_stub::profile_body("PyPI", "Flask_Cors", "[]"),

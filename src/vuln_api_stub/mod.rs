@@ -21,10 +21,7 @@ pub fn profile_body(ecosystem: &str, name: &str, advisories_json: &str) -> Strin
 }
 
 /// `(ecosystem, name, version)` key for the stub's route tables: lowercase
-/// and trim on both the fixture and lookup sides, then an exact match. The
-/// stub never folds PyPI separators, on purpose: client tests key PyPI
-/// fixtures in the PEP 503 form vuln-api stores advisories under, so a test
-/// misses (synthesized clean) when the client sends any other spelling.
+/// and trim on both the fixture and lookup sides. Separators are not folded.
 pub fn key(eco: &str, name: &str, ver: &str) -> PackageKey {
     (eco.to_string(), name.trim().to_lowercase(), ver.to_string())
 }
@@ -560,10 +557,6 @@ mod tests {
 
     #[test]
     fn pypi_keys_do_not_collapse_separators() {
-        // The stub's rule does not fold separators: a fixture keyed
-        // `flask_cors` does not answer a lookup for `flask-cors` (synthesized
-        // clean). That miss is what makes a client test fail when the client
-        // sends a spelling other than the one its fixture is keyed under.
         let checks = HashMap::from([(
             key("pypi", "flask_cors", "4.0.0"),
             vulnerable_body("pypi", "flask_cors", "4.0.0", "GHSA-test", None),

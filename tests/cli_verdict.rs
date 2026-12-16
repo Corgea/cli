@@ -46,11 +46,6 @@ fn vulnerable_pin_blocks_without_running_install() {
 
 #[test]
 fn alternate_pypi_spelling_hits_canonical_verdict() {
-    // `pip install Flask_Cors` must block on the `flask-cors` advisory:
-    // resolution adopts the registry's display spelling (`info.name`, like
-    // real PyPI, which answers any PEP 503-equivalent request), and the
-    // client checks its PEP 503 name, the form vuln-api stores PyPI
-    // advisories under and the stub fixture is keyed by.
     let mut checks = HashMap::new();
     checks.insert(
         key("pypi", "flask-cors", "1.0.0"),
@@ -88,15 +83,11 @@ fn alternate_pypi_spelling_hits_canonical_verdict() {
     assert!(stdout.contains("GHSA-TEST-0001"), "stdout: {stdout}");
 }
 
-/// pip's resolution report spells the project with an underscore, as pip
-/// does for a wheel's metadata name.
 const UNDERSCORE_REPORT: &str = r#"{"version":"1","pip_version":"24.0","install":[
   {"metadata":{"name":"jupyter_server","version":"1.0.0"},"requested":true}]}"#;
 
 #[test]
 fn pip_report_underscore_name_hits_pep503_advisory() {
-    // The advisory is keyed `jupyter-server` (PEP 503). The tree path takes
-    // the name from pip's report (`jupyter_server`) and must still block.
     let mut checks = HashMap::new();
     checks.insert(
         key("pypi", "jupyter-server", "1.0.0"),
@@ -120,8 +111,6 @@ fn pip_report_underscore_name_hits_pep503_advisory() {
 
 #[test]
 fn named_only_dotted_name_hits_pep503_advisory() {
-    // The advisory is keyed `products-cmfplone` (PEP 503). The named-only
-    // path takes the registry's dotted name and must still block.
     let mut checks = HashMap::new();
     checks.insert(
         key("pypi", "products-cmfplone", "1.0.0"),

@@ -330,10 +330,6 @@ struct PypiInfoResponse {
     releases: std::collections::BTreeMap<String, Vec<PypiUrl>>,
 }
 
-/// The name a resolved pypi package carries forward: the registry's
-/// `info.name` when it is PEP 503-equal to the request, else the
-/// requested spelling. The equality check keeps a hostile mirror from
-/// redirecting the verdict to a different package's (clean) identity.
 fn canonical_pypi_name(requested: &str, info_name: Option<&str>) -> String {
     use crate::deps::ecosystems::pypi::normalize_pypi_name;
     match info_name {
