@@ -330,13 +330,6 @@ struct PypiInfoResponse {
     releases: std::collections::BTreeMap<String, Vec<PypiUrl>>,
 }
 
-/// The name a resolved pypi package should carry forward: the registry's
-/// canonical spelling when the response provides one, else the requested
-/// spelling. Vuln advisories are keyed by lowercase(canonical) — checking
-/// a user-typed variant (`Flask_Cors`) would miss the `flask-cors` row.
-/// The canonical name is accepted only when PEP 503-equivalent to the
-/// request, so a hostile mirror can't redirect the verdict to a different
-/// package's (clean) identity.
 fn canonical_pypi_name(requested: &str, info_name: Option<&str>) -> String {
     use crate::deps::ecosystems::pypi::normalize_pypi_name;
     match info_name {
@@ -421,8 +414,6 @@ pub fn pypi_resolve(
         })?;
 
     Ok(ResolvedPackage {
-        // Carry the registry's canonical spelling forward so the vuln-api
-        // check hits the advisory row keyed by it (see canonical_pypi_name).
         name: canonical_pypi_name(name, meta.info.name.as_deref()),
         version: chosen,
         published_at,

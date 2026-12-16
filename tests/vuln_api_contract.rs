@@ -205,6 +205,12 @@ fn staging_mezzanine_6_0_0_is_vulnerable() {
 
 #[test]
 #[ignore = "network: hits the staging vuln-api"]
+fn staging_jupyter_server_2_14_0_is_vulnerable() {
+    assert_staging_vulnerable(Ecosystem::Pypi, "jupyter_server", "2.14.0");
+}
+
+#[test]
+#[ignore = "network: hits the staging vuln-api"]
 fn staging_unknown_package_profile_is_not_found() {
     // Pins the worker's package-miss sentinel body: fetch_package_profile
     // maps a 404 to Ok(None) only when it carries {"error":"Package not

@@ -47,27 +47,13 @@ impl Ecosystem {
         }
     }
 
-    /// Canonical package name for IDENTITY COMPARISONS: PEP 503 for pypi
-    /// (shared with `deps`), verbatim for npm. The server lowercases every
-    /// ecosystem for lookup (worker.js `normalizePackageName`) and the
-    /// identity check below compares case-insensitively, so npm casing is
-    /// not load-bearing. Not the wire spelling — see `request_name`.
+    /// The name sent on the wire and compared by the identity check: PEP 503
+    /// for pypi, the form vuln-api stores PyPI advisories under; verbatim for
+    /// npm (the server lowercases it, worker.js `normalizePackageName`).
     pub fn normalize_name(self, name: &str) -> String {
         match self {
             Ecosystem::Npm => name.to_string(),
             Ecosystem::Pypi => crate::deps::ecosystems::pypi::normalize_pypi_name(name),
-        }
-    }
-
-    /// Wire spelling for the request path. The server normalizes lookups
-    /// with lowercase + trim only (worker.js `normalizePackageName`), NOT
-    /// PEP 503 — collapsing `zope.interface` to `zope-interface` here
-    /// would miss the stored advisory row and read a vulnerable package
-    /// as clean. Match the server's rule exactly.
-    pub fn request_name(self, name: &str) -> String {
-        match self {
-            Ecosystem::Npm => name.to_string(),
-            Ecosystem::Pypi => name.trim().to_lowercase(),
         }
     }
 }
@@ -386,14 +372,15 @@ fn shared_status_error(
 
 /// Confused-deputy guard shared by the check and profile routes: refuse to
 /// attribute a response to a different `(ecosystem, name)` than requested.
-/// The current server echoes the request path verbatim, so this can only
-/// fire on a tampering or misbehaving intermediary — defense in depth, not a
-/// live server contract. Empty echoes are skipped. Comparisons are
+/// The current server echoes the request spelling on the check route and the
+/// stored display name on the profile route, so this can only fire on a
+/// tampering or misbehaving intermediary — defense in depth, not a live
+/// server contract. Empty echoes are skipped. Comparisons are
 /// case-insensitive, and the name comparison applies the ecosystem's
-/// canonical rule (PEP 503) to BOTH sides so a response echoing the stored
-/// spelling (`flask_cors` for a `flask-cors` request) is not a false
-/// mismatch — that would fail closed for valid pypi packages with `_`/`.`
-/// in their names. Callers apply any route-specific guards (version,
+/// canonical rule (PEP 503) to BOTH sides so a PEP 503-equal echo
+/// (`Flask_Cors` for a `flask-cors` request) is not a false mismatch —
+/// that would fail closed for valid pypi packages with `_`/`.` in their
+/// names. Callers apply any route-specific guards (version,
 /// is_vulnerable contradiction) separately.
 fn verify_response_identity(
     ecosystem: Ecosystem,
@@ -436,14 +423,7 @@ pub fn check_package_version(
     version: &str,
 ) -> Result<VulnCheckResponse, Box<dyn std::error::Error>> {
     let base = validated_base(base_url)?;
-    // The server keys advisories by lowercase+trim of the canonical
-    // registry spelling and normalizes lookups the same way — it does
-    // NOT apply PEP 503 (worker.js `normalizePackageName`). Sending a
-    // PEP 503-collapsed name would miss dotted/underscored canonical
-    // names (`zope.interface`) and read them as clean. The client owns
-    // request-time normalization so no caller can forget it; PEP 503 is
-    // reserved for the identity comparison below.
-    let name = &ecosystem.request_name(name);
+    let name = &ecosystem.normalize_name(name);
     let encoded_name = encode_package_name(ecosystem, name);
     let encoded_version = urlencoding::encode(version);
     let url = format!(
@@ -569,7 +549,7 @@ pub fn fetch_package_profile(
     name: &str,
 ) -> Result<Option<PackageProfile>, Box<dyn std::error::Error>> {
     let base = validated_base(base_url)?;
-    let name = &ecosystem.request_name(name);
+    let name = &ecosystem.normalize_name(name);
     let encoded_name = encode_package_name(ecosystem, name);
     let url = format!(
         "{}/v1/packages/{}/{}",
@@ -749,16 +729,9 @@ mod tests {
 
     #[test]
     fn pypi_response_alternate_spelling_passes_identity_guard() {
-        // The wire name for `Flask_Cors` is `flask_cors` (lowercase + trim,
-        // the server's rule); a response that echoes a PEP 503-equivalent
-        // spelling (`Flask-Cors`) must NOT trip the identity guard (which
-        // would fail the gate closed for a valid package).
-        let key = vuln_api_stub::key("pypi", "flask_cors", "1.0.0");
-        let body = r#"{"ecosystem":"PyPI","package_name":"Flask-Cors","version":"1.0.0","is_vulnerable":false,"matches":[]}"#;
-        let stub = vuln_api_stub::spawn_with_statuses(
-            HashMap::from([(key, body.to_string())]),
-            HashMap::new(),
-        );
+        let key = vuln_api_stub::key("pypi", "flask-cors", "1.0.0");
+        let body = vuln_api_stub::vulnerable_body("PyPI", "Flask_Cors", "1.0.0", "GHSA-test", None);
+        let stub = vuln_api_stub::spawn_with_statuses(HashMap::from([(key, body)]), HashMap::new());
         let client = http_client().expect("test client");
         let resp = check_package_version(
             &client,
@@ -769,36 +742,41 @@ mod tests {
             "1.0.0",
         )
         .expect("alternate pypi spelling must pass the identity guard");
-        assert!(!resp.is_vulnerable);
+        assert!(resp.is_vulnerable, "a stub miss answers clean");
     }
 
     #[test]
-    fn pypi_wire_name_is_lowercased_not_pep503_collapsed() {
-        // The server keys advisories lowercase+trim, NOT PEP 503: collapsing
-        // `Zope.Interface` to `zope-interface` on the wire would miss the
-        // stored `zope.interface` row and read a vulnerable package as
-        // clean. The request path must carry the dot.
-        let (base_url, requests) = spawn_capturing_vuln_api_stub();
-        let client = http_client().expect("test client");
-        check_package_version(
-            &client,
-            &base_url,
-            None,
-            Ecosystem::Pypi,
-            "Zope.Interface",
-            "5.0.0",
-        )
-        .expect("captured request should succeed");
-        let requests = requests.lock().unwrap();
-        let path = requests[0].lines().next().unwrap_or_default().to_string();
-        assert!(
-            path.contains("/pypi/zope.interface/"),
-            "wire name must be lowercased with separators preserved; got: {path}"
-        );
-        assert!(
-            !path.contains("zope-interface"),
-            "wire name must not be PEP 503-collapsed; got: {path}"
-        );
+    fn wire_name_is_pep503_for_pypi_and_verbatim_for_npm() {
+        let cases = [
+            (Ecosystem::Pypi, "Jupyter_Server", "pypi/jupyter-server"),
+            (
+                Ecosystem::Pypi,
+                "Products.CMFPlone",
+                "pypi/products-cmfplone",
+            ),
+            (Ecosystem::Npm, "Left_Pad", "npm/Left_Pad"),
+        ];
+        for (ecosystem, name, segment) in cases {
+            let (base_url, requests) = spawn_capturing_vuln_api_stub();
+            let client = http_client().expect("test client");
+            check_package_version(&client, &base_url, None, ecosystem, name, "1.0.0")
+                .expect("check request should succeed");
+            fetch_package_profile(&client, &base_url, None, ecosystem, name)
+                .expect("profile request should succeed");
+            let requests = requests.lock().unwrap();
+            let request_lines: Vec<&str> = requests
+                .iter()
+                .map(|r| r.lines().next().unwrap_or_default())
+                .collect();
+            assert_eq!(
+                request_lines,
+                [
+                    format!("GET /v1/packages/{segment}/versions/1.0.0/check HTTP/1.1"),
+                    format!("GET /v1/packages/{segment} HTTP/1.1"),
+                ],
+                "wire name for {name}"
+            );
+        }
     }
 
     #[test]
@@ -1199,11 +1177,9 @@ mod tests {
 
     #[test]
     fn fetch_package_profile_alternate_pypi_spelling_passes_guard() {
-        // The wire name for `Flask_Cors` is `flask_cors`; a response echoing
-        // a PEP 503-equivalent spelling must NOT trip the identity guard.
         let profiles = HashMap::from([(
-            vuln_api_stub::profile_key("pypi", "flask_cors"),
-            vuln_api_stub::profile_body("PyPI", "Flask-Cors", "[]"),
+            vuln_api_stub::profile_key("pypi", "flask-cors"),
+            vuln_api_stub::profile_body("PyPI", "Flask_Cors", "[]"),
         )]);
         let stub = vuln_api_stub::spawn_with_profiles(
             HashMap::new(),

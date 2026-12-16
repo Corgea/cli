@@ -46,11 +46,6 @@ fn vulnerable_pin_blocks_without_running_install() {
 
 #[test]
 fn alternate_pypi_spelling_hits_canonical_verdict() {
-    // Advisories are keyed by lowercase(canonical) — the server does NOT
-    // apply PEP 503. `pip install Flask_Cors` must still block on the
-    // `flask-cors` row: resolution adopts the registry's canonical
-    // spelling (`info.name`, like real PyPI, which answers any PEP 503-
-    // equivalent request) and the verdict checks that.
     let mut checks = HashMap::new();
     checks.insert(
         key("pypi", "flask-cors", "1.0.0"),
@@ -86,6 +81,51 @@ fn alternate_pypi_spelling_hits_canonical_verdict() {
     assert_eq!(h.recorded_argv(), None);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("GHSA-TEST-0001"), "stdout: {stdout}");
+}
+
+const UNDERSCORE_REPORT: &str = r#"{"version":"1","pip_version":"24.0","install":[
+  {"metadata":{"name":"jupyter_server","version":"1.0.0"},"requested":true}]}"#;
+
+#[test]
+fn pip_report_underscore_name_hits_pep503_advisory() {
+    let mut checks = HashMap::new();
+    checks.insert(
+        key("pypi", "jupyter-server", "1.0.0"),
+        vulnerable_body("pypi", "jupyter-server", "1.0.0", "GHSA-TEST-0503", None),
+    );
+    let mut h = common::GateHarness::new()
+        .fake_tree_pm("pip", UNDERSCORE_REPORT, 0)
+        .wildcard_pypi_registry()
+        .vuln_checks(checks)
+        .build();
+    let out = h
+        .cmd
+        .args(["pip", "install", "jupyter-server==1.0.0"])
+        .output()
+        .expect("run corgea");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "stdout: {stdout}");
+    assert_eq!(h.recorded_argv(), None);
+    assert!(stdout.contains("GHSA-TEST-0503"), "stdout: {stdout}");
+}
+
+#[test]
+fn named_only_dotted_name_hits_pep503_advisory() {
+    let mut checks = HashMap::new();
+    checks.insert(
+        key("pypi", "products-cmfplone", "1.0.0"),
+        vulnerable_body("pypi", "products-cmfplone", "1.0.0", "GHSA-TEST-0504", None),
+    );
+    let mut h = pip_harness(checks, HashMap::new(), None, 0);
+    let out = h
+        .cmd
+        .args(["pip", "install", "Products.CMFPlone==1.0.0"])
+        .output()
+        .expect("run corgea");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "stdout: {stdout}");
+    assert_eq!(h.recorded_argv(), None);
+    assert!(stdout.contains("GHSA-TEST-0504"), "stdout: {stdout}");
 }
 
 #[test]
