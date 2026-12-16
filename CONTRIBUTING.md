@@ -97,7 +97,7 @@ Maintainers cut releases. The flow:
 
 1. Bump `version` in `Cargo.toml` (the single source of truth — `pyproject.toml` reads it via maturin, and `package.json` is overwritten from the git tag).
 2. Merge, then push a tag `v<version>`.
-3. The tag triggers the release workflows: PyPI (maturin), per-target zips attached to the GitHub Release, then the npm publish.
+3. The tag triggers the release workflows: PyPI (maturin), per-target zips attached to the GitHub Release, then the npm version, staged until a maintainer approves it on npmjs.com.
 
 Contributors do not need to bump the version in feature PRs.
 
