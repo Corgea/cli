@@ -136,7 +136,7 @@ fn ancestor_lookup_page(
         "look up a baseline scan of a recent commit",
         move |request| {
             assert_authenticated_request(request, Method::GET, "/api/v1/scans")?;
-            assert_query(request, "project", PROJECT)?;
+            assert_upload_project(request, PROJECT)?;
             assert_query(request, "page", &page.to_string())?;
             assert_query(request, "page_size", "50")?;
             assert_query(request, "sha", &shas.join(","))
@@ -167,7 +167,7 @@ fn baseline_lookup_page(
         "look up a baseline scan to diff against",
         move |request| {
             assert_authenticated_request(request, Method::GET, "/api/v1/scans")?;
-            assert_query(request, "project", PROJECT)?;
+            assert_upload_project(request, PROJECT)?;
             assert_query(request, "branch", branch)?;
             assert_query(request, "page", &page.to_string())?;
             assert_query(request, "engine", "corgea-blast")
@@ -793,8 +793,9 @@ fn a_project_with_no_baseline_scan_uploads_without_a_diff() {
 }
 
 /// Doghouse keys a project by its repository URL, so a clone with another
-/// remote lands in a project of its own under the same name, and a lookup by
-/// name returns both projects' scans. The other project's scan of a nearer
+/// remote lands in a project of its own under the same name, and a server
+/// predating `project_id` filters by name and returns both projects' scans.
+/// The other project's scan of a nearer
 /// commit must not win: the server copies findings only from a scan of the
 /// project the upload lands in, so the diff would be measured from a base it
 /// refuses, and this project's own baseline would go unused.

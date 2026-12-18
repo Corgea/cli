@@ -306,7 +306,7 @@ fn find_reusable_scan(
     loop {
         let response = utils::api::query_scans_for_commit(
             &config.get_url(),
-            project.name,
+            project,
             sha,
             page,
             SCAN_LOOKUP_PAGE_SIZE,

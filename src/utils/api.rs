@@ -1809,8 +1809,8 @@ pub fn query_scan_list(
 
 /// What every baseline lookup of one run asks for, however it searches.
 pub struct BaselineQuery<'a> {
-    /// The project the upload lands in: its name is asked for, and only its
-    /// scans are kept.
+    /// The project the upload lands in: asked for by id where known, and
+    /// only its scans are kept.
     pub project: ProjectScope<'a>,
     pub engine: &'a str,
     /// The `scan_configs` this run will upload, from `uploaded_scan_configs`.
@@ -1877,7 +1877,6 @@ fn baseline_scan_params(
     let mut query_params = vec![
         ("page", page.to_string()),
         ("page_size", page_size.to_string()),
-        ("project", query.project.name.to_string()),
         ("engine", query.engine.to_string()),
         ("status", "complete".to_string()),
         ("exclude_pull_requests", "true".to_string()),
@@ -1904,6 +1903,7 @@ fn baseline_scan_params(
             query.policy.unwrap_or_default().to_string(),
         ),
     ];
+    query_params.extend(query.project.list_params());
     if require_clean {
         query_params.push(("worktree_dirty", "false".to_string()));
     }
@@ -1917,20 +1917,18 @@ fn baseline_scan_params(
 /// callers must re-check `git_sha` on every scan they act on.
 pub fn query_scans_for_commit(
     url: &str,
-    project: &str,
+    project: ProjectScope<'_>,
     sha: &str,
     page: u16,
     page_size: u16,
 ) -> Result<ScansResponse, Box<dyn Error>> {
-    request_scan_list(
-        url,
-        vec![
-            ("page", page.to_string()),
-            ("page_size", page_size.to_string()),
-            ("project", project.to_string()),
-            ("sha", sha.to_string()),
-        ],
-    )
+    let mut query_params = vec![
+        ("page", page.to_string()),
+        ("page_size", page_size.to_string()),
+        ("sha", sha.to_string()),
+    ];
+    query_params.extend(project.list_params());
+    request_scan_list(url, query_params)
 }
 
 /// The gzipped file manifest stored with `scan_id`.
@@ -2048,11 +2046,12 @@ impl UploadProject {
 
 /// Whose scans an upload may use: the project it lands in.
 ///
-/// The scan list is asked by name, and a name is not unique. Doghouse keys a
-/// project by its repository URL, so clones with different remotes land in
-/// different projects of the same name. The server copies findings only from a
-/// scan of the upload's own project, and only that project's scan can stand in
-/// for the upload.
+/// A name is not unique. Doghouse keys a project by its repository URL, so
+/// clones with different remotes land in different projects of the same name,
+/// and the project an upload lands in can carry another name than the one this
+/// run was given while an older project carries that one. The server copies
+/// findings only from a scan of the upload's own project, and only that
+/// project's scan can stand in for the upload.
 #[derive(Clone, Copy)]
 pub struct ProjectScope<'a> {
     pub name: &'a str,
@@ -2061,6 +2060,19 @@ pub struct ProjectScope<'a> {
 }
 
 impl ProjectScope<'_> {
+    /// The scan-list parameters that ask for this project's scans: its id when
+    /// the server named it, which the server matches in place of the name, and
+    /// the name, which a server predating `project_id` matches instead. Asked by
+    /// name alone, a server can answer with only another project's scans,
+    /// which `holds` then discards, and the upload's own go unseen.
+    pub fn list_params(&self) -> Vec<(&'static str, String)> {
+        let mut params = vec![("project", self.name.to_string())];
+        if let Some(id) = self.id {
+            params.push(("project_id", id.to_string()));
+        }
+        params
+    }
+
     /// Whether `scan` belongs to the upload's project. The two ids must match.
     /// A scan whose ownership cannot be shown either way is passed over, so
     /// the name-only match every earlier release used survives only where
@@ -3857,6 +3869,23 @@ mod tests {
         // A project that cannot be named is a broken answer, not a missing one.
         assert!(
             serde_json::from_str::<ScanSettingsResponse>(r#"{"project": {"name": "p"}}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn a_scan_list_lookup_asks_for_the_uploads_project_by_id_when_it_has_one() {
+        let known = UploadProject::Existing("5278".to_string());
+        assert_eq!(
+            known.scope("app").expect("scoped").list_params(),
+            [
+                ("project", "app".to_string()),
+                ("project_id", "5278".to_string())
+            ]
+        );
+        let unknown = UploadProject::Unknown;
+        assert_eq!(
+            unknown.scope("app").expect("scoped").list_params(),
+            [("project", "app".to_string())]
         );
     }
 
