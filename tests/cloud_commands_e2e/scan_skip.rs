@@ -39,7 +39,7 @@ fn commit_lookup(sha: &str, scans: Vec<Value>) -> ExpectedRequest {
         "look up prior scans of the commit",
         move |request| {
             assert_authenticated_request(request, Method::GET, "/api/v1/scans")?;
-            assert_query(request, "project", PROJECT)?;
+            assert_upload_project(request, PROJECT)?;
             assert_query(request, "page", "1")?;
             assert_query(request, "sha", &sha)
         },
@@ -801,8 +801,9 @@ fn a_scan_of_another_commit_is_never_reused() {
 }
 
 /// Doghouse keys a project by its repository URL, so a clone with another
-/// remote lands in a project of its own under the same name, and the commit
-/// lookup, which asks by name, lists both projects' scans. The other project's
+/// remote lands in a project of its own under the same name, and a server
+/// predating `project_id` answers the commit lookup with both projects' scans
+/// because it filters by name. The other project's
 /// newer scan must not stand in for this one: its results and gate are that
 /// project's findings, not those of the project this upload lands in.
 #[test]

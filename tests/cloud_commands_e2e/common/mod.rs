@@ -396,7 +396,7 @@ pub(crate) fn assert_ancestor_lookup_request(
     assert_authenticated_request(request, Method::GET, "/api/v1/scans")?;
     assert_query(request, "page", "1")?;
     assert_query(request, "page_size", "50")?;
-    assert_query(request, "project", project)?;
+    assert_upload_project(request, project)?;
     assert_query(request, "engine", "corgea-blast")?;
     assert_query(request, "status", "complete")?;
     assert_query(request, "exclude_pull_requests", "true")?;
@@ -450,6 +450,7 @@ pub(crate) fn assert_baseline_lookup_request(
     require_clean: bool,
 ) -> Result<(), String> {
     assert_scan_list_request(request, project)?;
+    assert_upload_project(request, project)?;
     assert_query(request, "engine", "corgea-blast")?;
     assert_query(request, "status", "complete")?;
     assert_query(request, "exclude_pull_requests", "true")?;
@@ -472,6 +473,18 @@ pub(crate) fn assert_baseline_lookup_request(
     };
     assert_query(request, "full_project_state", "true")?;
     assert_query(request, "branch", branch)
+}
+
+/// Every lookup for this run's own scans names the project by name, for a
+/// server predating `project_id`, and by the id `/scan/configs` gave. Asked by
+/// name alone, a server can answer with another project of that name while
+/// the upload's own goes by another.
+pub(crate) fn assert_upload_project(
+    request: &CapturedRequest,
+    project: &str,
+) -> Result<(), String> {
+    assert_query(request, "project", project)?;
+    assert_query(request, "project_id", &UPLOAD_PROJECT_ID.to_string())
 }
 
 /// A run without `--scan-type` uploads no `scan_configs`, and says so on every
