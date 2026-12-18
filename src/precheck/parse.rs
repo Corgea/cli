@@ -4,6 +4,7 @@
 //! mix flags, package specs, and pass-through args freely) and clear
 //! about anything we can't verify (URLs / git / filesystem refs).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::verify_deps::registry::{NpmSpec, PypiSpec};
@@ -16,6 +17,7 @@ pub struct ParsedInstall {
     /// `pip install -r foo.txt` — requirements files are only noted
     /// (not verified) by the baseline gate.
     pub requirements_files: Vec<PathBuf>,
+    pub constraint_files: Vec<PathBuf>,
     /// `pip install --pre` — allow prerelease versions when resolving the
     /// version that would install, so the gate verdicts what pip installs
     /// rather than the latest stable.
@@ -53,6 +55,7 @@ fn build_parsed_install(
             .map(|raw| parse_spec(raw))
             .collect(),
         requirements_files: positionals.requirements_files,
+        constraint_files: positionals.constraint_files,
         allow_prerelease: false,
     }
 }
@@ -187,6 +190,7 @@ pub fn parse_pip_sync_args(args: &[String]) -> ParsedInstall {
     ParsedInstall {
         targets: Vec::new(),
         requirements_files,
+        constraint_files: Vec::new(),
         allow_prerelease: false,
     }
 }
@@ -237,67 +241,214 @@ fn parse_requirement_file_targets_inner(
     Ok(targets)
 }
 
-/// First format-control directive (`--no-binary` / `--only-binary`) found in
-/// any of `files`, following nested `-r`/`--requirement` AND `-c`/`--constraint`
-/// includes. pip applies file-level format-control AFTER command-line options
-/// (the file parser mutates the shared FormatControl object post-CLI-parse), so
-/// a `--no-binary :all:` line inside a requirements file overrides the tree
-/// pass's trailing `--only-binary :all:` guard and would build sdists —
-/// executing package code — during the dry-run. pip reads and applies
-/// format-control from nested constraint (`-c`) files too, not just requirement
-/// (`-r`) includes, so both kinds of include must be followed. The tree pass
-/// must refuse to dry-run such files. Returns `(file, directive)` of the first
-/// hit.
-pub(super) fn requirements_format_control_directive(
-    files: &[PathBuf],
-) -> Option<(PathBuf, String)> {
+/// pip applies requirements and constraint files' options after the command
+/// line and accepts any unique abbreviation, so the scan accepts only
+/// `SAFE_FILE_OPTIONS` spellings and refuses whatever else it would have to
+/// emulate pip 21.2.4 or 26.0.1 to read.
+pub(super) fn unproven_requirements_file(parsed: &ParsedInstall) -> Option<(PathBuf, String)> {
+    let files = [&parsed.requirements_files[..], &parsed.constraint_files].concat();
+    unproven_requirements_file_with(&files, &|name: &str| std::env::var_os(name))
+}
+
+type Env = dyn Fn(&str) -> Option<OsString>;
+
+fn unproven_requirements_file_with(files: &[PathBuf], env: &Env) -> Option<(PathBuf, String)> {
     let mut seen = std::collections::HashSet::new();
     files
         .iter()
-        .find_map(|file| format_control_scan(file, &mut seen))
+        .try_for_each(|file| scan_requirements_file(file, &abspath(file), env, &mut seen))
+        .err()
 }
 
-fn format_control_scan(
+/// pip 21 opens `path`; pip 26 joins includes to `text_path`, `path` normalised as text.
+fn scan_requirements_file(
     path: &Path,
-    seen: &mut std::collections::HashSet<PathBuf>,
-) -> Option<(PathBuf, String)> {
-    let path_for_io = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(path)
-    };
-    let seen_key = std::fs::canonicalize(&path_for_io).unwrap_or_else(|_| path_for_io.clone());
-    if !seen.insert(seen_key) {
-        return None;
+    text_path: &Path,
+    env: &Env,
+    seen: &mut std::collections::HashSet<(Option<PathBuf>, PathBuf)>,
+) -> Result<(), (PathBuf, String)> {
+    let refuse = |reason: String| (path.to_path_buf(), reason);
+    if is_url(&path.to_string_lossy()) {
+        return Err(refuse("a URL".to_string()));
     }
-
-    // Best-effort: an unreadable/missing file can't carry a directive we'd
-    // miss — pip runs as the same uid, so it can't read it either and the
-    // dry-run fails loudly on its own.
-    let content = std::fs::read_to_string(&path_for_io).ok()?;
+    let path_for_io = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let base = path_for_io.parent().unwrap_or_else(|| Path::new("."));
-
-    for line in requirement_logical_lines(&content) {
-        let line = strip_requirement_comment(&line);
-        let first = line.split_whitespace().next().unwrap_or_default();
-        if first == "--no-binary"
-            || first == "--only-binary"
-            || first.starts_with("--no-binary=")
-            || first.starts_with("--only-binary=")
-        {
-            return Some((path.to_path_buf(), first.to_string()));
-        }
-        // pip applies file-level format-control from both `-r` requirement
-        // includes and `-c` constraint includes, so follow both.
-        for (short, long) in [("-r", "--requirement"), ("-c", "--constraint")] {
-            if let Some(include) = requirement_flag_value(line, short, long) {
-                if let Some(hit) = format_control_scan(&base.join(include), seen) {
-                    return Some(hit);
-                }
+    if !seen.insert((std::fs::canonicalize(base).ok(), text_path.to_path_buf())) {
+        return Ok(());
+    }
+    let bytes = std::fs::read(&path_for_io).map_err(|e| refuse(format!("cannot read: {e}")))?;
+    bytes
+        .split(|b| matches!(b, b'\r' | b'\n'))
+        .try_for_each(printable)
+        .map_err(refuse)?;
+    let text = String::from_utf8_lossy(&bytes);
+    // pip honours a PEP 263 coding line among the first two.
+    if text
+        .split('\n')
+        .take(2)
+        .any(|line| line.starts_with('#') && (line.contains("coding:") || line.contains("coding=")))
+    {
+        return Err(refuse("a coding declaration".to_string()));
+    }
+    for line in pip_logical_lines(&text, env).map_err(refuse)? {
+        for include in option_line_includes(&line).map_err(refuse)? {
+            let nested = if is_url(include) {
+                PathBuf::from(include)
+            } else {
+                base.join(include)
+            };
+            let text_nested = abspath(&text_path.with_file_name(include));
+            if std::fs::canonicalize(&nested).ok() != std::fs::canonicalize(&text_nested).ok() {
+                return Err(refuse(format!("`{include}` climbs out of a symlink")));
             }
+            scan_requirements_file(&nested, &text_nested, env, seen)?;
         }
     }
-    None
+    Ok(())
+}
+
+fn abspath(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            std::path::Component::ParentDir => _ = out.pop(),
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+fn printable(text: &[u8]) -> Result<(), String> {
+    let bad = text.iter().find(|b| !matches!(b, b' '..=b'~' | b'\t'));
+    bad.map_or(Ok(()), |b| {
+        Err(format!("byte 0x{b:02x} is not printable ASCII"))
+    })
+}
+
+fn is_url(path: &str) -> bool {
+    let scheme = path.split_once(':').map_or("", |(scheme, _)| scheme);
+    ["http", "https", "file"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
+fn pip_logical_lines(text: &str, env: &Env) -> Result<Vec<String>, String> {
+    let mut joined = Vec::new();
+    let mut continued: Option<String> = None;
+    for line in text.replace("\r\n", "\n").split(['\n', '\r']) {
+        // A comment line never continues: it ends a join behind a space.
+        let comment = line.trim_start_matches([' ', '\t']).starts_with('#');
+        if line.ends_with('\\') && !comment {
+            continued
+                .get_or_insert_with(String::new)
+                .push_str(line.trim_matches('\\'));
+            continue;
+        }
+        let mut full = continued.take().unwrap_or_default();
+        if comment {
+            full.push(' ');
+        }
+        full.push_str(line);
+        joined.push(full);
+    }
+    joined.extend(continued);
+    joined
+        .iter()
+        .map(|line| line[..comment_start(line).unwrap_or(line.len())].trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| expand_pip_env_vars(line, env))
+        .collect()
+}
+
+/// Where pip's `COMMENT_RE` (`(^|\s+)#.*$`) cuts: the first `#` that starts
+/// the line or follows whitespace.
+fn comment_start(line: &str) -> Option<usize> {
+    line.match_indices('#')
+        .map(|(i, _)| i)
+        .find(|&i| i == 0 || line[..i].ends_with([' ', '\t']))
+}
+
+fn expand_pip_env_vars(line: &str, env: &Env) -> Result<String, String> {
+    static VAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\$\{([A-Z0-9_]+)\}").expect("valid env var regex")
+    });
+    let mut expanded = line.to_string();
+    for var in VAR.captures_iter(line) {
+        if let Some(value) = env(&var[1]).filter(|value| !value.is_empty()) {
+            let value = value
+                .into_string()
+                .map_err(|_| format!("`{}` is not UTF-8", &var[0]))?;
+            expanded = expanded.replace(&var[0], &value);
+        }
+    }
+    printable(expanded.as_bytes())?;
+    Ok(expanded)
+}
+
+/// Requirements-file options that cannot turn binaries back on, spelled as
+/// pip 21.2.4 and 26.0.1 both accept them.
+const SAFE_FILE_OPTIONS: &[(&str, &str, bool)] = &[
+    ("-i", "--index-url", true),
+    ("", "--extra-index-url", true),
+    ("-f", "--find-links", true),
+    ("", "--trusted-host", true),
+    ("-r", "--requirement", true),
+    ("-c", "--constraint", true),
+    ("-e", "--editable", true),
+    ("", "--hash", true),
+    ("", "--no-index", false),
+    ("", "--pre", false),
+    ("", "--prefer-binary", false),
+    ("", "--require-hashes", false),
+];
+
+/// As in pip's `break_args_options`, the options start at the first
+/// space-separated token that starts with `-`. pip shlex-splits them.
+fn option_line_includes(line: &str) -> Result<Vec<&str>, String> {
+    let options = if line.starts_with('-') {
+        line
+    } else if let Some(i) = line.find(" -") {
+        &line[i + 1..]
+    } else {
+        return Ok(Vec::new());
+    };
+    if options.contains(['\'', '"', '\\']) {
+        return Err("quoting or backslash in an option line".to_string());
+    }
+    let mut tokens = options.split([' ', '\t']).filter(|t| !t.is_empty());
+    let mut includes = Vec::new();
+    while let Some(token) = tokens.next() {
+        if !token.starts_with('-') {
+            continue; // a positional, which pip ignores
+        }
+        let long_form = token.starts_with("--");
+        let (name, inline) = match token.split_once('=') {
+            Some((name, value)) if long_form => (name, Some(value)),
+            _ if !long_form && token.len() > 2 => (&token[..2], Some(&token[2..])),
+            _ => (token, None),
+        };
+        let Some(&(_, long, takes_value)) = SAFE_FILE_OPTIONS
+            .iter()
+            .find(|(short, long, _)| name == *long || name == *short)
+        else {
+            return Err(format!("`{token}`: not an option the gate allows"));
+        };
+        if !takes_value {
+            if inline.is_some() {
+                return Err(format!("`{token}`: a flag given a value"));
+            }
+            continue;
+        }
+        // optparse would take a next token that starts with `-` as the value.
+        let Some(value) = inline.or_else(|| tokens.next().filter(|v| !v.starts_with('-'))) else {
+            return Err(format!("`{token}`: an option with no value"));
+        };
+        if matches!(long, "--requirement" | "--constraint") {
+            includes.push(value);
+        }
+    }
+    Ok(includes)
 }
 
 enum RequirementLineEntry {
@@ -397,6 +548,7 @@ fn strip_inline_requirement_options(line: &str) -> &str {
 struct PositionalSplit {
     specs: Vec<String>,
     requirements_files: Vec<PathBuf>,
+    constraint_files: Vec<PathBuf>,
 }
 
 /// Known install flags that take a separate value argument, per manager.
@@ -678,7 +830,8 @@ fn extract_pip_positionals(
                 continue;
             }
             "-c" | "--constraint" => {
-                // Constraints don't add packages, but skip the path.
+                out.constraint_files
+                    .extend(args.get(i + 1).map(PathBuf::from));
                 i += 2;
                 continue;
             }
@@ -700,7 +853,8 @@ fn extract_pip_positionals(
             i += 1;
             continue;
         }
-        if attached_short_value(a, "-c").is_some() {
+        if let Some(path) = attached_short_value(a, "-c") {
+            out.constraint_files.push(PathBuf::from(path));
             i += 1;
             continue;
         }
@@ -715,7 +869,8 @@ fn extract_pip_positionals(
             i += 1;
             continue;
         }
-        if a.strip_prefix("--constraint=").is_some() {
+        if let Some(rest) = a.strip_prefix("--constraint=") {
+            out.constraint_files.push(PathBuf::from(rest));
             i += 1;
             continue;
         }
@@ -1880,6 +2035,8 @@ mod tests {
         assert!(!p
             .requirements_files
             .contains(&PathBuf::from("other-constraints.txt")));
+        let constraints = ["constraints.txt", "other-constraints.txt"].map(PathBuf::from);
+        assert_eq!(p.constraint_files, constraints);
     }
 
     #[test]
@@ -1914,62 +2071,91 @@ mod tests {
         assert_eq!(p.specs, vec!["requests".to_string()]);
     }
 
-    #[test]
-    fn requirements_format_control_scan_follows_includes() {
-        // SECURITY: pip applies file-level format-control AFTER CLI flags,
-        // so a --no-binary line (even in a nested -r include) defeats the
-        // tree pass's trailing --only-binary :all: guard. The scan must
-        // find it transitively; option lines that don't touch
-        // format-control must not trip it.
+    fn scan(body: &[u8]) -> Option<String> {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("inner.txt"),
-            "# comment\n--no-binary :all:\n",
-        )
-        .expect("write inner");
-        std::fs::write(dir.path().join("outer.txt"), "flask==1.0\n-r inner.txt\n")
-            .expect("write outer");
-        let (file, directive) =
-            requirements_format_control_directive(&[dir.path().join("outer.txt")])
-                .expect("directive must be found through the include");
-        assert!(file.ends_with("outer.txt") || file.ends_with("inner.txt"));
-        assert_eq!(directive, "--no-binary");
+        std::fs::create_dir_all(dir.path().join("other/deep")).expect("mkdir");
+        let files: [(&str, &[u8]); 7] = [
+            ("r.txt", body),
+            ("ok.txt", b"pkg\n"),
+            ("evil.txt", b"--no-binary=:all:\n"),
+            ("nest.txt", b"-r ok.txt\n"),
+            ("other/evil.txt", b"pkg\n"),
+            ("other/ok.txt", b"--no-binary=:all:\n"),
+            ("other/up.txt", b"-r ../ok.txt\n"),
+        ];
+        for (name, body) in files {
+            std::fs::write(dir.path().join(name), body).expect("write requirements file");
+        }
+        #[cfg(unix)]
+        for (link, target) in [("link", "other/deep"), ("other/nest.txt", "../nest.txt")] {
+            std::os::unix::fs::symlink(target, dir.path().join(link)).expect("symlink");
+        }
+        let env = |name: &str| match name {
+            "OPT" => Some("--no-binary=pkg".into()),
+            "NL" => Some("x\n--no-binary=:all:".into()),
+            "TOKEN" => Some("s3cret".into()),
+            #[cfg(unix)]
+            "BAD" => Some(std::os::unix::ffi::OsStringExt::from_vec(vec![0xff])),
+            _ => None,
+        };
+        unproven_requirements_file_with(&[dir.path().join("r.txt")], &env).map(|(_, r)| r)
+    }
 
-        // SECURITY: pip reads nested `-c` constraint includes and applies
-        // their format-control too, so a --no-binary hidden behind a `-c`
-        // include must also be found transitively.
-        std::fs::write(
-            dir.path().join("constraint_inner.txt"),
-            "# comment\n--no-binary :all:\n",
-        )
-        .expect("write constraint inner");
-        std::fs::write(
-            dir.path().join("constraint_outer.txt"),
-            "flask==1.0\n-c constraint_inner.txt\n",
-        )
-        .expect("write constraint outer");
-        let (c_file, c_directive) =
-            requirements_format_control_directive(&[dir.path().join("constraint_outer.txt")])
-                .expect("directive must be found through the -c constraint include");
-        assert!(
-            c_file.ends_with("constraint_outer.txt") || c_file.ends_with("constraint_inner.txt")
-        );
-        assert_eq!(c_directive, "--no-binary");
-
-        // Attached `=` form counts too.
-        std::fs::write(dir.path().join("eq.txt"), "--only-binary=:none:\n").expect("write eq");
-        assert!(requirements_format_control_directive(&[dir.path().join("eq.txt")]).is_some());
-
-        // Non-format-control options don't trip the scan.
-        std::fs::write(
-            dir.path().join("clean.txt"),
-            "flask==1.0\n--prefer-binary\n--hash=sha256:abc\n",
-        )
-        .expect("write clean");
-        assert!(requirements_format_control_directive(&[dir.path().join("clean.txt")]).is_none());
-
-        // A missing file is pip's error to report, not the scan's — it
-        // can't hide a directive pip could read (same uid).
-        assert!(requirements_format_control_directive(&[dir.path().join("absent.txt")]).is_none());
+    #[test]
+    fn requirements_file_scan_refuses_only_what_it_cannot_prove_safe() {
+        let rows: &[(&[u8], &str)] = &[
+            (b"--no-binary=:all:\n", "`--no-binary=:all:`"),
+            (b"--only-binary :none:\n", "`--only-binary`"),
+            (b"--no-bin=pkg\n", "`--no-bin=pkg`"),
+            (b"pkg --global-option=--quiet\n", "`--global-option"),
+            (b"pkg --install-opt=x\n", "`--install-opt=x`"),
+            (b"-i 'https://x' --no-binary=x\n", "quoting"),
+            (b"-i https://x\\y\n", "backslash"),
+            (b"--index=https://x\n", "`--index=https://x`"),
+            (b"--pre=x\n", "`--pre=x`"),
+            (b"-r --no-binary=:all:\n", "no value"),
+            (b"pkg \\\n--no-binary=:all:\n", "`--no-binary"),
+            (b"  \\\n--no-binary=:all:\n", "`--no-binary"),
+            (b"pkg\r--no-binary=:all:\n", "`--no-binary"),
+            (b"pkg\x0b--no-binary=:all:\n", "byte 0x0b"),
+            ("# \u{2028}--no-binary=:all:\n".as_bytes(), "byte 0xe2"),
+            (b"\xef\xbb\xbf--no-bin=x\n", "byte 0xef"),
+            (b"\xff\xfe-\x00\n\x00", "byte 0xff"),
+            (b"# -*- coding: latin-1 -*-\npkg\n", "coding declaration"),
+            (b"${OPT}\n", "`--no-binary=pkg`"),
+            (b"-i ${NL}\n", "byte 0x0a"),
+            (b"-i ${BAD}\n", "not UTF-8"),
+            (b"-r https://example.com/r.txt\n", "a URL"),
+            (b"-r file:///etc/r.txt\n", "a URL"),
+            (b"-r absent.txt\n", "cannot read"),
+            (b"--req=ok.txt\n", "`--req=ok.txt`"),
+            (b"pkg\n-c nest.txt\n-c evil.txt\n", "`--no-binary"),
+            (b"-r link/../evil.txt\n", "symlink"),
+            (b"-r nest.txt\n-r other/nest.txt\n", "`--no-binary"),
+            (b"# pinned\nflask==1.0  # web\nrequests>=2,<3\n", ""),
+            (b"pkg ; python_version < \"3.8\" --hash=sha256:aa\n", ""),
+            (b"#\n# autogenerated by pip-compile\ndjango==4.2.1 \\\n    --hash=sha256:aa \\\n    \
+              --hash=sha256:bb\n    # via -r requirements.in\n", ""),
+            (b"flask==1.0\r\n-e ./local\r\n-e .\r\n", ""),
+            (b"--index-url https://${TOKEN}@example.com/simple\n-i https://x\n--no-index\n\
+              --extra-index-url https://x\n--trusted-host x\n-f ./w\n--find-links=./w\n--pre\n\
+              --prefer-binary\n--require-hashes\n", ""),
+            (b"-r nest.txt\n-c ok.txt\n-rok.txt\n--constraint=ok.txt\n--requirement ok.txt\n", ""),
+            (b"-r r.txt\npkg\n", ""),
+            (b"-r other/up.txt\n", ""),
+            (b"pkg # note \\\n--no-binary=:all:\n", ""),
+        ];
+        let misses: Vec<String> = rows
+            .iter()
+            .filter_map(|(body, needle)| {
+                let reason = scan(body);
+                let expected = match &reason {
+                    None => needle.is_empty(),
+                    Some(r) => !needle.is_empty() && r.contains(needle),
+                };
+                (!expected).then(|| format!("{:?} -> {reason:?}", String::from_utf8_lossy(body)))
+            })
+            .collect();
+        assert!(misses.is_empty(), "{}", misses.join("\n"));
     }
 }

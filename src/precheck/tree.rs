@@ -4,8 +4,8 @@
 //! pip: `--only-binary :all:` (appended last, so it wins over CLI
 //! format-control flags) prevents sdist builds (pypa/pip#13091) — BUT pip
 //! applies format-control directives found *inside* `-r` files after CLI
-//! parsing, so requirements files are pre-scanned and any `--no-binary` /
-//! `--only-binary` line refuses the dry-run (named-only fallback) instead.
+//! parsing, so requirements files are pre-scanned and any file the scan cannot
+//! prove safe refuses the dry-run (named-only fallback) instead.
 //! npm: `--ignore-scripts` guards npm/cli#2787.
 
 use std::io::Read;
@@ -381,16 +381,12 @@ fn resolve_pip_tree(
     // file AFTER command-line parsing (acknowledged pip behavior — the file
     // parser mutates the shared FormatControl object), so a `--no-binary
     // :all:` line in a `-r` file would override the trailing CLI guard
-    // below and build sdists during the dry-run. Refuse to dry-run such
-    // files; the caller degrades to the named-only fallback, whose
-    // requirements parser skips option lines entirely.
-    if let Some((file, directive)) =
-        super::parse::requirements_format_control_directive(&parsed.requirements_files)
-    {
+    // below and build sdists during the dry-run.
+    if let Some((file, reason)) = super::parse::unproven_requirements_file(parsed) {
         return Err(format!(
-            "{} sets {} (file-level format-control overrides the sdist guard; not dry-running)",
+            "{}: {} (pip could build sdists; not dry-running)",
             file.display(),
-            directive
+            reason
         ));
     }
     // Same binary resolution as the exec path (pip → pip3 fallback) — the
